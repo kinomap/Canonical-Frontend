@@ -69,6 +69,7 @@ function setup(opts = {}) {
   setInterval: opts.fastPoll ? () => 0 : globalThis.setInterval,
   clearInterval: globalThis.clearInterval,
   AbortController: globalThis.AbortController,
+  fetch: async (url, init) => { requests.push({ method: init?.method || 'GET', url, keepalive: !!init?.keepalive }); return { ok: true } },
  }
  vm.runInNewContext(compiled, sandbox)
  const state = sandbox.exports.default.setup({}, { expose: () => {} })
@@ -417,4 +418,18 @@ test('autoCheck skips background checks while opening or editing an indexer form
  state.editing.value = row
  await state.autoCheck()
  assert.equal(checks(requests).length, 0)
+})
+test('unmount sends keepalive DELETE for active config job, delete confirmation sits inline, and upstream_unreachable is mapped', async () => {
+ const { state, requests, hooks, response } = setup({ asyncJobs: true, fastPoll: true })
+ let ticks = 0
+ response.configJobResult = () => ({ status: 'pending', step: 'requesting_jackett', elapsed_ms: ++ticks * 1000 })
+ const opening = state.open(row)
+ await settle(); await settle()
+ const jobId = state.activeJob.value.jobId
+ hooks.unmount()
+ await opening
+ const delKeepalive = requests.find(x => x.method === 'DELETE' && x.keepalive && x.url.endsWith(`/indexers/jobs/${jobId}`))
+ assert.ok(delKeepalive)
+ assert.match(descriptor.template.content, /v-if="confirming\?\.id === row\.id" class="jackett-confirm"/)
+ assert.match(source, /upstream_unreachable:/)
 })
