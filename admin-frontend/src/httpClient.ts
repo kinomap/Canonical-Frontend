@@ -1,5 +1,5 @@
 import axios from 'axios'
-import { csrfToken, handleSessionFailure } from './browserAuth'
+import { csrfToken, handleSessionFailure, isSafeMethod, needsRefresh, refreshSession } from './browserAuth'
 
 axios.interceptors.request.use(config => {
   const url = new URL(config.url || '', window.location.origin)
@@ -12,8 +12,20 @@ axios.interceptors.request.use(config => {
   }
   return config
 })
-axios.interceptors.response.use(response => response, error => {
+axios.interceptors.response.use(response => response, async error => {
+  const config = error.config
+  const status = error.response?.status || 0
+  if (config?.url && needsRefresh(status, config.url)) {
+    // An expired 1 h access token must not abort a long Jackett job: renew once, then replay reads only.
+    if (await refreshSession()) {
+      if (isSafeMethod(config.method) && !config.__sessionRetried) {
+        config.__sessionRetried = true
+        try { return await axios.request(config) } catch (retryError: any) { error = retryError }
+      }
+      // Never retry mutations/uploads automatically after an authentication failure.
+      return Promise.reject(error)
+    }
+  }
   if (error.config?.url) handleSessionFailure(error.response?.status || 0, error.config.url)
-  // Never retry mutations/uploads automatically after an authentication failure.
   return Promise.reject(error)
 })

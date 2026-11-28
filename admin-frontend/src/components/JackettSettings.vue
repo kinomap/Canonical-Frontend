@@ -6,9 +6,11 @@ import ServiceVersion from './ServiceVersion.vue'
 // Last real search through Jackett for one tracker (stored on the backend).
 type Check = { checked_at: string; ok: boolean; result_count: number | null; error_code: string | null; duration_ms?: number | null; source?: string }
 // search_use: whether viewer searches use it now; a failed check leaves it out for up to 24 h.
-type Indexer = { id: string; name: string; type: string; language: string; configured: boolean; has_error: boolean; check?: Check | null; search_use?: 'used' | 'skipped' | null }
+type Indexer = { id: string; name: string; type: string; language: string; configured: boolean; has_error: boolean; check?: Check | null; search_use?: 'used' | 'skipped' | null; mirrors?: string[]; site_link_scheme?: 'http' | 'https' | 'other'; https_supported?: boolean; active_job?: { kind: string; step?: string; elapsed_ms?: number | null; own?: boolean; job_id?: string } | null }
 type Field = { id: string; label: string; type: string; value: any; options?: Record<string, string>; mirrors?: string[]; secret?: boolean; saved?: boolean }
 type Form = { fields: Field[]; revision: string; unsupported: string[]; warnings?: string[] }
+// Per-row lock: a slow tracker never freezes the others. kind = what holds the row.
+type RowKind = 'config' | 'save' | 'test' | 'delete'
 type JobKind = 'config' | 'save' | 'test'
 type ActiveJob = { indexerId: string; indexerName: string; kind: JobKind; jobId: string | null; step: string; startedAt: number; elapsedSec: number }
 const base = '/api/v1/admin/torrent-search/instances'
@@ -37,7 +39,7 @@ const updating = ref<Record<string, boolean>>({})
 const serviceBusy = computed(() => !!updating.value.jackett || !!updating.value.flaresolverr)
 const serviceBusyText = computed(() => `Идёт обновление ${[updating.value.jackett && 'Jackett', updating.value.flaresolverr && 'FlareSolverr'].filter(Boolean).join(' и ')}: операции с индексаторами временно недоступны и станут доступны сами после его завершения.`)
 // Indexer work of this page: an update of the instance waits for it (and the backend enforces it).
-const indexerBusy = computed(() => busy.value || checkingAll.value || Object.keys(checking.value).length > 0)
+const indexerBusy = computed(() => busy.value || checkingAll.value || Object.keys(checking.value).length > 0 || Object.keys(busyRows.value).length > 0)
 const lockReason = (other: 'jackett' | 'flaresolverr') => updating.value[other]
   ? `Обновление недоступно, пока идёт обновление ${other === 'jackett' ? 'Jackett' : 'FlareSolverr'} этого экземпляра.`
   : 'Обновление недоступно, пока выполняется операция с индексаторами этого экземпляра (настройка или проверка).'
@@ -45,6 +47,16 @@ const lockReason = (other: 'jackett' | 'flaresolverr') => updating.value[other]
 const waiting = ref('')
 const activeJob = ref<ActiveJob | null>(null)
 const reloadTarget = ref<Indexer | null>(null)
+const busyRows = ref<Record<string, RowKind>>({})
+// Row that the current error/notice belongs to (shown inside that row, not only in the page header).
+const noteRow = ref('')
+const formStale = ref(false)
+const offerConnected = ref(false)
+const watching = new Set<string>()
+const formBusy = computed(() => !!editing.value && !!busyRows.value[editing.value.id])
+const holdsWrite = (row: Indexer) => ['save', 'test', 'delete'].includes(busyRows.value[row.id] || '')
+function setRowBusy(id: string, kind: RowKind) { busyRows.value = { ...busyRows.value, [id]: kind } }
+function clearRowBusy(id: string) { const next = { ...busyRows.value }; delete next[id]; busyRows.value = next }
 const formErrorCode = ref('')
 // Older results are refreshed in the background when the list is opened.
 const STALE_MS = 30 * 60 * 1000
@@ -60,7 +72,9 @@ const POLL_INTERVAL = 1500
 const POLL_TIMEOUT = 180000
 const path = (row: Indexer) => `${base}/${encodeURIComponent(selected.value)}/indexers/${encodeURIComponent(row.id)}`
 const jobPath = (jobId: string) => `${base}/${encodeURIComponent(selected.value)}/indexers/jobs/${encodeURIComponent(jobId)}`
-const AUTO_RELOAD_CODES = new Set(['captcha_required', 'config_changed_reload', 'tracker_auth_failed', 'jackett_action_failed'])
+// Only when Jackett really needs a fresh form (stale revision / new captcha without a form in the reply).
+// Wrong credentials or a failed action keep the open form: the admin decides when to pay another ~72 s.
+const AUTO_RELOAD_CODES = new Set(['captcha_required', 'config_changed_reload'])
 const messages: Record<string, string> = {
   jackett_registry_invalid: 'Служебное подключение Jackett настроено некорректно. Проверьте установку общего поискового сервиса.',
   jackett_auth_failed: 'Backend не смог авторизоваться в Jackett. Требуется проверить служебные настройки.',
@@ -72,13 +86,15 @@ const messages: Record<string, string> = {
   interactive_challenge_required: 'Трекер требует интерактивной проверки, которая пока не поддерживается этой формой.',
   site_link_locked: 'Адрес трекера задаётся его проверенным определением в Jackett.',
   unsafe_tracker_site: 'Адрес трекера не прошёл проверку безопасности.',
-  jackett_action_failed: 'Jackett не подтвердил операцию. Проверьте данные авторизации; форма будет обновлена. Подключение не считается успешным.',
+  jackett_action_failed: 'Jackett не подтвердил операцию. Проверьте данные авторизации. Подключение не считается успешным.',
+  invalid_jackett_response: 'Jackett вернул неожиданный ответ. Форма сохранена: повторите сохранение или обновите форму.',
   upstream_tracker_unreachable: 'Трекер сейчас не отвечает (Error 522 / источник недоступен). Проверьте доступность сайта трекера или рабочее зеркало.',
   cloudflare_challenge: 'Сайт закрыт проверкой Cloudflare / требуется FlareSolverr или прокси.',
   captcha_required: 'Введите символы с новой картинки и нажмите «Сохранить / продолжить настройку». Если вход снова не удастся, проверьте логин и пароль.',
   connection_field_locked: 'Адреса и прокси трекера задаются его проверенным определением в Jackett.',
   indexer_not_found: 'Индексатор не найден в Jackett. Обновите список.',
   tracker_auth_failed: 'Трекер отклонил вход: проверьте логин и пароль. Подключение не считается успешным.',
+  check_in_progress: 'Проверка этого трекера уже выполняется.',
   tracker_timeout: 'Трекер не ответил вовремя. Подключение не подтверждено — повторите позже.',
   tracker_rate_limited: 'Трекер временно ограничил частоту запросов. Подключение не подтверждено — повторите позже.',
   job_poll_timeout: 'Jackett не ответил вовремя на фоне. Обновите состояние перед повторной попыткой.',
@@ -120,7 +136,6 @@ const TEXT = ['inputstring', 'password', 'inputtags']
 const sitelinkOptions = (field: Field) => field.id === 'sitelink' && Array.isArray(field.mirrors) && field.mirrors.length > 1 ? field.mirrors : null
 // Mirrors the backend: tracker addresses/proxies stay locked unless Jackett provides official HTTPS mirrors.
 const locked = (field: Field) => (field.id === 'sitelink' ? !sitelinkOptions(field) : /url|proxy|serveraddress/i.test(field.id))
-const ordinary = (field: Field) => !field.secret && TEXT.includes(field.type) && !locked(field) && !/captcha/i.test(field.id)
 // Jackett notes (displayinfo): plain text from the backend, shown as notes, never sent back.
 const isNote = (field: Field) => field.type === 'displayinfo'
 const isPassword = (field: Field) => TEXT.includes(field.type) && (field.type === 'password' || /password|^pass$|^pwd$/i.test(field.id))
@@ -190,21 +205,61 @@ function startJobTracking(row: Indexer, kind: JobKind) {
 }
 function cancelWait() {
   if (!activeJob.value) return
-  const { indexerName, jobId, kind } = activeJob.value
+  const { indexerId, indexerName, jobId, kind } = activeJob.value
   ++jobToken
   stopJobTimer()
-  busy.value = false
   error.value = ''
-  if (jobId && kind === 'config') {
-    void axios.delete(jobPath(jobId), authShort()).catch(() => {})
+  if (kind === 'config') {
+    clearRowBusy(indexerId)
+    if (jobId) void axios.delete(jobPath(jobId), authShort()).catch(() => {})
+    notice.value = `${indexerName}: ожидание ответа в интерфейсе остановлено. Можно сразу открыть другой индексатор.`
+    return
   }
-  notice.value = `${indexerName}: ожидание ответа в интерфейсе остановлено. Можно сразу открыть другой индексатор.`
+  // A save/test keeps running on the server: the row stays locked until it finishes.
+  setRowBusy(indexerId, kind)
+  noteRow.value = indexerId
+  notice.value = `${indexerName}: ожидание остановлено. Операция завершается на сервере; кнопки этого трекера разблокируются сами.`
+  if (jobId) void watchServerJob(indexerId, jobId, indexerName)
+  else setTimeout(() => { void loadIndexers(false, true) }, 1000)
 }
+async function watchServerJob(id: string, jobId: string, name: string) {
+  if (watching.has(id)) return
+  watching.add(id)
+  const instance = selected.value
+  try {
+    for (let i = 0; i < 120 && alive && instance === selected.value; i++) {
+      await new Promise<void>(resolve => setTimeout(resolve, 3000))
+      try { const { data } = await axios.get(jobPath(jobId), authShort()); if (data?.status !== 'pending') break } catch (e: any) { if (e?.response?.status === 404) break }
+    }
+  } finally { watching.delete(id) }
+  if (!alive || instance !== selected.value) return
+  clearRowBusy(id)
+  await loadIndexers(true, true)
+  if (alive) { noteRow.value = id; notice.value = `${name}: операция на сервере завершена, список обновлён.` }
+}
+// Rows the server reports as busy (page reload, another tab, a cancelled wait) lock themselves.
+function syncServerJobs(rows: Indexer[]) {
+  for (const row of rows) {
+    const job = row.active_job
+    if (job) {
+      if (activeJob.value?.indexerId === row.id) continue
+      setRowBusy(row.id, (['config', 'save', 'test'].includes(job.kind) ? job.kind : 'save') as RowKind)
+      if (job.own && job.job_id) void watchServerJob(row.id, job.job_id, row.name)
+    } else if (busyRows.value[row.id] && activeJob.value?.indexerId !== row.id && !watching.has(row.id) && busyRows.value[row.id] !== 'delete') clearRowBusy(row.id)
+  }
+}
+const jobKindText: Record<string, string> = { config: 'открытие формы', save: 'сохранение', test: 'проверка' }
+const serverJobText = (row: Indexer) => row.active_job && activeJob.value?.indexerId !== row.id
+  ? `Идёт ${jobKindText[row.active_job.kind] || 'операция'} на сервере${row.active_job.elapsed_ms ? ` · ${Math.floor(row.active_job.elapsed_ms / 1000)} с` : ''}${row.active_job.own === false ? ' (другой администратор)' : ''}…`
+  : ''
+const httpOnly = (row: Indexer) => row.https_supported === false && row.site_link_scheme === 'http'
+const rowMessage = (row: Indexer) => noteRow.value === row.id
 function failure(e: any) { return messages[e?.response?.data?.code] || 'Не удалось связаться с Jackett. Обновите состояние и повторите проверку.' }
-function showConnected() { filter.value = 'configured'; query.value = ''; page.value = 1 }
-function changeFilter() { if (filter.value === 'configured') query.value = ''; page.value = 1; close() }
+function showConnected() { filter.value = 'configured'; query.value = ''; page.value = 1; offerConnected.value = false }
+function changeFilter() { if (filter.value === 'configured') query.value = ''; page.value = 1; offerConnected.value = false; close() }
+function switchInstance() { indexers.value = []; observed.value = ''; busyRows.value = {}; void loadIndexers() }
 function setPage(next: number) { page.value = next; close() }
-function close() { editing.value = null; form.value = null; draft.value = {}; initial.value = {}; cleared.value = {}; confirming.value = null; reloadTarget.value = null; formErrorCode.value = '' }
+function close() { editing.value = null; form.value = null; draft.value = {}; initial.value = {}; cleared.value = {}; confirming.value = null; reloadTarget.value = null; formErrorCode.value = ''; formStale.value = false }
 function resetDraft() {
   draft.value = {}; initial.value = {}; cleared.value = {}
   for (const field of form.value?.fields || []) {
@@ -214,31 +269,52 @@ function resetDraft() {
     initial.value[field.id] = Array.isArray(value) ? [...value] : value
   }
 }
+// Non-secret edits (login, mirror, filters, switches) survive a form reload; secrets and used captcha answers never do.
+const sameValue = (a: any, b: any) => JSON.stringify(a) === JSON.stringify(b)
+function keptEdits(f: Form | null) {
+  const kept: Record<string, any> = {}
+  for (const field of f?.fields || []) {
+    if (field.type === 'displayimage' || isNote(field) || field.secret || /captcha/i.test(field.id) || locked(field) || isPassword(field)) continue
+    if (!sameValue(draft.value[field.id], initial.value[field.id])) kept[field.id] = Array.isArray(draft.value[field.id]) ? [...draft.value[field.id]] : draft.value[field.id]
+  }
+  return kept
+}
+function applyEdits(kept: Record<string, any>) {
+  for (const field of form.value?.fields || []) {
+    if (!(field.id in kept) || locked(field)) continue
+    if (field.id === 'sitelink' && !sitelinkOptions(field)?.includes(kept[field.id])) continue
+    draft.value[field.id] = kept[field.id]
+  }
+}
 const matched = computed(() => indexers.value.filter(x => (filter.value !== 'configured' || x.configured) && `${x.name} ${x.id} ${x.language}`.toLowerCase().includes(query.value.toLowerCase())))
 const pages = computed(() => Math.max(1, Math.ceil(matched.value.length / 20)))
 const visible = computed(() => matched.value.slice((Math.min(page.value, pages.value) - 1) * 20, Math.min(page.value, pages.value) * 20))
 const connected = computed(() => indexers.value.filter(x => x.configured).length)
 
-async function loadIndexers(runAuto = true) {
-  const token = ++generation
-  busy.value = true; error.value = ''; close(); indexers.value = []; observed.value = ''
+// silent: refresh in place (no collapse, no scroll jump, open forms stay); otherwise a full reload.
+async function loadIndexers(runAuto = true, silent = false) {
+  const token = silent ? generation : ++generation
+  if (!silent) { busy.value = true; error.value = ''; noteRow.value = ''; close() }
   try {
     const { data } = await axios.get(`${base}/${encodeURIComponent(selected.value)}/indexers`, auth())
     if (!alive || token !== generation) return
-    indexers.value = data.indexers; observed.value = new Date(data.observed_at).toLocaleString(); page.value = 1
+    // The list is replaced atomically: it never goes through an empty state.
+    indexers.value = data.indexers; observed.value = new Date(data.observed_at).toLocaleString()
+    if (!silent) page.value = 1
+    syncServerJobs(data.indexers)
     if (runAuto) void autoCheck()
-  } catch (e) { if (alive && token === generation) error.value = failure(e) }
-  finally { if (alive && token === generation) busy.value = false }
+  } catch (e) { if (alive && token === generation && !silent) error.value = failure(e) }
+  finally { if (alive && token === generation && !silent) busy.value = false }
 }
 // Resolves when the check already running for a tracker (e.g. the automatic one) ends.
 const waiters: Record<string, (() => void)[]> = {}
 const settled = (id: string) => checking.value[id] ? new Promise<void>(resolve => { (waiters[id] ||= []).push(resolve) }) : Promise.resolve()
 // One real search per tracker; the result is stored and shown with its time.
 async function check(row: Indexer, source: 'manual' | 'auto' = 'manual', quiet = false) {
-  if (!row.configured || checking.value[row.id] || serviceBusy.value) return
+  if (!row.configured || checking.value[row.id] || serviceBusy.value || holdsWrite(row)) return
   const key = selected.value, id = row.id
   checking.value = { ...checking.value, [id]: true }
-  if (source === 'manual' && !quiet) { error.value = ''; notice.value = '' }
+  if (source === 'manual' && !quiet) { error.value = ''; notice.value = ''; noteRow.value = id }
   try {
     const { data } = await axios.post(`${path(row)}/check`, { source }, auth())
     if (!alive || key !== selected.value) return
@@ -260,9 +336,9 @@ async function checkAll() {
   finally { if (alive) checkingAll.value = false }
 }
 const fresh = (row: Indexer) => !!row.check && Date.now() - Date.parse(row.check.checked_at) < STALE_MS
-async function autoCheck() {
+async function autoCheck(skip = '') {
   const token = generation
-  const stale = indexers.value.filter(x => x.configured && !fresh(x))
+  const stale = indexers.value.filter(x => x.configured && x.id !== skip && !fresh(x))
   // Sequential: never a burst of tracker searches; a reloaded list starts its own pass.
   // Never start or continue background checks while editing or running an indexer job.
   for (const row of stale) {
@@ -272,7 +348,7 @@ async function autoCheck() {
   }
 }
 async function load() {
-  loading.value = true; busy.value = true; error.value = ''; ++generation; ++jobToken; stopJobTimer(); close(); instances.value = []; selected.value = ''; indexers.value = []; observed.value = ''
+  loading.value = true; busy.value = true; error.value = ''; ++generation; ++jobToken; stopJobTimer(); close(); busyRows.value = {}; noteRow.value = ''; instances.value = []; selected.value = ''; indexers.value = []; observed.value = ''
   try {
     const { data } = await axios.get(base, auth())
     if (!alive) return
@@ -344,11 +420,15 @@ async function fetchConfigForm(row: Indexer, op: number): Promise<Form> {
 async function focusFormHeading() {
   await nextTick()
   const el = document.querySelector<HTMLElement>('.jackett-form h3')
-  el?.focus(); el?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })
+  // Never scroll: the form may finish loading 50-75 s later, while the admin is reading another section.
+  el?.focus({ preventScroll: true })
 }
 async function open(row: Indexer) {
-  if (busy.value || serviceBusy.value) return
-  close(); busy.value = true; notice.value = ''; error.value = ''
+  if (busy.value || serviceBusy.value || busyRows.value[row.id]) return
+  // Opening another tracker releases the wait of the previous one (a save keeps running on the server).
+  if (activeJob.value && activeJob.value.indexerId !== row.id) cancelWait()
+  close(); notice.value = ''; error.value = ''; noteRow.value = row.id; offerConnected.value = false
+  setRowBusy(row.id, 'config')
   const op = startJobTracking(row, 'config')
   try {
     const data = await fetchConfigForm(row, op)
@@ -360,7 +440,7 @@ async function open(row: Indexer) {
     reloadTarget.value = row
     error.value = failure(e)
   } finally {
-    if (alive && op === jobToken) { busy.value = false; stopJobTimer() }
+    if (alive && op === jobToken) { clearRowBusy(row.id); stopJobTimer() }
   }
 }
 async function submitSaveForm(row: Indexer, revision: string, changes: Record<string, any>, op: number) {
@@ -380,8 +460,30 @@ async function submitSaveForm(row: Indexer, revision: string, changes: Record<st
     throw jobErr
   }
 }
+// Fetches a fresh form for the open tracker and re-applies the admin's non-secret edits.
+// The open form is never torn down: on failure it stays (stale) with the error shown inside it.
+async function doReload(row: Indexer, op: number, kept: Record<string, any>) {
+  if (activeJob.value) activeJob.value = { ...activeJob.value, kind: 'config', step: 'requesting_jackett' }
+  try {
+    const freshForm = await fetchConfigForm(row, op)
+    if (!alive || op !== jobToken) return
+    form.value = freshForm; formStale.value = false; resetDraft(); applyEdits(kept)
+    await focusFormHeading()
+  } catch (reload: any) {
+    if (alive && op === jobToken && reload?.message !== 'JOB_WAIT_CANCELLED') { notice.value = ''; error.value = failure(reload); formStale.value = true }
+  }
+}
+async function reloadForm() {
+  const row = editing.value
+  if (!row || !form.value || busyRows.value[row.id] || serviceBusy.value) return
+  const kept = keptEdits(form.value)
+  error.value = ''; notice.value = ''; noteRow.value = row.id; formErrorCode.value = ''
+  setRowBusy(row.id, 'config')
+  const op = startJobTracking(row, 'config')
+  try { await doReload(row, op, kept) } finally { if (alive && op === jobToken) { clearRowBusy(row.id); stopJobTimer() } }
+}
 async function save() {
-  if (!editing.value || !form.value || busy.value || serviceBusy.value) return
+  if (!editing.value || !form.value || busy.value || serviceBusy.value || formStale.value || busyRows.value[editing.value.id]) return
   const row = editing.value
   const currentForm = form.value
   const changes: Record<string, any> = {}
@@ -397,86 +499,80 @@ async function save() {
       if (typeof value === 'string' && value !== initial.value[field.id]) changes[field.id] = { mode: 'replace', value }
     } else changes[field.id] = { mode: 'replace', value }
   }
-  busy.value = true; error.value = ''; notice.value = ''; formErrorCode.value = ''
+  error.value = ''; notice.value = ''; formErrorCode.value = ''; noteRow.value = row.id; offerConnected.value = false
+  setRowBusy(row.id, 'save')
   const op = startJobTracking(row, 'save')
   try {
     const data = await submitSaveForm(row, currentForm.revision, changes, op)
     if (!alive || op !== jobToken) return
-    // The backend returns immediately once Jackett saves; Torznab check runs
-    // non-blocking in the background so other trackers can be connected at once.
-    let verified: Check | null = data?.check || null
-    showConnected(); close(); await loadIndexers(!!verified)
+    // The backend returns once Jackett saved; the Torznab check may still be pending.
+    const verified: Check | null = data?.check || null
+    // No forced jump to "connected": the list the admin is looking at stays where it is.
+    close(); await loadIndexers(!!verified, true)
     if (!alive || op !== jobToken) return
+    noteRow.value = row.id
+    offerConnected.value = filter.value !== 'configured' || !!query.value.trim()
     const target = indexers.value.find(x => x.id === row.id)
     if (target && verified && !target.check) target.check = verified
     if (!verified && target) {
       notice.value = `${row.name}: Jackett принял настройки. Выполняется фоновая проверка поиска…`
-      busy.value = false
+      clearRowBusy(row.id)
       stopJobTimer()
-      const verifyPromise = (checking.value[target.id] ? settled(target.id) : check(target, 'manual', true))
+      // Strictly sequential: the manual post-save check first, the stale-list pass after it.
+      void (checking.value[target.id] ? settled(target.id) : check(target, 'manual', true))
         .then(() => { if (alive && !activeJob.value && !editing.value) report(row.name, target.check || null) })
         .catch(() => {})
-      void autoCheck()
-      void verifyPromise
+        .then(() => autoCheck(row.id))
       return
     }
     report(row.name, verified)
   } catch (e: any) {
     if (!alive || op !== jobToken || e?.message === 'JOB_WAIT_CANCELLED') return
-    const code = e?.response?.data?.code || ''
+    const data = e?.response?.data || {}
+    const code = data.code || ''
     formErrorCode.value = code
-    const failed: Check | null = e?.response?.data?.check || null
+    const failed: Check | null = data.check || null
     const target = indexers.value.find(x => x.id === row.id)
     if (target && failed) { target.check = failed; if (!failed.ok) target.search_use = 'skipped' }
-    // Keep edits of ordinary fields (login, filters) unless the saved settings
-    // changed meanwhile; typed secrets and captcha answers are never kept.
-    const typed: Record<string, any> = {}
-    if (code !== 'config_changed_reload') {
-      for (const field of currentForm.fields || []) {
-        if (ordinary(field) && draft.value[field.id] !== initial.value[field.id]) typed[field.id] = draft.value[field.id]
-      }
+    // The open form is never destroyed: typed fields, chosen mirror and switches stay in place.
+    const kept = code === 'config_changed_reload' ? {} : keptEdits(currentForm)
+    const fresh = data.fresh_config
+    if (fresh && Array.isArray(fresh.fields) && fresh.revision) {
+      // Jackett returned the new captcha form with the rejection: no second slow config fetch.
+      form.value = fresh; formStale.value = false; resetDraft(); applyEdits(kept)
+      notice.value = messages.captcha_required; error.value = ''
+      await focusFormHeading()
+      return
     }
     if (code === 'captcha_required') notice.value = messages.captcha_required
     else error.value = failed ? `${failure(e)} Статус: ${verdict(failed)}.` : failure(e)
-
-    // Never replay a mutation automatically and never trigger another ~72s FlareSolverr
-    // reload loop after a timeout / 522 unreachable error. Only auto-reload when
-    // Jackett explicitly needs a fresh form (e.g. captcha, stale revision, auth).
-    form.value = null; draft.value = {}; initial.value = {}; cleared.value = {}
-    if (AUTO_RELOAD_CODES.has(code)) {
-      if (activeJob.value) activeJob.value = { ...activeJob.value, kind: 'config', step: 'requesting_jackett' }
-      try {
-        const freshForm = await fetchConfigForm(row, op)
-        if (alive && op === jobToken) {
-          form.value = freshForm; resetDraft()
-          for (const [id, value] of Object.entries(typed)) if (id in draft.value) draft.value[id] = value
-          await focusFormHeading()
-        }
-      } catch (reload: any) {
-        if (alive && op === jobToken && reload?.message !== 'JOB_WAIT_CANCELLED') {
-          close(); reloadTarget.value = row; notice.value = ''
-          if (!error.value) error.value = failure(reload)
-        }
-      }
-    } else {
-      editing.value = null
-      reloadTarget.value = row
-    }
+    // reload_required=false: the one-time form token is still valid, so the save can simply be retried.
+    formStale.value = data.reload_required === true || code === 'config_changed_reload'
+    // A consumed form means the typed secrets were already spent: they are dropped, ordinary fields stay.
+    if (formStale.value) for (const field of currentForm.fields) if (field.secret || isPassword(field)) { draft.value[field.id] = ''; cleared.value[field.id] = false }
+    if (formStale.value && AUTO_RELOAD_CODES.has(code)) await doReload(row, op, kept)
   } finally {
     for (const key of Object.keys(changes)) delete changes[key]
-    if (alive && op === jobToken) { busy.value = false; stopJobTimer() }
+    if (alive && op === jobToken) { clearRowBusy(row.id); stopJobTimer() }
   }
 }
 async function action(row: Indexer, kind: 'delete') {
-  if (busy.value || serviceBusy.value || kind !== 'delete') return
-  busy.value = true; error.value = ''; notice.value = ''; confirming.value = null
+  if (serviceBusy.value || kind !== 'delete' || holdsWrite(row)) return
+  // A read-only config fetch of this tracker is cancelled, never an obstacle for removing it.
+  if (activeJob.value?.indexerId === row.id && activeJob.value.kind === 'config') cancelWait()
+  if (editing.value?.id === row.id) close()
+  setRowBusy(row.id, 'delete'); error.value = ''; notice.value = ''; noteRow.value = row.id; confirming.value = null; offerConnected.value = false
   try {
     await axios.delete(path(row), { ...auth(), data: { confirm: row.id } })
     if (!alive) return
     notice.value = `${row.name}: подключение удалено из Jackett.`
-    await loadIndexers()
-  } catch (e) { if (alive) error.value = failure(e) }
-  finally { if (alive) busy.value = false }
+    await loadIndexers(true, true)
+  } catch (e: any) {
+    if (!alive) return
+    const job = e?.response?.data?.active_job
+    error.value = job ? `${failure(e)} Сейчас идёт: ${jobKindText[job.kind] || 'операция'}${job.elapsed_ms ? ` · ${Math.floor(job.elapsed_ms / 1000)} с` : ''}.` : failure(e)
+    if (job) void loadIndexers(false, true)
+  } finally { if (alive) clearRowBusy(row.id) }
 }
 // After an Admin add/remove of an instance: refresh the list and keep the
 // selection (and an open form) while that instance still exists.
@@ -524,17 +620,15 @@ defineExpose({ reloadInstances })
       <button type="button" :disabled="busy || loading" @click="load">Обновить</button>
     </header>
     <p v-if="loading" role="status">Загрузка поискового сервиса…</p>
-    <p v-if="error" class="jackett-error" role="alert">{{ error }}</p>
-    <p v-if="reloadTarget && !form" class="jackett-reload" role="status"><span>Автоматическая перезагрузка отключена, чтобы не вызывать повторное ожидание.</span><button type="button" :disabled="busy || serviceBusy" @click="open(reloadTarget)">Загрузить форму заново</button></p>
-    <p v-if="notice" class="jackett-notice" role="status">{{ notice }}</p>
-    <p v-if="waiting" class="jackett-wait" role="status"><span>{{ waiting }}</span><button v-if="activeJob" type="button" class="jackett-cancel" @click="cancelWait">Отменить ожидание</button></p>
+    <p v-if="error && !noteRow" class="jackett-error" role="alert">{{ error }}</p>
+    <p v-if="notice && !noteRow" class="jackett-notice" role="status">{{ notice }}</p>
     <p v-if="!loading && !error && !instances.length">Jackett ещё не подключён к Backend. Сначала установите общий поисковый сервис; открывать его порт в Интернет не нужно.</p>
     <template v-if="instances.length">
       <ServiceVersion v-if="selected" service="jackett" :target="selected" :locked="indexerBusy || !!updating.flaresolverr" :locked-reason="lockReason('flaresolverr')" @busy-change="setUpdating('jackett', $event)" @updated="afterUpdate" />
       <ServiceVersion v-if="selected" service="flaresolverr" :target="selected" :locked="indexerBusy || !!updating.jackett" :locked-reason="lockReason('jackett')" @busy-change="setUpdating('flaresolverr', $event)" @updated="afterUpdate" />
       <p v-if="serviceBusy" class="jackett-wait" role="status">{{ serviceBusyText }}</p>
       <div class="jackett-toolbar">
-        <label v-if="instances.length > 1">Поисковый сервис<select v-model="selected" :disabled="busy" @change="loadIndexers()"><option v-for="item in instances" :key="item.id" :value="item.id">{{ item.name }}</option></select></label>
+        <label v-if="instances.length > 1">Поисковый сервис<select v-model="selected" :disabled="busy" @change="switchInstance"><option v-for="item in instances" :key="item.id" :value="item.id">{{ item.name }}</option></select></label>
         <label>Трекеры<select v-model="filter" :disabled="busy" @change="changeFilter"><option value="configured">Подключённые ({{ connected }})</option><option value="all">Все доступные ({{ indexers.length }})</option></select></label>
         <label>Найти индексатор<input v-model="query" type="search" placeholder="Название или язык" :disabled="busy" @input="page = 1" /></label>
       </div>
@@ -545,27 +639,36 @@ defineExpose({ reloadInstances })
           <div class="jackett-row-main">
             <div class="jackett-name"><strong>{{ row.name }}</strong><span>{{ row.type }} · {{ row.language }} · <span :class="['jackett-status', statusKind(row)]">{{ status(row) }}</span></span></div>
             <div class="jackett-actions">
-              <button type="button" :disabled="busy || serviceBusy" @click="open(row)">{{ activeJob?.indexerId === row.id ? (activeJob.kind === 'config' ? `Открытие… ${activeJob.elapsedSec} с` : `Сохранение… ${activeJob.elapsedSec} с`) : (row.configured ? 'Настроить' : 'Подключить') }}</button>
-              <button v-if="row.configured" type="button" :disabled="busy || serviceBusy || !!checking[row.id]" @click="check(row, 'manual')">{{ checking[row.id] ? 'Проверка…' : 'Проверить' }}</button>
-              <button v-if="row.configured" type="button" class="danger" :disabled="busy || serviceBusy" @click="confirming = confirming?.id === row.id ? null : row; error = ''">Удалить</button>
+              <button type="button" :disabled="busy || serviceBusy || !!busyRows[row.id]" @click="open(row)">{{ activeJob?.indexerId === row.id ? (activeJob.kind === 'config' ? `Открытие… ${activeJob.elapsedSec} с` : `Сохранение… ${activeJob.elapsedSec} с`) : (row.configured ? 'Настроить' : 'Подключить') }}</button>
+              <button v-if="row.configured" type="button" :disabled="serviceBusy || !!checking[row.id] || holdsWrite(row)" @click="check(row, 'manual')">{{ checking[row.id] ? 'Проверка…' : 'Проверить' }}</button>
+              <button v-if="row.configured" type="button" class="danger" :disabled="serviceBusy || holdsWrite(row)" :title="holdsWrite(row) ? 'Идёт сохранение или проверка этого трекера: дождитесь завершения' : ''" @click="confirming = confirming?.id === row.id ? null : row; error = ''">Удалить</button>
             </div>
           </div>
+          <p v-if="httpOnly(row)" class="jackett-warning" role="note">Этот трекер не поддерживает HTTPS, а подключения по незащищённому каналу блокируются защитой: сохранение не пройдёт. <span v-if="row.id.startsWith('rutracker')">Воспользуйтесь RuTracker.org с официальным HTTPS-зеркалом.</span></p>
+          <p v-if="row.mirrors?.length" class="jackett-hint">Официальные HTTPS-зеркала: {{ row.mirrors.join(', ') }}</p>
+          <p v-if="serverJobText(row)" class="jackett-inline-wait" role="status">{{ serverJobText(row) }}</p>
+          <p v-if="reloadTarget?.id === row.id && !form" class="jackett-reload" role="status"><span>Форма не загрузилась. Автоматического повтора нет, чтобы не повторять долгое ожидание.</span><button type="button" :disabled="busy || serviceBusy || !!busyRows[row.id]" @click="open(reloadTarget!)">Загрузить форму заново</button></p>
+          <template v-if="rowMessage(row) && !(editing?.id === row.id && form)">
+            <p v-if="error" class="jackett-error" role="alert">{{ error }}</p>
+            <p v-if="notice" class="jackett-notice" role="status">{{ notice }} <button v-if="offerConnected" type="button" class="jackett-cancel" @click="showConnected">Перейти к подключённым</button></p>
+          </template>
           <div v-if="confirming?.id === row.id" class="jackett-confirm" role="group" aria-label="Подтверждение удаления">
             <p>Удалить настройки {{ confirming.name }} из Jackett? Сохранённая авторизация этого трекера будет удалена.</p>
             <div class="jackett-actions">
-              <button type="button" class="danger" :disabled="busy || serviceBusy" @click="action(confirming!, 'delete')">Да, удалить</button>
-              <button type="button" :disabled="busy" @click="confirming = null">Отмена</button>
+              <button type="button" class="danger" :disabled="serviceBusy || holdsWrite(confirming)" @click="action(confirming!, 'delete')">Да, удалить</button>
+              <button type="button" @click="confirming = null">Отмена</button>
             </div>
           </div>
           <div v-if="activeJob?.indexerId === row.id" class="jackett-inline-wait" role="status"><span>{{ jobStepText(activeJob) }}</span><button type="button" class="jackett-cancel" @click="cancelWait">Отменить ожидание</button></div>
           <form v-if="editing?.id === row.id && form" class="jackett-form" autocomplete="off" @submit.prevent="save">
-            <header class="jackett-heading"><h3 tabindex="-1">{{ editing.name }} · настройки</h3><button type="button" :disabled="busy" @click="close">Закрыть</button></header>
+            <header class="jackett-heading"><h3 tabindex="-1">{{ editing.name }} · настройки</h3><button type="button" :disabled="formBusy" @click="close">Закрыть</button></header>
             <p>Сохранённые пароли, cookie и ключи скрыты: пустое поле оставляет прежнее значение, удаление — отдельным переключателем. Обычные поля (логин, фильтры) показаны с сохранёнными значениями.</p>
             <p v-if="cookieOnly" class="jackett-cookie" role="note">Этот трекер использует авторизацию через Cookie (без логина и пароля). Войдите на сайт трекера в браузере, скопируйте Cookie из инструментов разработчика (F12) и вставьте в поле Cookie.</p>
             <p v-if="siteWarning" class="jackett-warning" role="note">{{ siteWarning }}</p>
             <p v-if="form.unsupported.length" class="jackett-error" role="alert">Для этого трекера требуется дополнительная проверка, пока не поддерживаемая здесь: {{ form.unsupported.join(', ') }}. Подключение не подтверждено.</p>
-            <fieldset :disabled="busy || serviceBusy"><legend class="sr-only">Параметры индексатора</legend>
-              <template v-for="(field, i) in form.fields" :key="`${i}:${field.id}`">
+            <p v-if="httpOnly(row)" class="jackett-warning" role="note">Трекер работает только по HTTP: сохранение будет отклонено политикой безопасности (нужно HTTPS).</p>
+            <fieldset :disabled="formBusy || serviceBusy"><legend class="sr-only">Параметры индексатора</legend>
+              <template v-for="(field, i) in form.fields" :key="field.id">
               <div v-if="isNote(field)" class="jackett-info" role="note"><strong v-if="field.label">{{ field.label }}</strong><p>{{ field.value }}</p></div>
               <div v-else-if="!hiddenField(field)" class="jackett-field">
                 <label :for="`jackett-field-${i}`">{{ field.label }}</label>
@@ -580,7 +683,10 @@ defineExpose({ reloadInstances })
               </div>
               </template>
             </fieldset>
-            <div class="jackett-actions"><button class="primary" type="submit" :disabled="busy || serviceBusy || !!form.unsupported.length">{{ busy ? `Выполняется…${activeJob ? ` ${activeJob.elapsedSec} с` : ''}` : 'Сохранить / продолжить настройку' }}</button><button v-if="activeJob?.indexerId === row.id" type="button" class="jackett-cancel" @click="cancelWait">Отменить ожидание</button></div>
+            <p v-if="rowMessage(row) && error" class="jackett-error" role="alert">{{ error }}</p>
+            <p v-if="rowMessage(row) && notice" class="jackett-notice" role="status">{{ notice }}</p>
+            <p v-if="formStale" class="jackett-warning" role="note">Одноразовая форма уже использована: обновите её из Jackett (это может занять до минуты). Введённые несекретные поля и зеркало сохранятся.</p>
+            <div class="jackett-actions"><button class="primary" type="submit" :disabled="formBusy || serviceBusy || formStale || !!form.unsupported.length">{{ formBusy ? `Выполняется…${activeJob ? ` ${activeJob.elapsedSec} с` : ''}` : (formErrorCode ? 'Повторить сохранение' : 'Сохранить / продолжить настройку') }}</button><button type="button" :disabled="formBusy || serviceBusy" @click="reloadForm">Перезагрузить форму из Jackett</button><button v-if="activeJob?.indexerId === row.id" type="button" class="jackett-cancel" @click="cancelWait">Отменить ожидание</button></div>
           </form>
         </li>
       </ul>
