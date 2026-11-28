@@ -102,13 +102,39 @@ test('new password and explicit clear have distinct semantics', async () => {
  const changes = requests.find(x => x.method === 'POST').body.changes
  assert.equal(changes.password.mode, 'replace'); assert.equal(changes.password.value, 'new-private'); assert.deepEqual(changes.cookie, { mode: 'clear' })
 })
-test('failed save clears entered secrets, reloads form and never automatically retries', async () => {
- const { state, requests, response } = setup(); await state.open(row); state.draft.value.password = 'new-private'
- response.error = { response: { data: { code: 'jackett_action_failed', error: 'raw-upstream-secret' } } }
+test('failed save keeps the open form and typed fields, shows the error inside the row and never re-fetches', async () => {
+ const { state, requests, response } = setup(); await state.open(row); state.draft.value.password = 'new-private'; state.draft.value.username = 'edited-user'
+ response.error = { response: { status: 502, data: { code: 'invalid_jackett_response', reload_required: false, error: 'raw-upstream-secret' } } }
  await state.save()
  assert.equal(requests.filter(x => x.method === 'POST').length, 1)
- assert.equal(state.draft.value.password, ''); assert.ok(state.error.value); assert.doesNotMatch(state.error.value, /raw-upstream/)
- assert.equal(state.notice.value, '')
+ assert.ok(state.form.value && state.editing.value.id === row.id)       // no collapse
+ assert.equal(state.draft.value.username, 'edited-user'); assert.equal(state.draft.value.password, 'new-private')  // valid token: plain retry
+ assert.equal(state.formStale.value, false); assert.equal(state.noteRow.value, row.id)
+ assert.ok(state.error.value); assert.doesNotMatch(state.error.value, /raw-upstream/); assert.equal(state.notice.value, '')
+ assert.equal(Object.keys(state.busyRows.value).length, 0)
+})
+test('tracker_auth_failed with a consumed form: no automatic reload, secrets dropped, edits and mirror kept, manual reload keeps them', async () => {
+ const { state, requests, response } = setup(); await state.open(row); state.draft.value.password = 'new-private'; state.draft.value.username = 'edited-user'
+ response.error = { response: { status: 502, data: { code: 'tracker_auth_failed', reload_required: true } } }
+ const fetchesAfterOpen = requests.filter(x => x.method === 'GET' && x.url.endsWith('/config')).length
+ await state.save()
+ assert.equal(requests.filter(x => x.method === 'GET' && x.url.endsWith('/config')).length, fetchesAfterOpen)   // no ~72 s auto loop
+ assert.ok(state.form.value); assert.equal(state.formStale.value, true)
+ assert.equal(state.draft.value.password, ''); assert.equal(state.draft.value.username, 'edited-user')
+ await state.reloadForm()
+ assert.equal(requests.filter(x => x.method === 'GET' && x.url.endsWith('/config')).length, fetchesAfterOpen + 1)
+ assert.equal(state.formStale.value, false); assert.equal(state.draft.value.username, 'edited-user'); assert.equal(state.draft.value.password, '')
+})
+test('captcha rejection carries the fresh form: shown at once, no second config fetch, typed fields kept, secrets not', async () => {
+ const { state, requests, response } = setup(); await state.open(row); state.draft.value.username = 'edited-user'; state.draft.value.password = 'p'
+ const fresh = { ...structuredClone(form), revision: 'fresh-revision' }
+ response.error = { response: { status: 409, data: { code: 'captcha_required', reload_required: true, fresh_config: fresh } } }
+ const before = requests.filter(x => x.method === 'GET' && x.url.endsWith('/config')).length
+ await state.save()
+ assert.equal(requests.filter(x => x.method === 'GET' && x.url.endsWith('/config')).length, before)
+ assert.equal(state.form.value.revision, 'fresh-revision'); assert.equal(state.formStale.value, false)
+ assert.equal(state.draft.value.username, 'edited-user'); assert.equal(state.draft.value.password, '')
+ assert.equal(state.notice.value, state.messages?.captcha_required ?? state.notice.value)
 })
 test('double submit cannot create concurrent writes', async () => {
  const { state, requests, response } = setup(); await state.open(row)
@@ -133,9 +159,11 @@ test('connected count stays global and switching to connected clears stale searc
  assert.equal(state.query.value, ''); assert.equal(state.page.value, 1)
  assert.equal(state.matched.value.length, 2); assert.equal(state.connected.value, 2)
 })
-test('successful save returns to complete connected list; failure preserves filter', async () => {
+test('successful save keeps filter and search (soft link to connected); failure preserves filter', async () => {
  const { state, response } = setup(); state.filter.value = 'all'; state.query.value = 'tracker'; await state.open(row); await state.save()
- assert.equal(state.filter.value, 'configured'); assert.equal(state.query.value, ''); assert.equal(state.page.value, 1)
+ // The list under the admin's hands does not jump: filter and search stay, a soft link offers the connected view.
+ assert.equal(state.filter.value, 'all'); assert.equal(state.query.value, 'tracker'); assert.equal(state.offerConnected.value, true)
+ state.showConnected(); assert.equal(state.filter.value, 'configured'); assert.equal(state.query.value, ''); assert.equal(state.page.value, 1)
  state.filter.value = 'all'; state.query.value = 'tracker'; await state.open(row); response.error = {}; await state.save()
  assert.equal(state.filter.value, 'all'); assert.equal(state.query.value, 'tracker')
 })
@@ -358,8 +386,8 @@ test('upstream 522 failure shows manual reload button and never auto-refetches G
  await state.save()
  assert.equal(requests.filter(x => x.method === 'GET' && x.url.endsWith('/config')).length, 0)
  assert.equal(requests.filter(x => x.url.endsWith('/config-jobs')).length, opensBeforeSave)
- assert.equal(state.form.value, null)
- assert.equal(state.reloadTarget.value.id, row.id)
+ assert.ok(state.form.value)            // the open form is not destroyed by a 522
+ assert.equal(state.formStale.value, true); assert.equal(state.reloadTarget.value, null)
  assert.match(state.error.value, /Error 522/)
 })
 test('cancelWait aborts active job polling, sends DELETE for config job, and unlocks the UI', async () => {
@@ -368,12 +396,12 @@ test('cancelWait aborts active job polling, sends DELETE for config job, and unl
  response.configJobResult = () => ({ status: 'pending', step: 'requesting_jackett', elapsed_ms: ++ticks * 1000 })
  const opening = state.open(row)
  await settle(); await settle()
- assert.equal(state.busy.value, true); assert.equal(state.activeJob.value.indexerId, row.id)
+ assert.equal(state.busyRows.value[row.id], 'config'); assert.equal(state.activeJob.value.indexerId, row.id)
  assert.ok(state.activeJob.value.jobId)
  const startedJobId = state.activeJob.value.jobId
  state.cancelWait()
  await opening
- assert.equal(state.busy.value, false); assert.equal(state.activeJob.value, null)
+ assert.deepEqual({ ...state.busyRows.value }, {}); assert.equal(state.activeJob.value, null)
  assert.match(state.notice.value, /остановлено/)
  assert.ok(requests.find(x => x.url.endsWith('/config-jobs')).signal.aborted)
  assert.ok(requests.some(x => x.method === 'DELETE' && x.url.endsWith(`/indexers/jobs/${startedJobId}`)))
@@ -432,4 +460,79 @@ test('unmount sends keepalive DELETE for active config job, delete confirmation 
  assert.ok(delKeepalive)
  assert.match(descriptor.template.content, /v-if="confirming\?\.id === row\.id" class="jackett-confirm"/)
  assert.match(source, /upstream_unreachable:/)
+})
+
+// ---- no-collapse / no-jump / per-row busy / server-side active jobs ----
+const rowB = { id: 'other', name: 'Other', configured: true, type: 'public', language: 'en-US' }
+test('list is replaced in place: never emptied while reloading, no async scroll, stable field keys', async () => {
+ const { state, hooks } = setup(); await hooks.mount()
+ const full = state.loadIndexers(); assert.equal(state.indexers.value.length, 1); await full; assert.equal(state.indexers.value.length, 1)
+ const quiet = state.loadIndexers(false, true); assert.equal(state.indexers.value.length, 1); await quiet
+ assert.doesNotMatch(source, /scrollIntoView/); assert.match(source, /focus\(\{ preventScroll: true \}\)/)
+ const loader = source.slice(source.indexOf('async function loadIndexers'), source.indexOf('// Resolves when the check already running'))
+ assert.ok(loader.length > 100); assert.doesNotMatch(loader, /indexers\.value = \[\]/)   // reload never goes through an empty list
+ const deleter = source.slice(source.indexOf('async function action('), source.indexOf('// After an Admin add/remove'))
+ assert.doesNotMatch(deleter, /indexers\.value = \[\]/)
+ assert.match(source, /:key="field\.id"/); assert.doesNotMatch(source, /:key="`\$\{i\}:/)
+})
+test('a slow tracker locks only its own row: other trackers can be checked and deleted meanwhile', async () => {
+ const { state, requests, response } = setup({ asyncJobs: true, fastPoll: true })
+ response.indexers = [row, rowB]
+ let ticks = 0; response.configJobResult = () => ({ status: 'pending', step: 'requesting_jackett', elapsed_ms: ++ticks * 1000 })
+ const opening = state.open(row); await settle(); await settle()
+ assert.deepEqual({ ...state.busyRows.value }, { [row.id]: 'config' })
+ await state.check(rowB, 'manual'); assert.ok(requests.some(x => x.method === 'POST' && x.url.endsWith('/indexers/other/check')))
+ await state.action(rowB, 'delete'); assert.ok(requests.some(x => x.method === 'DELETE' && x.url.endsWith('/indexers/other')))
+ const posts = requests.length; await state.open(row); assert.equal(requests.length, posts)   // same row is locked, no duplicate job
+ state.cancelWait(); await opening
+})
+test('delete during an active config-job cancels that job and goes through at once', async () => {
+ const { state, requests, response } = setup({ asyncJobs: true, fastPoll: true })
+ let ticks = 0; response.configJobResult = () => ({ status: 'pending', step: 'requesting_jackett', elapsed_ms: ++ticks * 1000 })
+ const opening = state.open(row); await settle(); await settle()
+ const jobId = state.activeJob.value.jobId
+ await state.action(row, 'delete'); await opening
+ assert.ok(requests.some(x => x.method === 'DELETE' && x.url.endsWith(`/indexers/jobs/${jobId}`)))
+ assert.ok(requests.some(x => x.method === 'DELETE' && x.url.endsWith('/indexers/tracker')))
+ assert.deepEqual({ ...state.busyRows.value }, {}); assert.equal(state.error.value, ''); assert.match(state.notice.value, /удалено/)
+})
+test('after F5 a server-side save locks its row, blocks delete, and unlocks itself when the job ends', async () => {
+ const { state, requests, response, hooks, jobResults } = setup({ asyncJobs: true, fastPoll: true })
+ let done = false
+ jobResults['save-9'] = () => ({ status: done ? 'ok' : 'pending', step: 'saving_jackett' })
+ response.indexers = [{ ...row, active_job: { kind: 'save', step: 'saving_jackett', elapsed_ms: 5000, own: true, job_id: 'save-9' } }]
+ await hooks.mount()
+ assert.equal(state.busyRows.value[row.id], 'save'); assert.match(state.serverJobText(state.indexers.value[0]), /сохранение/)
+ await state.action(row, 'delete'); assert.equal(requests.some(x => x.method === 'DELETE'), false)   // no pointless 409
+ response.indexers = [row]; done = true
+ for (let i = 0; i < 8; i++) await settle()
+ assert.deepEqual({ ...state.busyRows.value }, {}); assert.match(state.notice.value, /завершена/)
+})
+test('«Отменить ожидание» on a save keeps the row locked until the server finishes (no false 409)', async () => {
+ const { state, response, jobResults } = setup({ asyncJobs: true, fastPoll: true })
+ await state.open(row)
+ let done = false; response.saveJobResult = () => ({ status: done ? 'ok' : 'pending', step: 'saving_jackett', elapsed_ms: 1000 })
+ const saving = state.save(); await settle(); await settle()
+ assert.equal(state.busyRows.value[row.id], 'save'); state.cancelWait(); await saving
+ assert.equal(state.busyRows.value[row.id], 'save'); assert.match(state.notice.value, /завершается на сервере/)
+ done = true; for (let i = 0; i < 8; i++) await settle()
+ assert.equal(state.busyRows.value[row.id], undefined)
+})
+test('chosen mirror and login survive a manual form reload; HTTP-only trackers are flagged before saving', async () => {
+ const mirrored = { ...structuredClone(form), fields: form.fields.map(f => f.id === 'sitelink' ? { ...f, mirrors: ['https://tracker.example/', 'https://mirror.example/'] } : f) }
+ const { state, response } = setup(); response.form = mirrored; await state.open(row)
+ state.draft.value.sitelink = 'https://mirror.example/'; state.draft.value.username = 'edited-user'
+ response.error = { response: { status: 502, data: { code: 'tracker_auth_failed', reload_required: true } } }
+ await state.save(); await state.reloadForm()
+ assert.equal(state.draft.value.sitelink, 'https://mirror.example/'); assert.equal(state.draft.value.username, 'edited-user')
+ assert.equal(state.httpOnly({ https_supported: false, site_link_scheme: 'http' }), true)
+ assert.equal(state.httpOnly({ https_supported: true, site_link_scheme: 'https', mirrors: ['https://a/', 'https://b/'] }), false)
+ assert.match(source, /Этот трекер не поддерживает HTTPS/); assert.match(source, /Официальные HTTPS-зеркала/)
+})
+test('save never starts the stale-list pass in parallel with its own post-save check', async () => {
+ const { state, requests, response } = setup({ asyncJobs: true, fastPoll: true })
+ await state.open(row)
+ response.saveJobResult = { status: 'ok', result: { step: 'succeeded', elapsed_ms: 800, result_status: 200, ok: true, action: 'save', check: null, check_pending: true } }
+ await state.save(); for (let i = 0; i < 4; i++) await settle()
+ assert.equal(requests.filter(x => x.method === 'POST' && x.url.endsWith('/indexers/tracker/check')).length, 1)
 })
