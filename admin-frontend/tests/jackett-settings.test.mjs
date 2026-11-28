@@ -22,18 +22,58 @@ const form = { revision: 'revision', unsupported: [], fields: [
  { id: 'proxyurl', label: 'Proxy', type: 'inputstring', secret: false, saved: false, value: '' },
  { id: 'flag', type: 'inputbool', value: true },
  { id: 'sitelink', type: 'inputstring', value: 'https://tracker.example/' }] }
-function setup() {
- const requests = [], hooks = {}, response = { error: null, wait: null }
+function setup(opts = {}) {
+ const requests = [], hooks = {}, response = { error: null, wait: null, asyncJobs: !!opts.asyncJobs, configJobResult: null, saveJobResult: null }
+ let seq = 0
+ const jobResults = {}
  const axios = {
-  get: async (url) => { requests.push({ method: 'GET', url }); if (url.endsWith('/config')) return { data: structuredClone(response.form || form) }; if (url.endsWith('/indexers')) return { data: { indexers: structuredClone(response.indexers || [row]), observed_at: '2026-11-01T00:00:00Z' } }; return { data: { instances: [{ id: 'primary', name: 'Shared' }] } } },
-  post: async (url, body) => { requests.push({ method: 'POST', url, body: structuredClone(body) }); if (response.wait) await response.wait; if (response.error) throw response.error; if (url.endsWith('/check')) return { data: { check: structuredClone(response.check || null), throttled: false } }; return { data: structuredClone(response.save || { ok: true }) } },
+  get: async (url) => {
+   requests.push({ method: 'GET', url })
+   if (url.includes('/indexers/jobs/')) {
+    const id = url.split('/').pop()
+    const item = jobResults[id]
+    if (typeof item === 'function') return { data: item() }
+    return { data: structuredClone(item) }
+   }
+   if (url.endsWith('/config')) return { data: structuredClone(response.form || form) }
+   if (url.endsWith('/indexers')) return { data: { indexers: structuredClone(response.indexers || [row]), observed_at: '2026-11-01T00:00:00Z' } }
+   return { data: { instances: [{ id: 'primary', name: 'Shared' }] } }
+  },
+  post: async (url, body, config) => {
+   if (!response.asyncJobs && (url.endsWith('/config-jobs') || url.endsWith('/save-jobs'))) throw { response: { status: 404, data: {} } }
+   requests.push({ method: 'POST', url, body: structuredClone(body), signal: config?.signal })
+   if (response.wait) await response.wait
+   if (url.endsWith('/config-jobs')) {
+    const id = `cfg-${++seq}`
+    jobResults[id] = response.configJobResult || { status: 'ok', result: { step: 'succeeded', elapsed_ms: 1200, ...structuredClone(response.form || form) } }
+    return { data: { status: 'pending', job_id: id, step: 'requesting_jackett', elapsed_ms: 1, queued: true } }
+   }
+   if (url.endsWith('/save-jobs')) {
+    const id = `save-${++seq}`
+    jobResults[id] = response.saveJobResult || { status: 'ok', result: { step: 'succeeded', elapsed_ms: 1500, result_status: 200, ...structuredClone(response.save || { ok: true, action: 'save' }) } }
+    return { data: { status: 'pending', job_id: id, step: 'saving_jackett', elapsed_ms: 1, queued: true } }
+   }
+   if (response.error) throw response.error
+   if (url.endsWith('/check')) return { data: { check: structuredClone(response.check || null), throttled: false } }
+   return { data: structuredClone(response.save || { ok: true }) }
+  },
   delete: async (url, config) => { requests.push({ method: 'DELETE', url, body: config.data }); return { data: { ok: true } } },
  }
- const sandbox = { exports: {}, require: n => n === 'vue' ? { ...vue, onMounted: cb => { hooks.mount = cb }, onBeforeUnmount: cb => { hooks.unmount = cb } } : { default: axios, __esModule: true }, localStorage: { getItem: () => 'synthetic-admin' }, document: { querySelector: () => null } }
+ const fastTimeout = opts.fastPoll ? (cb) => { Promise.resolve().then(cb); return 0 } : globalThis.setTimeout
+ const sandbox = {
+  exports: {},
+  require: n => n === 'vue' ? { ...vue, onMounted: cb => { hooks.mount = cb }, onBeforeUnmount: cb => { hooks.unmount = cb } } : { default: axios, __esModule: true },
+  localStorage: { getItem: () => 'synthetic-admin' },
+  document: { querySelector: () => ({ focus() {}, scrollIntoView() {} }) },
+  setTimeout: fastTimeout,
+  setInterval: opts.fastPoll ? () => 0 : globalThis.setInterval,
+  clearInterval: globalThis.clearInterval,
+  AbortController: globalThis.AbortController,
+ }
  vm.runInNewContext(compiled, sandbox)
  const state = sandbox.exports.default.setup({}, { expose: () => {} })
  state.selected.value = 'primary'
- return { state, requests, hooks, response }
+ return { state, requests, hooks, response, jobResults }
 }
 test('settings compiles without HTML injection, raw errors or direct Jackett UI', () => {
  assert.deepEqual(compileTemplate({ source: descriptor.template.content, filename: 'JackettSettings.vue', id: 'j' }).errors, [])
@@ -289,4 +329,54 @@ test('login trackers keep «Show password» and get no Cookie hint', async () =>
  await state.open(row)
  assert.equal(state.cookieOnly.value, false); assert.equal(state.hasPassword.value, true)
  assert.equal(state.hiddenField(state.form.value.fields.at(-1)), false)
+})
+test('async config-jobs and save-jobs poll progress without hitting long sync HTTP requests', async () => {
+ const { state, requests, response } = setup({ asyncJobs: true, fastPoll: true })
+ let polls = 0
+ response.configJobResult = () => (++polls < 2
+  ? { status: 'pending', step: 'requesting_jackett', elapsed_ms: 6000 }
+  : { status: 'ok', result: { step: 'succeeded', elapsed_ms: 8200, warnings: ['upstream_tracker_unreachable'], ...structuredClone(form) } })
+ const verified = { checked_at: now(), ok: true, result_count: 15, error_code: null, duration_ms: 700, source: 'manual' }
+ response.save = { ok: true, action: 'save', playback_ready: false, check: verified }
+ await state.open(row)
+ assert.ok(state.form.value)
+ assert.match(state.siteWarning.value, /Error 522/)
+ assert.equal(requests.some(x => x.method === 'GET' && x.url.endsWith('/config')), false)
+ assert.ok(requests.some(x => x.method === 'POST' && x.url.endsWith('/config-jobs')))
+ await state.save()
+ assert.ok(requests.some(x => x.method === 'POST' && x.url.endsWith('/save-jobs')))
+ assert.equal(state.error.value, '')
+ assert.match(state.notice.value, /раздач: 15/)
+})
+test('upstream 522 failure shows manual reload button and never auto-refetches GET config', async () => {
+ const { state, requests, response } = setup({ asyncJobs: true, fastPoll: true })
+ const failed = { checked_at: now(), ok: false, result_count: null, error_code: 'indexer_error', duration_ms: 1200, source: 'manual' }
+ response.saveJobResult = { status: 'ok', result: { step: 'failed', code: 'upstream_tracker_unreachable', result_status: 502, reload_required: true, check: failed } }
+ await state.open(row)
+ const opensBeforeSave = requests.filter(x => x.url.endsWith('/config-jobs')).length
+ await state.save()
+ assert.equal(requests.filter(x => x.method === 'GET' && x.url.endsWith('/config')).length, 0)
+ assert.equal(requests.filter(x => x.url.endsWith('/config-jobs')).length, opensBeforeSave)
+ assert.equal(state.form.value, null)
+ assert.equal(state.reloadTarget.value.id, row.id)
+ assert.match(state.error.value, /Error 522/)
+})
+test('cancelWait aborts active job polling and unlocks the UI', async () => {
+ const { state, requests, response } = setup({ asyncJobs: true })
+ response.configJobResult = { status: 'pending', step: 'requesting_jackett', elapsed_ms: 12000 }
+ const opening = state.open(row)
+ await settle()
+ assert.equal(state.busy.value, true); assert.equal(state.activeJob.value.indexerId, row.id)
+ state.cancelWait()
+ await opening
+ assert.equal(state.busy.value, false); assert.equal(state.activeJob.value, null)
+ assert.match(state.notice.value, /остановлено/)
+ assert.ok(requests.find(x => x.url.endsWith('/config-jobs')).signal.aborted)
+})
+test('autoCheck skips background checks while opening or editing an indexer form', async () => {
+ const { state, requests, response } = setup({ asyncJobs: true, fastPoll: true })
+ state.indexers.value = [{ ...row, id: 'stale', check: null }]
+ state.editing.value = row
+ await state.autoCheck()
+ assert.equal(checks(requests).length, 0)
 })

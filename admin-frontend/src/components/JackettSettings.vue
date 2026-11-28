@@ -8,7 +8,9 @@ type Check = { checked_at: string; ok: boolean; result_count: number | null; err
 // search_use: whether viewer searches use it now; a failed check leaves it out for up to 24 h.
 type Indexer = { id: string; name: string; type: string; language: string; configured: boolean; has_error: boolean; check?: Check | null; search_use?: 'used' | 'skipped' | null }
 type Field = { id: string; label: string; type: string; value: any; options?: Record<string, string>; secret?: boolean; saved?: boolean }
-type Form = { fields: Field[]; revision: string; unsupported: string[] }
+type Form = { fields: Field[]; revision: string; unsupported: string[]; warnings?: string[] }
+type JobKind = 'config' | 'save' | 'test'
+type ActiveJob = { indexerId: string; indexerName: string; kind: JobKind; jobId: string | null; step: string; startedAt: number; elapsedSec: number }
 const base = '/api/v1/admin/torrent-search/instances'
 const instances = ref<{ id: string; name: string }[]>([])
 const selected = ref('')
@@ -41,12 +43,24 @@ const lockReason = (other: 'jackett' | 'flaresolverr') => updating.value[other]
   : 'Обновление недоступно, пока выполняется операция с индексаторами этого экземпляра (настройка или проверка).'
 // Explicit status of long Jackett requests (Cloudflare-protected trackers are solved via FlareSolverr).
 const waiting = ref('')
+const activeJob = ref<ActiveJob | null>(null)
+const reloadTarget = ref<Indexer | null>(null)
+const formErrorCode = ref('')
 // Older results are refreshed in the background when the list is opened.
 const STALE_MS = 30 * 60 * 1000
 let alive = true
 let generation = 0
-const auth = () => ({ headers: { Authorization: `Bearer ${localStorage.getItem('admin_token')}` }, timeout: 140000 })
+let jobToken = 0
+let pollAbort: AbortController | null = null
+let pollWake: (() => void) | null = null
+let elapsedTimer: ReturnType<typeof setInterval> | undefined
+const auth = (signal?: AbortSignal) => ({ headers: { Authorization: `Bearer ${localStorage.getItem('admin_token')}` }, timeout: 140000, ...(signal ? { signal } : {}) })
+const authShort = (signal?: AbortSignal) => ({ headers: { Authorization: `Bearer ${localStorage.getItem('admin_token')}` }, timeout: 15000, ...(signal ? { signal } : {}) })
+const POLL_INTERVAL = 1500
+const POLL_TIMEOUT = 180000
 const path = (row: Indexer) => `${base}/${encodeURIComponent(selected.value)}/indexers/${encodeURIComponent(row.id)}`
+const jobPath = (jobId: string) => `${base}/${encodeURIComponent(selected.value)}/indexers/jobs/${encodeURIComponent(jobId)}`
+const AUTO_RELOAD_CODES = new Set(['captcha_required', 'config_changed_reload', 'tracker_auth_failed', 'jackett_action_failed'])
 const messages: Record<string, string> = {
   jackett_registry_invalid: 'Служебное подключение Jackett настроено некорректно. Проверьте установку общего поискового сервиса.',
   jackett_auth_failed: 'Backend не смог авторизоваться в Jackett. Требуется проверить служебные настройки.',
@@ -59,6 +73,7 @@ const messages: Record<string, string> = {
   site_link_locked: 'Адрес трекера задаётся его проверенным определением в Jackett.',
   unsafe_tracker_site: 'Адрес трекера не прошёл проверку безопасности.',
   jackett_action_failed: 'Jackett не подтвердил операцию. Проверьте данные авторизации; форма будет обновлена. Подключение не считается успешным.',
+  upstream_tracker_unreachable: 'Трекер сейчас не отвечает (Error 522 / источник недоступен). Проверьте доступность сайта трекера или рабочее зеркало.',
   cloudflare_challenge: 'Сайт закрыт проверкой Cloudflare / требуется FlareSolverr или прокси.',
   captcha_required: 'Введите символы с новой картинки и нажмите «Сохранить / продолжить настройку». Если вход снова не удастся, проверьте логин и пароль.',
   connection_field_locked: 'Адреса и прокси трекера задаются его проверенным определением в Jackett.',
@@ -66,6 +81,7 @@ const messages: Record<string, string> = {
   tracker_auth_failed: 'Трекер отклонил вход: проверьте логин и пароль. Подключение не считается успешным.',
   tracker_timeout: 'Трекер не ответил вовремя. Подключение не подтверждено — повторите позже.',
   tracker_rate_limited: 'Трекер временно ограничил частоту запросов. Подключение не подтверждено — повторите позже.',
+  job_poll_timeout: 'Jackett не ответил вовремя на фоне. Обновите состояние перед повторной попыткой.',
 }
 const checkMessages: Record<string, string> = {
   cloudflare_403: 'Cloudflare 403 — сайт закрыт проверкой Cloudflare',
@@ -116,10 +132,74 @@ const cookieOnly = computed(() => {
 // Jackett's «Show password» toggle means nothing on a form without a password field.
 const passwordToggle = (field: Field) => field.type === 'inputbool' && (/^show_?password$/i.test(field.id) || /show\s*password|показать\s+пароль/i.test(field.label || ''))
 const hiddenField = (field: Field) => passwordToggle(field) && !hasPassword.value
+const siteWarning = computed(() => {
+  const f = form.value
+  if (!f) return ''
+  const warnings = new Set(f.warnings || [])
+  const notes = f.fields.filter(isNote).map(x => `${x.label || ''} ${x.value || ''}`).join(' ')
+  if (formErrorCode.value === 'upstream_tracker_unreachable' || warnings.has('upstream_tracker_unreachable') || /\berror\s*52[0-4]\b|tracker seems to be down/i.test(notes)) {
+    return 'Внимание: трекер отвечал ошибкой доступности (Error 522 / источник недоступен). Проверьте сайт трекера и указанное зеркало.'
+  }
+  if (formErrorCode.value === 'cloudflare_challenge' || warnings.has('cloudflare_protected') || /cloudflare|flaresolverr/i.test(notes)) {
+    return 'Трекер защищён Cloudflare: запросы проходят через FlareSolverr и обычно занимают 45–75 секунд.'
+  }
+  return ''
+})
+function jobStepText(job: ActiveJob | null) {
+  if (!job) return ''
+  const sec = job.elapsedSec > 0 ? ` · ${job.elapsedSec} с` : ''
+  if (job.step === 'queued') return `${job.indexerName}: ожидание очереди в Jackett…${sec}`
+  if (job.step === 'requesting_jackett') {
+    return job.elapsedSec >= 5
+      ? `${job.indexerName}: обход защиты Cloudflare через FlareSolverr (обычно 45–75 с)…${sec}`
+      : `${job.indexerName}: запрос настроек у Jackett…${sec}`
+  }
+  if (job.step === 'saving_jackett') {
+    return job.elapsedSec >= 5
+      ? `${job.indexerName}: сохранение и вход на трекер через FlareSolverr (может занять 1–2 мин)…${sec}`
+      : `${job.indexerName}: сохранение настроек в Jackett…${sec}`
+  }
+  if (job.step === 'testing_jackett') return `${job.indexerName}: тестовый запрос через Jackett…${sec}`
+  if (job.step === 'verifying_search') return `${job.indexerName}: настройки сохранены · проверочный поиск по трекеру…${sec}`
+  return `${job.indexerName}: обращение к Jackett…${sec}`
+}
+function stopJobTimer() {
+  if (typeof clearInterval === 'function' && elapsedTimer !== undefined) clearInterval(elapsedTimer)
+  elapsedTimer = undefined
+  if (pollAbort) { pollAbort.abort(); pollAbort = null }
+  if (pollWake) { const w = pollWake; pollWake = null; w() }
+  activeJob.value = null
+  waiting.value = ''
+}
+function startJobTracking(row: Indexer, kind: JobKind) {
+  stopJobTimer()
+  const startedAt = Date.now()
+  pollAbort = typeof AbortController !== 'undefined' ? new AbortController() : null
+  activeJob.value = { indexerId: row.id, indexerName: row.name, kind, jobId: null, step: kind === 'save' ? 'saving_jackett' : (kind === 'test' ? 'testing_jackett' : 'requesting_jackett'), startedAt, elapsedSec: 0 }
+  waiting.value = jobStepText(activeJob.value)
+  if (typeof setInterval === 'function') {
+    elapsedTimer = setInterval(() => {
+      if (!alive || !activeJob.value) return
+      activeJob.value = { ...activeJob.value, elapsedSec: Math.floor((Date.now() - startedAt) / 1000) }
+      waiting.value = jobStepText(activeJob.value)
+    }, 1000)
+  }
+  return ++jobToken
+}
+function cancelWait() {
+  if (!activeJob.value) return
+  const name = activeJob.value.indexerName
+  ++jobToken
+  stopJobTimer()
+  busy.value = false
+  error.value = ''
+  notice.value = `${name}: ожидание ответа в интерфейсе остановлено. Если операция ещё выполняется в Jackett, нажмите «Обновить» чуть позже.`
+}
 function failure(e: any) { return messages[e?.response?.data?.code] || 'Не удалось связаться с Jackett. Обновите состояние и повторите проверку.' }
 function showConnected() { filter.value = 'configured'; query.value = ''; page.value = 1 }
-function changeFilter() { if (filter.value === 'configured') query.value = ''; page.value = 1 }
-function close() { editing.value = null; form.value = null; draft.value = {}; initial.value = {}; cleared.value = {}; confirming.value = null }
+function changeFilter() { if (filter.value === 'configured') query.value = ''; page.value = 1; close() }
+function setPage(next: number) { page.value = next; close() }
+function close() { editing.value = null; form.value = null; draft.value = {}; initial.value = {}; cleared.value = {}; confirming.value = null; reloadTarget.value = null; formErrorCode.value = '' }
 function resetDraft() {
   draft.value = {}; initial.value = {}; cleared.value = {}
   for (const field of form.value?.fields || []) {
@@ -179,11 +259,15 @@ async function autoCheck() {
   const token = generation
   const stale = indexers.value.filter(x => x.configured && !fresh(x))
   // Sequential: never a burst of tracker searches; a reloaded list starts its own pass.
-  // A tracker checked meanwhile (e.g. right after its save) is not searched again.
-  for (const row of stale) { if (!alive || token !== generation) return; if (!fresh(row)) await check(row, 'auto') }
+  // Never start or continue background checks while editing or running an indexer job.
+  for (const row of stale) {
+    if (!alive || token !== generation) return
+    if (editing.value || activeJob.value) return
+    if (!fresh(row)) await check(row, 'auto')
+  }
 }
 async function load() {
-  loading.value = true; busy.value = true; error.value = ''; ++generation; close(); instances.value = []; selected.value = ''; indexers.value = []; observed.value = ''
+  loading.value = true; busy.value = true; error.value = ''; ++generation; ++jobToken; stopJobTimer(); close(); instances.value = []; selected.value = ''; indexers.value = []; observed.value = ''
   try {
     const { data } = await axios.get(base, auth())
     if (!alive) return
@@ -193,22 +277,110 @@ async function load() {
   } catch (e) { if (alive) error.value = failure(e) }
   finally { if (alive) { loading.value = false; busy.value = false } }
 }
+function waitPollTick(ms: number) {
+  return new Promise<void>(resolve => {
+    let settledTick = false
+    const done = () => {
+      if (settledTick) return
+      settledTick = true
+      if (pollWake === done) pollWake = null
+      resolve()
+    }
+    pollWake = done
+    setTimeout(done, ms)
+  })
+}
+async function pollJob(jobId: string, deadline: number, op: number): Promise<any> {
+  const start = Date.now()
+  if (activeJob.value && op === jobToken) {
+    activeJob.value = { ...activeJob.value, jobId }
+  }
+  while (alive && op === jobToken && Date.now() - start < deadline) {
+    await waitPollTick(POLL_INTERVAL)
+    if (!alive || op !== jobToken) throw new Error('JOB_WAIT_CANCELLED')
+    const { data } = await axios.get(jobPath(jobId), authShort(pollAbort?.signal))
+    if (!alive || op !== jobToken) throw new Error('JOB_WAIT_CANCELLED')
+    if (activeJob.value) {
+      const elapsedSec = typeof data?.elapsed_ms === 'number'
+        ? Math.floor(data.elapsed_ms / 1000)
+        : Math.floor((Date.now() - activeJob.value.startedAt) / 1000)
+      activeJob.value = { ...activeJob.value, step: data?.step || activeJob.value.step, elapsedSec }
+      waiting.value = jobStepText(activeJob.value)
+    }
+    if (data.status === 'ok') return data.result
+    if (data.status === 'error') throw { response: { status: 502, data: { code: 'jackett_action_failed' } } }
+  }
+  if (!alive || op !== jobToken) throw new Error('JOB_WAIT_CANCELLED')
+  throw { response: { status: 504, data: { code: 'job_poll_timeout' } } }
+}
+async function fetchConfigForm(row: Indexer, op: number): Promise<Form> {
+  let data: any
+  try {
+    const job = await axios.post(`${path(row)}/config-jobs`, null, authShort(pollAbort?.signal))
+    if (job.data?.job_id) {
+      const result = await pollJob(job.data.job_id, POLL_TIMEOUT, op)
+      if (result.step === 'failed') {
+        throw { response: { status: result.status || 502, data: { code: result.code } } }
+      }
+      data = result
+    } else {
+      data = job.data
+    }
+  } catch (jobErr: any) {
+    if (jobErr?.response?.status === 404 || jobErr?.response?.status === 405) {
+      const resp = await axios.get(`${path(row)}/config`, auth(pollAbort?.signal))
+      data = resp.data
+    } else {
+      throw jobErr
+    }
+  }
+  return data as Form
+}
+async function focusFormHeading() {
+  await nextTick()
+  const el = document.querySelector<HTMLElement>('.jackett-form h3')
+  el?.focus(); el?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })
+}
 async function open(row: Indexer) {
   if (busy.value || serviceBusy.value) return
   close(); busy.value = true; notice.value = ''; error.value = ''
-  waiting.value = `${row.name}: открытие настроек через Jackett… Если трекер защищён Cloudflare, проверку решает FlareSolverr — это может занять около минуты.`
+  const op = startJobTracking(row, 'config')
   try {
-    const { data } = await axios.get(`${path(row)}/config`, auth())
-    if (!alive) return
-    editing.value = row; form.value = data; resetDraft(); await nextTick(); document.querySelector<HTMLElement>('.jackett-form h3')?.focus()
-  } catch (e) { if (alive) error.value = failure(e) }
-  finally { if (alive) { busy.value = false; waiting.value = '' } }
+    const data = await fetchConfigForm(row, op)
+    if (!alive || op !== jobToken) return
+    editing.value = row; form.value = data; resetDraft()
+    await focusFormHeading()
+  } catch (e: any) {
+    if (!alive || op !== jobToken || e?.message === 'JOB_WAIT_CANCELLED') return
+    reloadTarget.value = row
+    error.value = failure(e)
+  } finally {
+    if (alive && op === jobToken) { busy.value = false; stopJobTimer() }
+  }
+}
+async function submitSaveForm(row: Indexer, revision: string, changes: Record<string, any>, op: number) {
+  try {
+    const job = await axios.post(`${path(row)}/save-jobs`, { revision, changes }, authShort(pollAbort?.signal))
+    if (!job.data?.job_id) return job.data
+    const result = await pollJob(job.data.job_id, POLL_TIMEOUT, op)
+    if (result.step === 'failed') {
+      throw { response: { status: result.result_status || 502, data: result } }
+    }
+    return result
+  } catch (jobErr: any) {
+    if (jobErr?.response?.status === 404 || jobErr?.response?.status === 405) {
+      const resp = await axios.post(`${path(row)}/config`, { revision, changes }, auth(pollAbort?.signal))
+      return resp.data
+    }
+    throw jobErr
+  }
 }
 async function save() {
   if (!editing.value || !form.value || busy.value || serviceBusy.value) return
   const row = editing.value
+  const currentForm = form.value
   const changes: Record<string, any> = {}
-  for (const field of form.value.fields) {
+  for (const field of currentForm.fields) {
     if (field.type === 'displayimage' || isNote(field) || hiddenField(field) || locked(field)) continue
     const value = draft.value[field.id]
     if (field.secret) {
@@ -220,52 +392,70 @@ async function save() {
       if (typeof value === 'string' && value !== initial.value[field.id]) changes[field.id] = { mode: 'replace', value }
     } else changes[field.id] = { mode: 'replace', value }
   }
-  busy.value = true; error.value = ''; notice.value = ''
-  waiting.value = `${row.name}: сохранение и проверочный поиск через Jackett… При защите Cloudflare (FlareSolverr) это может занять 1–2 минуты.`
+  busy.value = true; error.value = ''; notice.value = ''; formErrorCode.value = ''
+  const op = startJobTracking(row, 'save')
   try {
-    const { data } = await axios.post(`${path(row)}/config`, { revision: form.value.revision, changes }, auth())
-    if (!alive) return
+    const data = await submitSaveForm(row, currentForm.revision, changes, op)
+    if (!alive || op !== jobToken) return
     // The backend confirms a save with one real Torznab search (data.check); with
     // too little time left it leaves that check to this page (check_pending).
     let verified: Check | null = data?.check || null
     showConnected(); close(); await loadIndexers()
-    if (!alive) return
+    if (!alive || op !== jobToken) return
     const target = indexers.value.find(x => x.id === row.id)
     if (target && verified && !target.check) target.check = verified
     if (!verified && target) {
       notice.value = `${row.name}: Jackett принял настройки. Выполняется проверочный поиск по трекеру…`
       if (checking.value[target.id]) await settled(target.id)
       else await check(target, 'manual', true)
-      if (!alive) return
+      if (!alive || op !== jobToken) return
       verified = target.check || null
     }
     report(row.name, verified)
   } catch (e: any) {
-    if (!alive) return
-    const code = e?.response?.data?.code
-    // A rejected save is recorded as a failed check: the list shows the reason.
+    if (!alive || op !== jobToken || e?.message === 'JOB_WAIT_CANCELLED') return
+    const code = e?.response?.data?.code || ''
+    formErrorCode.value = code
     const failed: Check | null = e?.response?.data?.check || null
     const target = indexers.value.find(x => x.id === row.id)
     if (target && failed) { target.check = failed; if (!failed.ok) target.search_use = 'skipped' }
     // Keep edits of ordinary fields (login, filters) unless the saved settings
     // changed meanwhile; typed secrets and captcha answers are never kept.
     const typed: Record<string, any> = {}
-    if (code !== 'config_changed_reload') for (const field of form.value?.fields || []) if (ordinary(field) && draft.value[field.id] !== initial.value[field.id]) typed[field.id] = draft.value[field.id]
+    if (code !== 'config_changed_reload') {
+      for (const field of currentForm.fields || []) {
+        if (ordinary(field) && draft.value[field.id] !== initial.value[field.id]) typed[field.id] = draft.value[field.id]
+      }
+    }
     if (code === 'captcha_required') notice.value = messages.captcha_required
     else error.value = failed ? `${failure(e)} Статус: ${verdict(failed)}.` : failure(e)
-    // Never replay a mutation automatically. A fresh form brings a new captcha
-    // image and a new single-use snapshot.
+
+    // Never replay a mutation automatically and never trigger another ~72s FlareSolverr
+    // reload loop after a timeout / 522 unreachable error. Only auto-reload when
+    // Jackett explicitly needs a fresh form (e.g. captcha, stale revision, auth).
     form.value = null; draft.value = {}; initial.value = {}; cleared.value = {}
-    try {
-      const { data } = await axios.get(`${path(row)}/config`, auth())
-      if (alive) {
-        form.value = data; resetDraft()
-        for (const [id, value] of Object.entries(typed)) if (id in draft.value) draft.value[id] = value
+    if (AUTO_RELOAD_CODES.has(code)) {
+      if (activeJob.value) activeJob.value = { ...activeJob.value, kind: 'config', step: 'requesting_jackett' }
+      try {
+        const freshForm = await fetchConfigForm(row, op)
+        if (alive && op === jobToken) {
+          form.value = freshForm; resetDraft()
+          for (const [id, value] of Object.entries(typed)) if (id in draft.value) draft.value[id] = value
+          await focusFormHeading()
+        }
+      } catch (reload: any) {
+        if (alive && op === jobToken && reload?.message !== 'JOB_WAIT_CANCELLED') {
+          close(); reloadTarget.value = row; notice.value = ''
+          if (!error.value) error.value = failure(reload)
+        }
       }
-    } catch (reload) { if (alive) { close(); notice.value = ''; if (!error.value) error.value = failure(reload) } }
+    } else {
+      editing.value = null
+      reloadTarget.value = row
+    }
   } finally {
     for (const key of Object.keys(changes)) delete changes[key]
-    if (alive) { busy.value = false; waiting.value = '' }
+    if (alive && op === jobToken) { busy.value = false; stopJobTimer() }
   }
 }
 async function action(row: Indexer, kind: 'delete') {
@@ -294,7 +484,7 @@ async function reloadInstances() {
   } catch (e) { if (alive) error.value = failure(e) }
 }
 onMounted(load)
-onBeforeUnmount(() => { alive = false; ++generation; close() })
+onBeforeUnmount(() => { alive = false; ++generation; ++jobToken; stopJobTimer(); close() })
 function setUpdating(service: 'jackett' | 'flaresolverr', value: boolean) { updating.value = { ...updating.value, [service]: value } }
 // After an update of Jackett/FlareSolverr the indexers are read again from the restarted service.
 async function afterUpdate() { if (alive && selected.value) await loadIndexers() }
@@ -309,8 +499,9 @@ defineExpose({ reloadInstances })
     </header>
     <p v-if="loading" role="status">Загрузка поискового сервиса…</p>
     <p v-if="error" class="jackett-error" role="alert">{{ error }}</p>
+    <p v-if="reloadTarget && !form" class="jackett-reload" role="status"><span>Автоматическая перезагрузка отключена, чтобы не вызывать повторное ожидание.</span><button type="button" :disabled="busy || serviceBusy" @click="open(reloadTarget)">Загрузить форму заново</button></p>
     <p v-if="notice" class="jackett-notice" role="status">{{ notice }}</p>
-    <p v-if="waiting" class="jackett-wait" role="status">{{ waiting }}</p>
+    <p v-if="waiting" class="jackett-wait" role="status"><span>{{ waiting }}</span><button v-if="activeJob" type="button" class="jackett-cancel" @click="cancelWait">Отменить ожидание</button></p>
     <p v-if="!loading && !error && !instances.length">Jackett ещё не подключён к Backend. Сначала установите общий поисковый сервис; открывать его порт в Интернет не нужно.</p>
     <template v-if="instances.length">
       <ServiceVersion v-if="selected" service="jackett" :target="selected" :locked="indexerBusy || !!updating.flaresolverr" :locked-reason="lockReason('flaresolverr')" @busy-change="setUpdating('jackett', $event)" @updated="afterUpdate" />
@@ -325,39 +516,47 @@ defineExpose({ reloadInstances })
       <p v-if="observed" class="jackett-meta">Состояние Jackett: {{ observed }}. Статус — результат реального поиска через Jackett по каждому трекеру (сохранение настроек тоже подтверждается таким поиском); результаты старше 30 минут перепроверяются автоматически. Рабочие трекеры сами используются поиском раздач; трекер с ошибкой проверки исключается из него до успешной проверки (не дольше 24 ч). Это не проверка воспроизведения.</p>
       <ul class="jackett-list" aria-label="Индексаторы">
         <li v-for="row in visible" :key="row.id">
-          <div class="jackett-name"><strong>{{ row.name }}</strong><span>{{ row.type }} · {{ row.language }} · <span :class="['jackett-status', statusKind(row)]">{{ status(row) }}</span></span></div>
-          <div class="jackett-actions"><button type="button" :disabled="busy || serviceBusy" @click="open(row)">{{ row.configured ? 'Настроить' : 'Подключить' }}</button><button v-if="row.configured" type="button" :disabled="busy || serviceBusy || !!checking[row.id]" @click="check(row, 'manual')">{{ checking[row.id] ? 'Проверка…' : 'Проверить' }}</button><button v-if="row.configured" type="button" class="danger" :disabled="busy || serviceBusy" @click="confirming = row">Удалить</button></div>
+          <div class="jackett-row-main">
+            <div class="jackett-name"><strong>{{ row.name }}</strong><span>{{ row.type }} · {{ row.language }} · <span :class="['jackett-status', statusKind(row)]">{{ status(row) }}</span></span></div>
+            <div class="jackett-actions">
+              <button type="button" :disabled="busy || serviceBusy" @click="open(row)">{{ activeJob?.indexerId === row.id ? (activeJob.kind === 'config' ? `Открытие… ${activeJob.elapsedSec} с` : `Сохранение… ${activeJob.elapsedSec} с`) : (row.configured ? 'Настроить' : 'Подключить') }}</button>
+              <button v-if="row.configured" type="button" :disabled="busy || serviceBusy || !!checking[row.id]" @click="check(row, 'manual')">{{ checking[row.id] ? 'Проверка…' : 'Проверить' }}</button>
+              <button v-if="row.configured" type="button" class="danger" :disabled="busy || serviceBusy" @click="confirming = row">Удалить</button>
+            </div>
+          </div>
+          <div v-if="activeJob?.indexerId === row.id" class="jackett-inline-wait" role="status"><span>{{ jobStepText(activeJob) }}</span><button type="button" class="jackett-cancel" @click="cancelWait">Отменить ожидание</button></div>
+          <form v-if="editing?.id === row.id && form" class="jackett-form" autocomplete="off" @submit.prevent="save">
+            <header class="jackett-heading"><h3 tabindex="-1">{{ editing.name }} · настройки</h3><button type="button" :disabled="busy" @click="close">Закрыть</button></header>
+            <p>Сохранённые пароли, cookie и ключи скрыты: пустое поле оставляет прежнее значение, удаление — отдельным переключателем. Обычные поля (логин, фильтры) показаны с сохранёнными значениями.</p>
+            <p v-if="cookieOnly" class="jackett-cookie" role="note">Этот трекер использует авторизацию через Cookie (без логина и пароля). Войдите на сайт трекера в браузере, скопируйте Cookie из инструментов разработчика (F12) и вставьте в поле Cookie.</p>
+            <p v-if="siteWarning" class="jackett-warning" role="note">{{ siteWarning }}</p>
+            <p v-if="form.unsupported.length" class="jackett-error" role="alert">Для этого трекера требуется дополнительная проверка, пока не поддерживаемая здесь: {{ form.unsupported.join(', ') }}. Подключение не подтверждено.</p>
+            <fieldset :disabled="busy || serviceBusy"><legend class="sr-only">Параметры индексатора</legend>
+              <template v-for="(field, i) in form.fields" :key="`${i}:${field.id}`">
+              <div v-if="isNote(field)" class="jackett-info" role="note"><strong v-if="field.label">{{ field.label }}</strong><p>{{ field.value }}</p></div>
+              <div v-else-if="!hiddenField(field)" class="jackett-field">
+                <label :for="`jackett-field-${i}`">{{ field.label }}</label>
+                <img v-if="field.type === 'displayimage' && typeof field.value === 'string' && field.value.startsWith('data:image/')" :id="`jackett-field-${i}`" class="jackett-captcha" :src="field.value" alt="Код проверки (CAPTCHA)" referrerpolicy="no-referrer" />
+                <input v-else-if="field.type === 'inputbool'" :id="`jackett-field-${i}`" v-model="draft[field.id]" type="checkbox" />
+                <select v-else-if="field.type === 'inputselect'" :id="`jackett-field-${i}`" v-model="draft[field.id]"><option v-for="(label, value) in field.options" :key="value" :value="value">{{ label }}</option></select>
+                <select v-else-if="field.type === 'inputcheckbox'" :id="`jackett-field-${i}`" v-model="draft[field.id]" multiple><option v-for="(label, value) in field.options" :key="value" :value="value">{{ label }}</option></select>
+                <input v-else :id="`jackett-field-${i}`" v-model="draft[field.id]" :type="field.secret ? 'password' : 'text'" :readonly="locked(field)" :disabled="field.secret && cleared[field.id]" :placeholder="field.saved && field.secret ? 'Сохранено · оставить без изменений' : ''" :autocomplete="field.secret ? 'new-password' : 'off'" maxlength="16384" />
+                <label v-if="field.secret && field.saved" class="jackett-clear"><input v-model="cleared[field.id]" type="checkbox" />Удалить сохранённое значение</label>
+              </div>
+              </template>
+            </fieldset>
+            <div class="jackett-actions"><button class="primary" type="submit" :disabled="busy || serviceBusy || !!form.unsupported.length">{{ busy ? `Выполняется…${activeJob ? ` ${activeJob.elapsedSec} с` : ''}` : 'Сохранить / продолжить настройку' }}</button><button v-if="activeJob?.indexerId === row.id" type="button" class="jackett-cancel" @click="cancelWait">Отменить ожидание</button></div>
+          </form>
         </li>
       </ul>
       <p v-if="!busy && !visible.length">{{ filter === 'configured' && !connected ? 'Подключённых трекеров пока нет. Выберите «Все доступные», чтобы добавить индексатор.' : 'Индексаторы не найдены.' }}</p>
-      <nav v-if="pages > 1" class="jackett-actions" aria-label="Страницы индексаторов"><button :disabled="busy || page <= 1" @click="page--">Назад</button><span>{{ Math.min(page, pages) }} / {{ pages }}</span><button :disabled="busy || page >= pages" @click="page++">Далее</button></nav>
+      <nav v-if="pages > 1" class="jackett-actions" aria-label="Страницы индексаторов"><button :disabled="busy || page <= 1" @click="setPage(page - 1)">Назад</button><span>{{ Math.min(page, pages) }} / {{ pages }}</span><button :disabled="busy || page >= pages" @click="setPage(page + 1)">Далее</button></nav>
       <div v-if="confirming" class="jackett-confirm" role="group" aria-label="Подтверждение удаления"><p>Удалить настройки {{ confirming.name }} из Jackett? Сохранённая авторизация этого трекера будет удалена.</p><div class="jackett-actions"><button class="danger" :disabled="busy || serviceBusy" @click="action(confirming!, 'delete')">Да, удалить</button><button :disabled="busy" @click="confirming = null">Отмена</button></div></div>
-      <form v-if="editing && form" class="jackett-form" autocomplete="off" @submit.prevent="save">
-        <header class="jackett-heading"><h3 tabindex="-1">{{ editing.name }} · настройки</h3><button type="button" :disabled="busy" @click="close">Закрыть</button></header>
-        <p>Сохранённые пароли, cookie и ключи скрыты: пустое поле оставляет прежнее значение, удаление — отдельным переключателем. Обычные поля (логин, фильтры) показаны с сохранёнными значениями.</p>
-        <p v-if="cookieOnly" class="jackett-cookie" role="note">Этот трекер использует авторизацию через Cookie (без логина и пароля). Войдите на сайт трекера в браузере, скопируйте Cookie из инструментов разработчика (F12) и вставьте в поле Cookie.</p>
-        <p v-if="form.unsupported.length" class="jackett-error" role="alert">Для этого трекера требуется дополнительная проверка, пока не поддерживаемая здесь: {{ form.unsupported.join(', ') }}. Подключение не подтверждено.</p>
-        <fieldset :disabled="busy || serviceBusy"><legend class="sr-only">Параметры индексатора</legend>
-          <template v-for="(field, i) in form.fields" :key="`${i}:${field.id}`">
-          <div v-if="isNote(field)" class="jackett-info" role="note"><strong v-if="field.label">{{ field.label }}</strong><p>{{ field.value }}</p></div>
-          <div v-else-if="!hiddenField(field)" class="jackett-field">
-            <label :for="`jackett-field-${i}`">{{ field.label }}</label>
-            <img v-if="field.type === 'displayimage' && typeof field.value === 'string' && field.value.startsWith('data:image/')" :id="`jackett-field-${i}`" class="jackett-captcha" :src="field.value" alt="Код проверки (CAPTCHA)" referrerpolicy="no-referrer" />
-            <input v-else-if="field.type === 'inputbool'" :id="`jackett-field-${i}`" v-model="draft[field.id]" type="checkbox" />
-            <select v-else-if="field.type === 'inputselect'" :id="`jackett-field-${i}`" v-model="draft[field.id]"><option v-for="(label, value) in field.options" :key="value" :value="value">{{ label }}</option></select>
-            <select v-else-if="field.type === 'inputcheckbox'" :id="`jackett-field-${i}`" v-model="draft[field.id]" multiple><option v-for="(label, value) in field.options" :key="value" :value="value">{{ label }}</option></select>
-            <input v-else :id="`jackett-field-${i}`" v-model="draft[field.id]" :type="field.secret ? 'password' : 'text'" :readonly="locked(field)" :disabled="field.secret && cleared[field.id]" :placeholder="field.saved && field.secret ? 'Сохранено · оставить без изменений' : ''" :autocomplete="field.secret ? 'new-password' : 'off'" maxlength="16384" />
-            <label v-if="field.secret && field.saved" class="jackett-clear"><input v-model="cleared[field.id]" type="checkbox" />Удалить сохранённое значение</label>
-          </div>
-          </template>
-        </fieldset>
-        <button class="primary" type="submit" :disabled="busy || serviceBusy || !!form.unsupported.length">{{ busy ? 'Выполняется…' : 'Сохранить / продолжить настройку' }}</button>
-      </form>
     </template>
   </section>
 </template>
 
 <style scoped>
-.jackett-status.ok{color:#7ee2a8}.jackett-wait{color:#8fc3ff;border-left:3px solid #8fc3ff;padding-left:12px}.jackett-status.bad{color:#ff9b9b}.jackett-check-all{margin-left:12px}
-.jackett-panel{margin:0 0 24px;padding:24px;border:1px solid var(--ui-border,#39404b);border-radius:12px;background:var(--ui-surface,#171d27);color:var(--ui-text,#f5f6f8);font-size:16px;line-height:1.5;min-width:0}.jackett-panel *{box-sizing:border-box}.jackett-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}.jackett-heading h2{margin:0;font-size:20px}.jackett-heading h3{margin:0;font-size:18px}.jackett-panel p{margin:8px 0 16px;color:var(--ui-text-muted,#b9c1cf)}.jackett-panel button,.jackett-panel input:not([type=checkbox]),.jackett-panel select{font:inherit;border:1px solid var(--ui-border,#4e5869);border-radius:8px;background:var(--ui-surface,#171d27);color:var(--ui-text,#f5f6f8);min-height:44px;padding:8px 12px;max-width:100%}.jackett-panel button{cursor:pointer;white-space:normal}.jackett-panel button:disabled{opacity:.55;cursor:wait}.jackett-panel :focus-visible{outline:2px solid #f6cf4b;outline-offset:3px}.jackett-panel input[type=checkbox]{width:20px;height:20px;accent-color:#f6cf4b}.jackett-toolbar{display:flex;flex-wrap:wrap;gap:16px;margin:20px 0 8px}.jackett-toolbar label{display:grid;gap:8px;flex:1;min-width:180px}.jackett-meta{font-size:14px}.jackett-list{list-style:none;margin:16px 0;padding:0}.jackett-list li{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:16px 0;border-bottom:1px solid var(--ui-border,#39404b)}.jackett-name{min-width:0;overflow-wrap:anywhere}.jackett-name span{display:block;font-size:14px;color:var(--ui-text-muted,#b9c1cf)}.jackett-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.jackett-panel .danger{color:#ffaaa5}.jackett-panel .jackett-error{color:#ffb6af;border-left:3px solid #ff8a80;padding-left:12px}.jackett-panel .jackett-notice{color:#a8e8bc;border-left:3px solid #71ce90;padding-left:12px}.jackett-form,.jackett-confirm{margin-top:24px;padding-top:24px;border-top:1px solid var(--ui-border,#39404b)}.jackett-form fieldset{border:0;padding:0;margin:16px 0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.jackett-field{min-width:0;display:flex;flex-direction:column;gap:8px}.jackett-field>label{overflow-wrap:anywhere}.jackett-captcha{max-width:100%;height:auto;align-self:flex-start;background:#fff;border-radius:6px;padding:4px}.jackett-clear{display:flex;align-items:center;gap:8px;font-size:14px;min-height:44px}.jackett-panel .primary{background:#f6cf4b;border-color:#f6cf4b;color:#171717}.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}.jackett-info{grid-column:1/-1;min-width:0;padding:10px 12px;border-left:3px solid #8fc3ff;border-radius:0 8px 8px 0;background:rgba(143,195,255,.08);overflow-wrap:anywhere}.jackett-info strong{display:block;font-size:14px}.jackett-panel .jackett-info p{margin:4px 0 0;white-space:pre-line;font-size:14px}.jackett-panel .jackett-cookie{color:var(--ui-text,#f5f6f8);padding:10px 12px;border-left:3px solid #f6cf4b;border-radius:0 8px 8px 0;background:rgba(246,207,75,.08)}@media(max-width:640px){.jackett-panel{padding:16px}.jackett-heading{flex-wrap:wrap}.jackett-list li{align-items:flex-start;flex-direction:column}.jackett-form fieldset{grid-template-columns:1fr}.jackett-toolbar label{min-width:100%;width:100%}.jackett-actions{width:100%}.jackett-actions button{flex:1}.jackett-form .primary{width:100%}}
+.jackett-status.ok{color:#7ee2a8}.jackett-wait,.jackett-inline-wait{color:#8fc3ff;border-left:3px solid #8fc3ff;padding:8px 12px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;background:rgba(143,195,255,.06);border-radius:0 8px 8px 0}.jackett-status.bad{color:#ff9b9b}.jackett-check-all{margin-left:12px}
+.jackett-panel{margin:0 0 24px;padding:24px;border:1px solid var(--ui-border,#39404b);border-radius:12px;background:var(--ui-surface,#171d27);color:var(--ui-text,#f5f6f8);font-size:16px;line-height:1.5;min-width:0}.jackett-panel *{box-sizing:border-box}.jackett-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}.jackett-heading h2{margin:0;font-size:20px}.jackett-heading h3{margin:0;font-size:18px}.jackett-panel p{margin:8px 0 16px;color:var(--ui-text-muted,#b9c1cf)}.jackett-panel button,.jackett-panel input:not([type=checkbox]),.jackett-panel select{font:inherit;border:1px solid var(--ui-border,#4e5869);border-radius:8px;background:var(--ui-surface,#171d27);color:var(--ui-text,#f5f6f8);min-height:44px;padding:8px 12px;max-width:100%}.jackett-panel button{cursor:pointer;white-space:normal}.jackett-panel button:disabled{opacity:.55;cursor:wait}.jackett-panel :focus-visible{outline:2px solid #f6cf4b;outline-offset:3px}.jackett-panel input[type=checkbox]{width:20px;height:20px;accent-color:#f6cf4b}.jackett-toolbar{display:flex;flex-wrap:wrap;gap:16px;margin:20px 0 8px}.jackett-toolbar label{display:grid;gap:8px;flex:1;min-width:180px}.jackett-meta{font-size:14px}.jackett-list{list-style:none;margin:16px 0;padding:0}.jackett-list li{display:flex;flex-direction:column;gap:12px;padding:16px 0;border-bottom:1px solid var(--ui-border,#39404b)}.jackett-row-main{display:flex;align-items:center;justify-content:space-between;gap:16px;width:100%}.jackett-name{min-width:0;overflow-wrap:anywhere}.jackett-name span{display:block;font-size:14px;color:var(--ui-text-muted,#b9c1cf)}.jackett-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.jackett-panel .danger{color:#ffaaa5}.jackett-panel .jackett-error{color:#ffb6af;border-left:3px solid #ff8a80;padding-left:12px}.jackett-panel .jackett-notice{color:#a8e8bc;border-left:3px solid #71ce90;padding-left:12px}.jackett-reload{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-left:3px solid #f6cf4b;background:rgba(246,207,75,.08);border-radius:0 8px 8px 0}.jackett-panel .jackett-warning{color:#ffe08a;padding:10px 12px;border-left:3px solid #f6cf4b;border-radius:0 8px 8px 0;background:rgba(246,207,75,.1)}.jackett-cancel{min-height:36px;padding:6px 12px;font-size:14px}.jackett-form,.jackett-confirm{margin-top:8px;padding-top:16px;border-top:1px dashed var(--ui-border,#39404b)}.jackett-form fieldset{border:0;padding:0;margin:16px 0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.jackett-field{min-width:0;display:flex;flex-direction:column;gap:8px}.jackett-field>label{overflow-wrap:anywhere}.jackett-captcha{max-width:100%;height:auto;align-self:flex-start;background:#fff;border-radius:6px;padding:4px}.jackett-clear{display:flex;align-items:center;gap:8px;font-size:14px;min-height:44px}.jackett-panel .primary{background:#f6cf4b;border-color:#f6cf4b;color:#171717}.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}.jackett-info{grid-column:1/-1;min-width:0;padding:10px 12px;border-left:3px solid #8fc3ff;border-radius:0 8px 8px 0;background:rgba(143,195,255,.08);overflow-wrap:anywhere}.jackett-info strong{display:block;font-size:14px}.jackett-panel .jackett-info p{margin:4px 0 0;white-space:pre-line;font-size:14px}.jackett-panel .jackett-cookie{color:var(--ui-text,#f5f6f8);padding:10px 12px;border-left:3px solid #f6cf4b;border-radius:0 8px 8px 0;background:rgba(246,207,75,.08)}@media(max-width:640px){.jackett-panel{padding:16px}.jackett-heading{flex-wrap:wrap}.jackett-row-main{align-items:flex-start;flex-direction:column}.jackett-form fieldset{grid-template-columns:1fr}.jackett-toolbar label{min-width:100%;width:100%}.jackett-actions{width:100%}.jackett-actions button{flex:1}.jackett-form .primary{width:100%}}
 </style>
