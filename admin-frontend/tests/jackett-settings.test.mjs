@@ -59,7 +59,7 @@ function setup(opts = {}) {
   },
   delete: async (url, config) => { requests.push({ method: 'DELETE', url, body: config.data }); return { data: { ok: true } } },
  }
- const fastTimeout = opts.fastPoll ? (cb) => { Promise.resolve().then(cb); return 0 } : globalThis.setTimeout
+ const fastTimeout = opts.fastPoll ? (cb) => globalThis.setTimeout(cb, 0) : globalThis.setTimeout
  const sandbox = {
   exports: {},
   require: n => n === 'vue' ? { ...vue, onMounted: cb => { hooks.mount = cb }, onBeforeUnmount: cb => { hooks.unmount = cb } } : { default: axios, __esModule: true },
@@ -361,17 +361,55 @@ test('upstream 522 failure shows manual reload button and never auto-refetches G
  assert.equal(state.reloadTarget.value.id, row.id)
  assert.match(state.error.value, /Error 522/)
 })
-test('cancelWait aborts active job polling and unlocks the UI', async () => {
- const { state, requests, response } = setup({ asyncJobs: true })
- response.configJobResult = { status: 'pending', step: 'requesting_jackett', elapsed_ms: 12000 }
+test('cancelWait aborts active job polling, sends DELETE for config job, and unlocks the UI', async () => {
+ const { state, requests, response } = setup({ asyncJobs: true, fastPoll: true })
+ let ticks = 0
+ response.configJobResult = () => ({ status: 'pending', step: 'requesting_jackett', elapsed_ms: ++ticks * 1000 })
  const opening = state.open(row)
- await settle()
+ await settle(); await settle()
  assert.equal(state.busy.value, true); assert.equal(state.activeJob.value.indexerId, row.id)
+ assert.ok(state.activeJob.value.jobId)
+ const startedJobId = state.activeJob.value.jobId
  state.cancelWait()
  await opening
  assert.equal(state.busy.value, false); assert.equal(state.activeJob.value, null)
  assert.match(state.notice.value, /остановлено/)
  assert.ok(requests.find(x => x.url.endsWith('/config-jobs')).signal.aborted)
+ assert.ok(requests.some(x => x.method === 'DELETE' && x.url.endsWith(`/indexers/jobs/${startedJobId}`)))
+})
+test('official sitelink mirrors are selectable while proxy/url fields stay locked', async () => {
+ const { state, requests, response } = setup({ asyncJobs: true, fastPoll: true })
+ response.form = {
+  ...structuredClone(form),
+  fields: [
+   ...structuredClone(form.fields.filter(f => f.id !== 'sitelink')),
+   { id: 'sitelink', label: 'Site Link', type: 'inputstring', secret: false, saved: true, value: 'https://rutracker.org/', mirrors: ['https://rutracker.org/', 'https://rutracker.net/'] },
+  ],
+ }
+ await state.open(row)
+ const siteField = state.form.value.fields.find(f => f.id === 'sitelink')
+ const proxyField = state.form.value.fields.find(f => f.id === 'proxyurl')
+ assert.deepEqual(state.sitelinkOptions(siteField), ['https://rutracker.org/', 'https://rutracker.net/'])
+ assert.equal(state.locked(siteField), false)
+ assert.equal(state.locked(proxyField), true)
+ assert.match(descriptor.template.content, /v-else-if="sitelinkOptions\(field\)"/)
+ state.draft.value.sitelink = 'https://rutracker.net/'
+ await state.save()
+ const saveReq = requests.find(x => x.url.endsWith('/save-jobs'))
+ assert.deepEqual(saveReq.body.changes.sitelink, { mode: 'replace', value: 'https://rutracker.net/' })
+})
+test('async save unlocks UI immediately while check_pending runs in background', async () => {
+ const { state, requests, response } = setup({ asyncJobs: true, fastPoll: true })
+ await state.open(row)
+ let finishCheck
+ response.saveJobResult = { status: 'ok', result: { step: 'succeeded', elapsed_ms: 800, result_status: 200, ok: true, action: 'save', check: null, check_pending: true } }
+ await state.save()
+ assert.equal(state.busy.value, false)
+ assert.equal(state.form.value, null)
+ response.wait = new Promise(r => { finishCheck = r })
+ await settle()
+ assert.equal(checks(requests).length, 1)
+ if (finishCheck) finishCheck()
 })
 test('autoCheck skips background checks while opening or editing an indexer form', async () => {
  const { state, requests, response } = setup({ asyncJobs: true, fastPoll: true })

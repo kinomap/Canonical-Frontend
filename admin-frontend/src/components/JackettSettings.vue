@@ -7,7 +7,7 @@ import ServiceVersion from './ServiceVersion.vue'
 type Check = { checked_at: string; ok: boolean; result_count: number | null; error_code: string | null; duration_ms?: number | null; source?: string }
 // search_use: whether viewer searches use it now; a failed check leaves it out for up to 24 h.
 type Indexer = { id: string; name: string; type: string; language: string; configured: boolean; has_error: boolean; check?: Check | null; search_use?: 'used' | 'skipped' | null }
-type Field = { id: string; label: string; type: string; value: any; options?: Record<string, string>; secret?: boolean; saved?: boolean }
+type Field = { id: string; label: string; type: string; value: any; options?: Record<string, string>; mirrors?: string[]; secret?: boolean; saved?: boolean }
 type Form = { fields: Field[]; revision: string; unsupported: string[]; warnings?: string[] }
 type JobKind = 'config' | 'save' | 'test'
 type ActiveJob = { indexerId: string; indexerName: string; kind: JobKind; jobId: string | null; step: string; startedAt: number; elapsedSec: number }
@@ -116,8 +116,9 @@ function report(name: string, c: Check | null) {
 }
 const statusKind = (row: Indexer) => (!row.configured || !row.check ? 'unknown' : row.check.ok ? 'ok' : 'bad')
 const TEXT = ['inputstring', 'password', 'inputtags']
-// Mirrors the backend: tracker addresses/proxies are never edited here.
-const locked = (field: Field) => field.id === 'sitelink' || /url|proxy|serveraddress/i.test(field.id)
+const sitelinkOptions = (field: Field) => field.id === 'sitelink' && Array.isArray(field.mirrors) && field.mirrors.length > 1 ? field.mirrors : null
+// Mirrors the backend: tracker addresses/proxies stay locked unless Jackett provides official HTTPS mirrors.
+const locked = (field: Field) => (field.id === 'sitelink' ? !sitelinkOptions(field) : /url|proxy|serveraddress/i.test(field.id))
 const ordinary = (field: Field) => !field.secret && TEXT.includes(field.type) && !locked(field) && !/captcha/i.test(field.id)
 // Jackett notes (displayinfo): plain text from the backend, shown as notes, never sent back.
 const isNote = (field: Field) => field.type === 'displayinfo'
@@ -188,12 +189,15 @@ function startJobTracking(row: Indexer, kind: JobKind) {
 }
 function cancelWait() {
   if (!activeJob.value) return
-  const name = activeJob.value.indexerName
+  const { indexerName, jobId, kind } = activeJob.value
   ++jobToken
   stopJobTimer()
   busy.value = false
   error.value = ''
-  notice.value = `${name}: ожидание ответа в интерфейсе остановлено. Если операция ещё выполняется в Jackett, нажмите «Обновить» чуть позже.`
+  if (jobId && kind === 'config') {
+    void axios.delete(jobPath(jobId), authShort()).catch(() => {})
+  }
+  notice.value = `${indexerName}: ожидание ответа в интерфейсе остановлено. Можно сразу открыть другой индексатор.`
 }
 function failure(e: any) { return messages[e?.response?.data?.code] || 'Не удалось связаться с Jackett. Обновите состояние и повторите проверку.' }
 function showConnected() { filter.value = 'configured'; query.value = ''; page.value = 1 }
@@ -214,14 +218,14 @@ const pages = computed(() => Math.max(1, Math.ceil(matched.value.length / 20)))
 const visible = computed(() => matched.value.slice((Math.min(page.value, pages.value) - 1) * 20, Math.min(page.value, pages.value) * 20))
 const connected = computed(() => indexers.value.filter(x => x.configured).length)
 
-async function loadIndexers() {
+async function loadIndexers(runAuto = true) {
   const token = ++generation
   busy.value = true; error.value = ''; close(); indexers.value = []; observed.value = ''
   try {
     const { data } = await axios.get(`${base}/${encodeURIComponent(selected.value)}/indexers`, auth())
     if (!alive || token !== generation) return
     indexers.value = data.indexers; observed.value = new Date(data.observed_at).toLocaleString(); page.value = 1
-    void autoCheck()
+    if (runAuto) void autoCheck()
   } catch (e) { if (alive && token === generation) error.value = failure(e) }
   finally { if (alive && token === generation) busy.value = false }
 }
@@ -397,19 +401,23 @@ async function save() {
   try {
     const data = await submitSaveForm(row, currentForm.revision, changes, op)
     if (!alive || op !== jobToken) return
-    // The backend confirms a save with one real Torznab search (data.check); with
-    // too little time left it leaves that check to this page (check_pending).
+    // The backend returns immediately once Jackett saves; Torznab check runs
+    // non-blocking in the background so other trackers can be connected at once.
     let verified: Check | null = data?.check || null
-    showConnected(); close(); await loadIndexers()
+    showConnected(); close(); await loadIndexers(!!verified)
     if (!alive || op !== jobToken) return
     const target = indexers.value.find(x => x.id === row.id)
     if (target && verified && !target.check) target.check = verified
     if (!verified && target) {
-      notice.value = `${row.name}: Jackett принял настройки. Выполняется проверочный поиск по трекеру…`
-      if (checking.value[target.id]) await settled(target.id)
-      else await check(target, 'manual', true)
-      if (!alive || op !== jobToken) return
-      verified = target.check || null
+      notice.value = `${row.name}: Jackett принял настройки. Выполняется фоновая проверка поиска…`
+      busy.value = false
+      stopJobTimer()
+      const verifyPromise = (checking.value[target.id] ? settled(target.id) : check(target, 'manual', true))
+        .then(() => { if (alive && !activeJob.value && !editing.value) report(row.name, target.check || null) })
+        .catch(() => {})
+      void autoCheck()
+      void verifyPromise
+      return
     }
     report(row.name, verified)
   } catch (e: any) {
@@ -508,7 +516,7 @@ defineExpose({ reloadInstances })
       <ServiceVersion v-if="selected" service="flaresolverr" :target="selected" :locked="indexerBusy || !!updating.jackett" :locked-reason="lockReason('jackett')" @busy-change="setUpdating('flaresolverr', $event)" @updated="afterUpdate" />
       <p v-if="serviceBusy" class="jackett-wait" role="status">{{ serviceBusyText }}</p>
       <div class="jackett-toolbar">
-        <label v-if="instances.length > 1">Поисковый сервис<select v-model="selected" :disabled="busy" @change="loadIndexers"><option v-for="item in instances" :key="item.id" :value="item.id">{{ item.name }}</option></select></label>
+        <label v-if="instances.length > 1">Поисковый сервис<select v-model="selected" :disabled="busy" @change="loadIndexers()"><option v-for="item in instances" :key="item.id" :value="item.id">{{ item.name }}</option></select></label>
         <label>Трекеры<select v-model="filter" :disabled="busy" @change="changeFilter"><option value="configured">Подключённые ({{ connected }})</option><option value="all">Все доступные ({{ indexers.length }})</option></select></label>
         <label>Найти индексатор<input v-model="query" type="search" placeholder="Название или язык" :disabled="busy" @input="page = 1" /></label>
       </div>
@@ -540,6 +548,7 @@ defineExpose({ reloadInstances })
                 <input v-else-if="field.type === 'inputbool'" :id="`jackett-field-${i}`" v-model="draft[field.id]" type="checkbox" />
                 <select v-else-if="field.type === 'inputselect'" :id="`jackett-field-${i}`" v-model="draft[field.id]"><option v-for="(label, value) in field.options" :key="value" :value="value">{{ label }}</option></select>
                 <select v-else-if="field.type === 'inputcheckbox'" :id="`jackett-field-${i}`" v-model="draft[field.id]" multiple><option v-for="(label, value) in field.options" :key="value" :value="value">{{ label }}</option></select>
+                <select v-else-if="sitelinkOptions(field)" :id="`jackett-field-${i}`" v-model="draft[field.id]"><option v-for="mirror in sitelinkOptions(field)" :key="mirror" :value="mirror">{{ mirror }}</option></select>
                 <input v-else :id="`jackett-field-${i}`" v-model="draft[field.id]" :type="field.secret ? 'password' : 'text'" :readonly="locked(field)" :disabled="field.secret && cleared[field.id]" :placeholder="field.saved && field.secret ? 'Сохранено · оставить без изменений' : ''" :autocomplete="field.secret ? 'new-password' : 'off'" maxlength="16384" />
                 <label v-if="field.secret && field.saved" class="jackett-clear"><input v-model="cleared[field.id]" type="checkbox" />Удалить сохранённое значение</label>
               </div>
