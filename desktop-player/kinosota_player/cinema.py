@@ -51,6 +51,10 @@ SHADOW_DEPTH = 0.18         # Fade-shadow: the intro dims by up to 18 % mid-diss
 # neither for the film nor for a Pre-roll: the intro plays to the end of its clip (see CinemaSurface._intro_holds).
 MIN_INTRO_MS = 5000         # The intro runs at least 5 s when the film is ready at that mark; otherwise to its end.
 NO_INTRO_MAX_HOLD_MS = 0      # Intro switched off in the admin: the film starts on its first decoded frame.
+# 0.2.9: a film that is decoded and visibly filling its cache (>= INTRO_GATE_PROGRESS_S) at the 5 s mark gets one short
+# grace before the gate latches the full clip: it is seconds from ready, not a cold stream.
+INTRO_GATE_GRACE_MS = 800
+INTRO_GATE_PROGRESS_S = 1.0
 PRESTART_CACHE_SECONDS = 2.5  # Buffered film seconds wanted before it is shown...
 PRESTART_MAX_HOLD_MS = 4000   # ...but a decoded first frame never waits longer than this.
 READY_POLL_MS = 100
@@ -739,6 +743,8 @@ class CinemaSurface(QObject):
         self.failure = ''
         self.presented_at = None
         self.intro_frame_at = None
+        self._grace_used = False
+        self._stages = {}
         self.intro_full_clip = False    # Latched at MIN_INTRO_MS: the film was not ready, the intro plays to its end.
         self._intro_decided = False
         self._intro_released_at = None
@@ -967,6 +973,9 @@ class CinemaSurface(QObject):
     # Intro gate ---------------------------------------------------------------------------------------------
     def _arm_intro_gate(self):
         self.intro_full_clip = False
+        self._grace_used = False
+        self._stages = {}
+        self.intro_mark.setInterval(MIN_INTRO_MS)
         self._intro_released_at = None
         self._intro_decided = False
         self.intro_mark.stop()
@@ -981,14 +990,49 @@ class CinemaSurface(QObject):
         cached = film.get('demuxer-cache-duration')
         return (isinstance(cached, (int, float)) and cached >= PRESTART_CACHE_SECONDS) or film.get('demuxer-cache-idle') is True
 
+    def _film_progressing(self):
+        """Decoded and visibly filling its cache: a film that will be ready within a moment."""
+        film = self.handles.get('film')
+        if film is None or self.film_frame_at is None:
+            return False
+        cached = film.get('demuxer-cache-duration')
+        return isinstance(cached, (int, float)) and cached >= INTRO_GATE_PROGRESS_S
+
     def _decide_intro_gate(self):
         """At the 5 s mark: a film that is not ready yet means the intro is never cut, it plays to its end."""
         self.intro_mark.stop()
         if self._intro_decided:
             return
+        if (self.intro_choice.enabled and not self._grace_used and not self._film_buffered()
+                and self._film_progressing()):
+            # Seconds from ready: one short look again before the clip is held to its end.
+            self._grace_used = True
+            self.intro_mark.setInterval(INTRO_GATE_GRACE_MS)
+            self.intro_mark.start()
+            return
         self._intro_decided = True
+        self._stage('gate_full_clip' if self.intro_choice.enabled and not self._film_buffered() else 'gate_min_intro')
         if self.intro_choice.enabled and not self._film_buffered():
             self.intro_full_clip = True
+
+    def _stage(self, name):
+        """One info line per prestart stage, in ms since present(); never a URL or a token."""
+        if name in self._stages or self.presented_at is None:
+            return
+        self._stages[name] = elapsed = (time.monotonic() - self.presented_at) * 1000
+        log.info('prestart %s +%.0f ms', name, elapsed)
+
+    def prestart_stages(self):
+        return dict(self._stages)
+
+    def prestart_clip_active(self):
+        """True while the intro clip or a Pre-roll owns the screen: the splash shows no buffering text over it."""
+        if self.phase not in ('warmup', 'intro', 'failed'):
+            return False
+        ad = self._ad
+        if ad is not None and ad['state'] in ('pending', 'queued', 'playing'):
+            return True
+        return bool(self.intro_choice.enabled and 'intro' in self.handles and self._intro_holds(time.monotonic()))
 
     def _intro_clip_ended(self):
         intro = self.handles.get('intro')
@@ -1003,7 +1047,11 @@ class CinemaSurface(QObject):
         if (now - self.presented_at) * 1000 < MIN_INTRO_MS:
             return True
         if not self._intro_decided:
+            if self._grace_used and self.intro_mark.isActive():
+                return True  # The grace look is running: its own timer decides, a poll never uses it up.
             self._decide_intro_gate()
+            if not self._intro_decided:
+                return True  # The grace look has just started.
         return self.intro_full_clip and not self._intro_clip_ended()
 
     def _intro_release_at(self, now):
@@ -1213,6 +1261,7 @@ class CinemaSurface(QObject):
         self.phase = 'warmup'
         self._loaded_core = film
         self._watch_frames()  # Also a reconnect from a playing film: its new first frame must reach the screen.
+        self._stage('load_film')
         film.command('loadfile', url, 'replace')
 
     def stop_film(self):
@@ -1354,6 +1403,8 @@ class CinemaSurface(QObject):
                     break
 
     def _event(self, name, player, event):
+        if name == 'film' and event.id == libmpv.EVENT_FILE_LOADED:
+            self._stage('file_loaded')
         if event.id == libmpv.EVENT_PLAYBACK_RESTART:
             self.view.arm(name)
             if name == 'ad':
@@ -1420,6 +1471,7 @@ class CinemaSurface(QObject):
             self.film_frame_at = now
             if self.film_loaded_at is not None:
                 log.info('Film first frame decoded after %.0f ms', (now - self.film_loaded_at) * 1000)
+            self._stage('first_frame')
             self.ready_timer.start()
             self._check_ready()
 
@@ -1432,6 +1484,8 @@ class CinemaSurface(QObject):
         if film is None:
             return
         now = time.monotonic()
+        if self._film_buffered():
+            self._stage('buffered')
         if self._ad_holds(now):
             return  # Intro -> Pre-roll -> film: the warmed-up film waits for the ad.
         with_intro = self.intro_choice.enabled
@@ -1451,6 +1505,7 @@ class CinemaSurface(QObject):
         self.ready_timer.stop()
         self.phase = 'dissolve'
         self.film_started_at = time.monotonic()
+        self._stage('dissolve')
         self.timeline = Timeline()
         if self._fullscreen is not None:
             film.try_set('fullscreen', self._fullscreen)
@@ -1692,6 +1747,15 @@ class CinemaEngine:
                 return self._start_external(url, extra_args, error)
             raise
         self._external = None
+
+    def warm_in_surface(self, attempt):
+        """0.2.9: the first start of a launch under the cinema surface hands the stream to libmpv at once.
+
+        The separate warm-up GET (own TLS handshake, 64 KiB thrown away) used to run BEFORE libmpv opened the stream, so
+        the film started buffering only after it, seconds into the intro. libmpv reconnects itself (FILM_OPTIONS) and a
+        failed first attempt is retried by the launch with the blocking warm-up (attempt > 0). One connection per
+        stream token matters too: the node answers 429 above four."""
+        return attempt == 0 and self._external is None and not self._surface_failed()
 
     def _start_external(self, url, extra_args, reason):
         log.warning('Cinema surface unavailable (%s): this launch continues in the external mpv window', reason)
