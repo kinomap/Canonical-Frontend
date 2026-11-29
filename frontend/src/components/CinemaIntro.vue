@@ -36,7 +36,19 @@ async function begin() {
   const media = video.value
   if (!media || still || !enabled) return
   audio = attachIntroAudio(media)
-  emit('started', await startIntro(media))
+  const result = await startIntro(media)
+  // A strict autoplay policy started the intro muted: the viewer's next gesture brings the sound in.
+  if (result === 'muted') armUnmute(media)
+  emit('started', result)
+}
+
+const UNMUTE_EVENTS = ['pointerdown', 'touchstart', 'keydown'] as const
+let disarmUnmute: (() => void) | null = null
+function armUnmute(media: HTMLMediaElement) {
+  if (typeof window === 'undefined') return
+  const unmute = () => { disarmUnmute?.(); if (!ending) media.muted = false }
+  disarmUnmute = () => { UNMUTE_EVENTS.forEach((name) => window.removeEventListener(name, unmute)); disarmUnmute = null }
+  UNMUTE_EVENTS.forEach((name) => window.addEventListener(name, unmute, { passive: true }))
 }
 
 /** Sound out over the dissolve, then pause. Safe to call more than once. */
@@ -72,7 +84,7 @@ onMounted(() => {
   void loadIntroConfig()
   if (props.active) void begin()
 })
-onBeforeUnmount(() => { void end() })
+onBeforeUnmount(() => { disarmUnmute?.(); void end() })
 defineExpose({ end, enabled, holding })
 </script>
 
@@ -85,6 +97,7 @@ defineExpose({ end, enabled, holding })
       ref="video"
       class="cinema-intro__media"
       :poster="poster"
+      crossorigin="anonymous"
       playsinline
       preload="auto"
       disablepictureinpicture

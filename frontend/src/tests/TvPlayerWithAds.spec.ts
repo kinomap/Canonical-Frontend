@@ -21,6 +21,8 @@ const api = vi.hoisted(() => ({
 }))
 const intro = vi.hoisted(() => ({ enabled: true }))
 
+// The film's first bytes (one Range request to its Media Node) answer at once in these tests; see introGate.spec.ts.
+vi.mock('@/lib/cinemaIntro', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/lib/cinemaIntro')>()), probeFilmBytes: vi.fn(async () => 'ready') }))
 vi.mock('@/api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/client')>()
   return {

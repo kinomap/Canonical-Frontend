@@ -234,6 +234,7 @@ describe('player proportions, launch screen and closing the codec notice',()=>{
   time=0.05;await el.trigger('timeupdate');expect(overlay().classes()).not.toContain('is-hidden')
   expect(w.get('[data-testid="torrent-video-wrap"]').attributes('aria-busy')).toBe('true')
   // Moving frames: the intro dissolves into the film and the film sound rises from silence.
+  for(const c of w.findAll('.cinema-intro video'))await c.trigger('ended') // The clip played out: a film not ready at the 5 s mark waits for it.
   time=0.2;await el.trigger('timeupdate')
   expect(film.muted).toBe(false);expect(film.volume).toBeLessThan(0.2)
   expect(overlay().classes()).toContain('is-hidden');expect(overlay().attributes('aria-hidden')).toBe('true')
@@ -250,6 +251,7 @@ describe('player proportions, launch screen and closing the codec notice',()=>{
   const play=vi.fn(()=>{paused=false;return Promise.resolve()})
   Object.defineProperties(film,{play:{configurable:true,value:play},paused:{configurable:true,get:()=>paused},currentTime:{configurable:true,get:()=>time},videoWidth:{configurable:true,get:()=>1280},videoHeight:{configurable:true,get:()=>720}})
   await el.trigger('loadedmetadata');await el.trigger('playing')
+  for(const c of w.findAll('.cinema-intro video'))await c.trigger('ended') // The clip played out: a film not ready at the 5 s mark waits for it.
   time=0.3;await el.trigger('timeupdate')
   expect(w.get('[data-testid="launch-overlay"]').classes()).toContain('is-hidden');expect(film.muted).toBe(false)
   paused=true // WebKit pauses an autoplayed video that turns audible outside a user gesture.
@@ -336,6 +338,7 @@ describe('a voice that is not the first track: the browser plays the first track
   const play=vi.fn(()=>{paused=false;return Promise.resolve()})
   Object.defineProperties(film,{play:{configurable:true,value:play},paused:{configurable:true,get:()=>paused},currentTime:{configurable:true,get:()=>time},videoWidth:{configurable:true,get:()=>1920},videoHeight:{configurable:true,get:()=>1080}})
   await el.trigger('loadedmetadata');await el.trigger('playing')
+  for(const c of w.findAll('.cinema-intro video'))await c.trigger('ended') // The clip played out: a film not ready at the 5 s mark waits for it.
   time=0.3;await el.trigger('timeupdate')
   expect(w.get('[data-testid="launch-overlay"]').classes()).toContain('is-hidden')
   // The first track sounds: the film is not held muted.

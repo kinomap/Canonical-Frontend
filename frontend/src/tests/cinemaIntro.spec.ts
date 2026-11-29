@@ -116,6 +116,7 @@ describe('KINOSOTA web intro', () => {
     }
     vi.stubGlobal('AudioContext', FakeContext)
     const element = media(() => Promise.resolve())
+    element.crossOrigin = 'anonymous'
     const audio = attachIntroAudio(element)
     expect(audio.webAudio).toBe(true)
     expect(source.connect).toHaveBeenCalledWith(gain)
@@ -149,6 +150,21 @@ describe('KINOSOTA web intro', () => {
     await vi.waitFor(() => expect(pause).toHaveBeenCalledTimes(1))
     wrapper.unmount()
     expect(pause).toHaveBeenCalledTimes(1) // end() is idempotent.
+  })
+
+  it('brings the sound in on the next gesture when a strict autoplay policy started the intro muted', async () => {
+    const play = vi.fn().mockRejectedValueOnce(new Error('NotAllowedError')).mockResolvedValue(undefined)
+    Object.defineProperty(HTMLMediaElement.prototype, 'play', { configurable: true, value: play })
+    const pause = vi.fn()
+    Object.defineProperty(HTMLMediaElement.prototype, 'pause', { configurable: true, value: pause })
+    const wrapper = mount(CinemaIntro, { props: { active: true, fadeMs: 1 } })
+    await vi.waitFor(() => expect(wrapper.emitted('started')?.[0]).toEqual(['muted']))
+    const clip = wrapper.get('video').element as HTMLVideoElement
+    expect(clip.muted).toBe(true)
+    window.dispatchEvent(new Event('pointerdown'))
+    expect(clip.muted).toBe(false)
+    wrapper.unmount()
+    await vi.waitFor(() => expect(pause).toHaveBeenCalled()) // The fade-out settles before the next test.
   })
 
   it('holds its final picture while the film still loads instead of meeting black', async () => {

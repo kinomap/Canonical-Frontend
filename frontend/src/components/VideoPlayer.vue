@@ -5,7 +5,7 @@ import {createHistoryWriter} from '@/api/watchHistory'
 import AdPlaybackContainer from './AdPlaybackContainer.vue'
 import CinemaIntro from './CinemaIntro.vue'
 import { missingPicture, soundWatcher } from '@/lib/browserCodecs'
-import { DISSOLVE_MS, MIN_INTRO_MS, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, prefersReducedMotion } from '@/lib/cinemaIntro'
+import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, pausedFilmReady, prefersReducedMotion, type IntroGate } from '@/lib/cinemaIntro'
 import { computed, ref, onMounted, onBeforeUnmount, watch } from 'vue'
 
 const props = withDefaults(defineProps<{
@@ -43,8 +43,11 @@ let introStartedAt = 0
 /** The intro handed over to a pre-roll: it stays opaque until the ad really plays (or this grace runs out). */
 const awaitingAd = ref(false)
 const AD_REVEAL_GRACE_MS = 4000
-/** Safety net only: a film that never gets ready still never keeps the intro forever. */
-const INTRO_SAFETY_MS = 45_000
+/** Explicit unavailability only: a film not ready this long after the start gives way to the player's error. */
+const INTRO_SAFETY_MS = FILM_WAIT_LIMIT_MS
+let introGate: IntroGate | null = null
+let clipEnded = false
+const filmSuspended = ref(false)
 let adReveal: ReturnType<typeof setTimeout> | undefined
 const introLeaving = computed(() => !introPlaying.value && !(awaitingAd.value && !adsRef.value?.playing && !adsRef.value?.blocked))
 function clearIntroTimers() { clearTimeout(introTimer); clearTimeout(introFade); clearTimeout(introMin); clearInterval(introPoll); clearTimeout(adReveal); introMin = undefined; introPoll = undefined; introFade = undefined }
@@ -61,6 +64,8 @@ function startIntroFor(src: string) {
   clearIntroTimers()
   const decision = ++introDecision
   awaitingAd.value = false; introShown.value = false
+  // The browser's «suspend» of the previous source/episode says nothing about this one.
+  filmSuspended.value = false
   if (!src) { introPlaying.value = false; return }
   introPlaying.value = true
   videoRef.value?.pause()
@@ -77,26 +82,32 @@ function decideIntro(src: string, decision: number) {
   introShown.value = true
   introKey.value++
   introStartedAt = introClock.now()
+  introGate = createIntroGate(introStartedAt)
+  clipEnded = prefersReducedMotion()
   videoRef.value?.pause()
   // Safety net: a clip that never reports its end (reduced motion, refused autoplay) never blocks the film.
-  const limit = prefersReducedMotion() ? MIN_INTRO_MS : INTRO_SAFETY_MS
-  introTimer = setTimeout(finishIntro, limit)
+  introTimer = setTimeout(finishIntro, INTRO_SAFETY_MS)
   // After its 5 s the intro hands over to whatever is ready first (see introHandoff).
   introMin = setTimeout(() => { introMin = undefined; introPoll = setInterval(introHandoff, 250); introHandoff() }, MIN_INTRO_MS)
 }
 /** Past the 5 s minimum: a prepared pre-roll takes over at once; without an ad, the film once it can play. */
 function introHandoff() {
   if (!introPlaying.value) { clearInterval(introPoll); introPoll = undefined; return }
+  const film = videoRef.value
+  // A broken film source gives way to the player's error message, never to a black screen.
+  if (film?.error) return finishIntro(true)
+  // The intro minimum counts only when the film's bytes are ready; otherwise the clip plays to its end.
+  if (!introGate?.open(pausedFilmReady(film, filmSuspended.value), clipEnded)) return
   const preroll = adsRef.value?.preroll
   if (preroll === 'ready') return finishIntro()
   const noAd = !props.targetId || preroll === 'none'
-  const film = videoRef.value
-  if (noAd && film && film.readyState >= 3) finishIntro()
+  if (noAd) finishIntro()
 }
-function finishIntro() {
+function finishIntro(force: boolean | Event = false) {
   if (!introPlaying.value) return
-  // Never before the 5 s minimum, whatever ends the intro (its clip, a refused autoplay, the safety net).
-  const wait = introRemaining(introStartedAt)
+  // Never before the 5 s minimum, whatever ends the intro (its clip, a refused autoplay, the safety net);
+  // only a broken film source (`force`) leaves at once so the player's error message is not delayed.
+  const wait = force === true ? 0 : introRemaining(introStartedAt)
   if (wait > 0) { clearTimeout(introTimer); introTimer = setTimeout(finishIntro, wait); return }
   clearTimeout(introTimer)
   clearTimeout(introMin); clearInterval(introPoll); introMin = undefined; introPoll = undefined
@@ -107,9 +118,13 @@ function finishIntro() {
   // No ads for this video: the film starts itself; otherwise the ad container starts the pre-roll, then the film.
   if (!props.targetId && props.requested !== false) videoRef.value?.play()?.catch(() => {})
 }
+function onFilmError() {
+  emit('media-error', videoRef.value?.error?.code || 0)
+  if (introPlaying.value && introShown.value) finishIntro(true)
+}
 function introStarted(result: string) { if (result === 'blocked') finishIntro() }
 /** The clip reached its final picture: hand over only to something ready (the intro rests on its last frame meanwhile). */
-function introClipDone() { if (introRemaining(introStartedAt) <= 0) introHandoff() }
+function introClipDone() { clipEnded = true; if (introRemaining(introStartedAt) <= 0) introHandoff() }
 watch(introLeaving, (leaving) => {
   if (!leaving || !introShown.value) return
   clearTimeout(adReveal); clearTimeout(introFade)
@@ -423,10 +438,11 @@ onBeforeUnmount(() => {
         playsinline
         @timeupdate="handleTimeUpdate"
         @loadedmetadata="handleLoadedMetadata"
-        @error="emit('media-error', videoRef?.error?.code || 0)"
+        @error="onFilmError"
         @waiting="handleWaiting"
         @playing="handlePlaying"
         @canplay="handleCanPlay"
+        @suspend="filmSuspended = true"
         @pause="handlePause"
         @ended="handleEnded"
         @click="togglePlay"

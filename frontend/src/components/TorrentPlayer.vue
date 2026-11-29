@@ -42,7 +42,7 @@ import TorrentPlaybackSubscription from './TorrentPlaybackSubscription.vue'
 import PlaybackCompatibility from './PlaybackCompatibility.vue'
 import { torrentPlaybackApi, type StreamChoice, type TorrentPlaybackStatus } from '@/api/torrents'
 import { codecList, containerRisk, missingPicture, soundWatcher, unsupportedCodecs, type CodecRisk, type CompatibilityIssue } from '@/lib/browserCodecs'
-import { DISSOLVE_MS, fadeInFilm, firstFrameWatcher, introClock, introConfig, introEnabledFor, introRemaining } from '@/lib/cinemaIntro'
+import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, fadeInFilm, firstFrameWatcher, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, prefersReducedMotion, type IntroGate } from '@/lib/cinemaIntro'
 const props = withDefaults(defineProps<{
   access: boolean | null
   accessError: boolean
@@ -98,12 +98,19 @@ const adKey = ref(0)
 /** The ad service gets this long to start an ad once the film is ready; then the film goes on without it. */
 const AD_WAIT_MS = 5000
 let adWait: ReturnType<typeof setTimeout> | undefined
+/** A refused autoplay hands the film its own controls only after the intro minimum. */
+let refusedHold: ReturnType<typeof setTimeout> | undefined
 /** An ad that is on but never reports `playing` (a stall) gets the screen after this long anyway. */
 const AD_REVEAL_GRACE_MS = 4000
 let adReveal: ReturnType<typeof setTimeout> | undefined
 /** When the intro of this start began: it gives way no earlier than MIN_INTRO_MS after it. */
 let introStart = 0
 let introHold: ReturnType<typeof setTimeout> | undefined
+/** Intro rule: the 5 s minimum counts only when the film's frames are ready at the mark; else the clip plays to its end. */
+let introGate: IntroGate | null = null
+let clipEnded = false
+/** An intro that ended and still has no film after this long gives way to the error message. */
+let filmLimit: ReturnType<typeof setTimeout> | undefined
 /** The film reached its first moving frames (it may be held paused under the intro since). */
 let filmWarm = false
 /** The pre-roll took over the screen: the intro layer is done for this start and never comes back. */
@@ -155,11 +162,17 @@ async function startPlayback(force = false) {
   issue.value = null
   streamError.value = ''
   streamLoading.value = true
+  // Revalidate the admin switch for the next start without delaying this one (the boot answer decides now).
+  void loadIntroConfig().catch(() => {})
   introOn = introEnabledFor(introConfig.value, 'browser_torrents')
   launching.value = true
   introKey.value++
   introStart = introClock.now()
   clearTimeout(introHold); introHold = undefined
+  clearTimeout(refusedHold); refusedHold = undefined
+  clearTimeout(filmLimit)
+  introGate = createIntroGate(introStart)
+  clipEnded = prefersReducedMotion() // A still picture has no clip to wait for.
   filmWarm = false
   introGone.value = false
   filmMuted.value = true
@@ -170,6 +183,13 @@ async function startPlayback(force = false) {
   adsSettled.value = false
   adsRequested.value = false
   adKey.value++
+  // The mark decides: the gate latches "film ready or not" exactly at MIN_INTRO_MS.
+  if (introOn) introHold = setTimeout(() => { introHold = undefined; handoff() }, MIN_INTRO_MS)
+  filmLimit = setTimeout(() => {
+    if (id !== launchId || !launching.value || filmWarm || introGone.value) return
+    stopPlayback()
+    streamError.value = 'Не удалось начать воспроизведение. Повторите попытку.'
+  }, FILM_WAIT_LIMIT_MS)
   try {
     const ticket = await torrentPlaybackApi.playbackTicket(props.kind, props.tmdbId, props.choice ?? {})
     // Closed, or another quality / voice / episode was picked meanwhile.
@@ -199,6 +219,8 @@ function stopPlayback() {
   clearTimeout(adWait)
   clearTimeout(adReveal)
   clearTimeout(introHold); introHold = undefined
+  clearTimeout(refusedHold); refusedHold = undefined
+  clearTimeout(filmLimit)
   filmWarm = false
   introGone.value = false
   adsRequested.value = false
@@ -248,6 +270,9 @@ function playFilm(v: HTMLVideoElement, refused?: () => void) {
 /** Even muted autoplay refused (iOS Low Power Mode, a strict site setting): hand over the film's own play control. */
 function autoplayRefused(v: HTMLVideoElement) {
   if (video.value !== v || !launching.value) return
+  // Never before the intro minimum: the viewer has not had the intro's 5 s yet.
+  const wait = introOn && !introGone.value ? introRemaining(introStart) : 0
+  if (wait > 0) { clearTimeout(refusedHold); refusedHold = setTimeout(() => { refusedHold = undefined; autoplayRefused(v) }, wait); return }
   launching.value = false
   unmuteFilm(v)
 }
@@ -287,15 +312,15 @@ function onProgress() {
 function handoff() {
   const v = video.value
   if (!launching.value || introGone.value) return
-  const adReady = !adsRequested.value && adsRef.value?.preroll === 'ready'
-  if (!filmWarm && !adReady) return
-  const wait = introOn ? introRemaining(introStart) : 0
-  if (wait > 0) {
-    // The ready film holds, paused and muted, under the intro until its 5 s are over.
-    if (filmWarm) v?.pause()
-    if (!introHold) introHold = setTimeout(() => { introHold = undefined; handoff() }, wait)
-    return
-  }
+  if (introOn) {
+    // Never before the minimum, nor before the film's frames are ready; a film not ready at the mark: the clip plays to its end.
+    if (!introGate?.open(filmWarm, clipEnded)) {
+      if (filmWarm && !adsRequested.value) v?.pause() // The ready film holds, paused and muted, under the intro.
+      const wait = introRemaining(introStart)
+      if (wait > 0 && !introHold) introHold = setTimeout(() => { introHold = undefined; handoff() }, wait)
+      return
+    }
+  } else if (!filmWarm && !(!adsRequested.value && adsRef.value?.preroll === 'ready')) return
   if (adsSettled.value || (!adsRequested.value && adsRef.value?.preroll === 'none')) {
     // No pre-roll: Intro (>= 5 s, and on for as long as the film needs) → film, as soon as it has frames.
     if (v && filmWarm) {
@@ -353,6 +378,9 @@ function guardSound(v: HTMLVideoElement) {
 }
 // The intro gives way to a pre-roll that becomes ready after its 5 s.
 watch(() => adsRef.value?.preroll, () => handoff())
+function onIntroClip() { clipEnded = true; handoff() }
+/** An intro that cannot play at all (autoplay refused) has no clip to wait for. */
+function onIntroStarted(result: string) { if (result === 'blocked') onIntroClip() }
 // The pre-roll is on screen: the intro dissolves away over it and its layer is done for this start.
 // Zero-Gap: the intro stays over the ad until the ad picture really moves (`playing`), then dissolves over it.
 function dropIntro() {
@@ -449,7 +477,7 @@ defineExpose({ startPlayback, playInBrowser })
           @timeupdate="onTime"
         />
         <div class="launch-overlay" :class="{ 'is-hidden': !launching || introGone, 'is-handoff': adsRequested }" role="status" aria-live="polite" :aria-hidden="launching && !introGone ? undefined : 'true'" data-testid="launch-overlay">
-          <CinemaIntro :key="introKey" :active="launching && !introGone" :fade-ms="DISSOLVE_MS" target="browser_torrents" class="launch-intro" />
+          <CinemaIntro :key="introKey" :active="launching && !introGone" :fade-ms="DISSOLVE_MS" target="browser_torrents" class="launch-intro" @started="onIntroStarted" @finished="onIntroClip" />
           <div class="launch-caption">
             <p class="launch-title">Запуск воспроизведения…</p>
             <p class="launch-hint">{{ streamUrl ? 'Загружаем первые секунды видео…' : 'Подготовка потока…' }}</p>

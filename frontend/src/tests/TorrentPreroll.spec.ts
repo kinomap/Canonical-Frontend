@@ -41,6 +41,8 @@ async function frames(w:any){
  Object.defineProperties(film,{play:{configurable:true,value:play},pause:{configurable:true,value:pause},paused:{configurable:true,get:()=>false},currentTime:{configurable:true,get:()=>time},videoWidth:{configurable:true,get:()=>1920},videoHeight:{configurable:true,get:()=>1080}})
  await el.trigger('loadedmetadata');await el.trigger('playing')
  time=0.05;await el.trigger('timeupdate');time=0.3;await el.trigger('timeupdate');await flushPromises()
+ // The intro clip has played out by now (the gate: a film not ready at the mark waits for the clip's end).
+ const clip=w.find('.cinema-intro video');if(clip.exists()){await clip.trigger('ended');await flushPromises()}
  return {el,film,play,pause}
 }
 const overlay=(w:any)=>w.get('[data-testid="launch-overlay"]')
@@ -128,14 +130,16 @@ describe('Web Torrent pre-roll: Intro → Pre-roll → film',()=>{
   // The intro runs exactly its 5 s first.
   expect(ad.classes()).not.toContain('visible')
   await vi.advanceTimersByTimeAsync(510);await flushPromises()
-  // 5 s: the film is still buffering, the warmed-up ad starts with sound under the intro.
-  expect(ad.classes()).toContain('visible')
+  // 5 s: the film is still buffering, so the minimum does not apply: the intro plays on, the ad waits.
+  expect(ad.classes()).not.toContain('visible')
   expect(overlay(w).classes()).not.toContain('is-hidden')
+  const {film,play}=await frames(w)
+  // The film is ready and the clip is over: the warmed-up ad starts WITH sound under the intro.
+  expect(ad.classes()).toContain('visible')
   expect((media.element as HTMLVideoElement).muted).toBe(false)
   await media.trigger('playing')
   // Its picture moves: the intro dissolves over it (900 ms).
   expect(overlay(w).classes()).toContain('is-hidden')
-  const {film,play}=await frames(w)
   Object.defineProperty(media.element,'currentTime',{configurable:true,get:()=>10})
   await media.trigger('ended');await flushPromises()
   // Straight into the film with sound: the intro overlay never shows again.
@@ -186,6 +190,26 @@ describe('Web Torrent pre-roll: Intro → Pre-roll → film',()=>{
   expect(film.muted).toBe(false)
   expect(overlay(w).classes()).toContain('is-hidden')
   expect(w.get('.ad-playback-container').classes()).not.toContain('visible')
+ })
+
+ it('a playing pre-roll is never cut short by the ad wait while the film is already warm',async()=>{
+  vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']})
+  vi.mocked(introClock.now).mockImplementation(()=>Date.now())
+  request.mockImplementation(plan([{id:'pre',kind:'pre',at_sec:0}]))
+  const w=await start();await flushPromises()
+  const ad=w.get('.ad-playback-container'),media=ad.get('video')
+  await media.trigger('canplay')
+  const {film}=await frames(w)  // The film is warm and the intro clip is over: the ad takes over.
+  await vi.advanceTimersByTimeAsync(MIN_INTRO_MS);await flushPromises()
+  expect(ad.classes()).toContain('visible')
+  await media.trigger('playing')
+  // Well past the 5 s ad wait: the ad still plays in full, the film waits (muted) behind it.
+  await vi.advanceTimersByTimeAsync(8000);await flushPromises()
+  expect(ad.classes()).toContain('visible')
+  expect(film.muted).toBe(true)
+  Object.defineProperty(media.element,'currentTime',{configurable:true,get:()=>10})
+  await media.trigger('ended');await flushPromises()
+  expect(film.muted).toBe(false)
  })
 
  it('an ad service that never answers lets the film go on after 5 s',async()=>{

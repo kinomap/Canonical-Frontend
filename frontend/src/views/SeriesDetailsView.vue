@@ -193,6 +193,19 @@ async function switchPlayingEpisode(episode: SeriesEpisode | null) {
   }
 }
 
+function handlePlaybackEnded() {
+  shouldPlay.value = false
+  streamUrl.value = null
+}
+
+/** A broken stream shows the error instead of leaving an empty player (ads and idle players never reach here). */
+function handleMediaError(_code: number) {
+  if (!shouldPlay.value || !streamUrl.value) return
+  shouldPlay.value = false
+  streamUrl.value = null
+  playError.value = 'Не удалось воспроизвести серию'
+}
+
 function syncQueryParams() {
   if (selectedSeason.value && selectedEpisode.value) {
     router.replace({
@@ -283,6 +296,8 @@ onMounted(() => {
           :src="shouldPlay ? (streamUrl || '') : ''"
           :poster="series.backdrop_url || series.poster_url || undefined"
           :title="series.title + ' — ' + playingEpisodeTitle"
+          @ended="handlePlaybackEnded"
+          @media-error="handleMediaError"
         />
 
         <div v-if="playError" class="inline-error" role="alert">
