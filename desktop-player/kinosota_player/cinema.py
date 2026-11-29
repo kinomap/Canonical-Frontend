@@ -46,7 +46,10 @@ INTRO_STILL = BUNDLED_STILL
 
 DISSOLVE_MS = 1200          # Cross-dissolve length once the film's first frame is ready.
 SHADOW_DEPTH = 0.18         # Fade-shadow: the intro dims by up to 18 % mid-dissolve.
-MIN_INTRO_MS = 5000         # The intro always runs at least 5 s, however fast the film or the Pre-roll is ready.
+# 0.2.8: the 5 s minimum counts only when the film's bytes are already buffered at that mark (a decoded first frame
+# plus PRESTART_CACHE_SECONDS of cache, or an idle cache). A film that is not ready then never cuts the intro short,
+# neither for the film nor for a Pre-roll: the intro plays to the end of its clip (see CinemaSurface._intro_holds).
+MIN_INTRO_MS = 5000         # The intro runs at least 5 s when the film is ready at that mark; otherwise to its end.
 NO_INTRO_MAX_HOLD_MS = 0      # Intro switched off in the admin: the film starts on its first decoded frame.
 PRESTART_CACHE_SECONDS = 2.5  # Buffered film seconds wanted before it is shown...
 PRESTART_MAX_HOLD_MS = 4000   # ...but a decoded first frame never waits longer than this.
@@ -84,7 +87,8 @@ AD_LOAD_TIMEOUT_S = 10.0    # The ad clip must start playing within this time.
 AD_GRACE_S = 15.0           # ...and end within its declared duration plus this (stalls never block the film).
 AD_DEFAULT_MAX_S = 120.0
 AD_CROSSFADE_MS = 900       # Intro -> Pre-roll: the intro dissolves over the already moving ad.
-# The Pre-roll starts as soon as the intro reached MIN_INTRO_MS; the rest of the intro clip is never waited for.
+# The Pre-roll starts once the intro is released: at MIN_INTRO_MS when the film was ready by then, else at the end
+# of the intro clip. The Pre-roll itself always plays in full (completion or its declared duration).
 
 def default_audio_options(platform_name=None):
     """0.2.4: skip ao=sdl on Linux so concurrent libmpv cores never hit SDL2's non-reentrant ALSA/audio init."""
@@ -735,6 +739,9 @@ class CinemaSurface(QObject):
         self.failure = ''
         self.presented_at = None
         self.intro_frame_at = None
+        self.intro_full_clip = False    # Latched at MIN_INTRO_MS: the film was not ready, the intro plays to its end.
+        self._intro_decided = False
+        self._intro_released_at = None
         self.film_loaded_at = None
         self.film_frame_at = None
         self.film_started_at = None
@@ -778,6 +785,10 @@ class CinemaSurface(QObject):
         self.frame_watch.timeout.connect(self._check_frames)
         self._presentable_since = None
         self._frame_stall = None
+        self.intro_mark = QTimer(self)  # Fires at MIN_INTRO_MS after the intro was presented: decides the gate.
+        self.intro_mark.setSingleShot(True)
+        self.intro_mark.setInterval(MIN_INTRO_MS)
+        self.intro_mark.timeout.connect(self._decide_intro_gate)
         self.ad_timer = QTimer(self)
         self.ad_timer.setInterval(READY_POLL_MS)
         self.ad_timer.timeout.connect(self._ad_tick)
@@ -883,6 +894,7 @@ class CinemaSurface(QObject):
             return  # The intro on screen keeps playing: a clip is never swapped mid-play.
         self.intro_choice = choice
         self.presented_at, self.intro_frame_at = time.monotonic(), None
+        self._arm_intro_gate()
         self.view.set_poster(choice.first_frame)
         try:
             self._open('intro', INTRO_OPTIONS).command('loadfile', str(choice.video))
@@ -952,6 +964,54 @@ class CinemaSurface(QObject):
     def _ad_busy(self):
         return self._ad is not None and self._ad['state'] in ('queued', 'playing')
 
+    # Intro gate ---------------------------------------------------------------------------------------------
+    def _arm_intro_gate(self):
+        self.intro_full_clip = False
+        self._intro_released_at = None
+        self._intro_decided = False
+        self.intro_mark.stop()
+        if self.intro_choice.enabled:
+            self.intro_mark.start()
+
+    def _film_buffered(self):
+        """The film's bytes are ready to show: a decoded first frame plus a short buffer (or an idle cache)."""
+        film = self.handles.get('film')
+        if film is None or self.film_frame_at is None:
+            return False
+        cached = film.get('demuxer-cache-duration')
+        return (isinstance(cached, (int, float)) and cached >= PRESTART_CACHE_SECONDS) or film.get('demuxer-cache-idle') is True
+
+    def _decide_intro_gate(self):
+        """At the 5 s mark: a film that is not ready yet means the intro is never cut, it plays to its end."""
+        self.intro_mark.stop()
+        if self._intro_decided:
+            return
+        self._intro_decided = True
+        if self.intro_choice.enabled and not self._film_buffered():
+            self.intro_full_clip = True
+
+    def _intro_clip_ended(self):
+        intro = self.handles.get('intro')
+        if intro is None or self.intro_frame_at is None:
+            return True  # Nothing is playing (never decoded, or already faded away): there is nothing to wait for.
+        return intro.get('eof-reached') is True
+
+    def _intro_holds(self, now):
+        """True while the intro must stay on screen: its 5 s minimum, then (film not ready) to the end of its clip."""
+        if not self.intro_choice.enabled or self.presented_at is None:
+            return False
+        if (now - self.presented_at) * 1000 < MIN_INTRO_MS:
+            return True
+        if not self._intro_decided:
+            self._decide_intro_gate()
+        return self.intro_full_clip and not self._intro_clip_ended()
+
+    def _intro_release_at(self, now):
+        """When the intro let go of the screen: its 5 s minimum, or (full clip) the moment its end was seen."""
+        if self._intro_released_at is None:
+            self._intro_released_at = now if self.intro_full_clip else self.presented_at + MIN_INTRO_MS / 1000
+        return self._intro_released_at
+
     def _ad_holds(self, now):
         ad = self._ad
         if ad is None:
@@ -959,7 +1019,12 @@ class CinemaSurface(QObject):
         if ad['state'] in ('queued', 'playing'):
             return True
         if ad['state'] == 'pending':
-            if self.film_frame_at is not None and (now - self.film_frame_at) * 1000 >= AD_WAIT_MS:
+            if self._intro_holds(now):
+                return True  # The intro still owns the screen: AD_WAIT_MS never cancels a Pre-roll meanwhile.
+            since = self.film_frame_at
+            if since is not None and self.presented_at is not None and self.intro_full_clip:
+                since = max(since, self._intro_release_at(now))
+            if since is not None and (now - since) * 1000 >= AD_WAIT_MS:
                 ad['state'] = 'done'  # The ad service is slow: the film is never held hostage by it.
                 return False
             return True
@@ -979,15 +1044,13 @@ class CinemaSurface(QObject):
             self._end_ad('error')
             return
         if ad['state'] == 'queued':
-            intro = self.handles.get('intro')
-            intro_on = intro is not None and self.intro_choice.enabled and self.presented_at is not None
-            if intro_on and (now - self.presented_at) * 1000 < MIN_INTRO_MS:
-                return  # The intro always holds its 5 s minimum first (the ad warms up meanwhile)...
+            if 'intro' in self.handles and self._intro_holds(now):
+                return  # The intro holds its 5 s minimum, or its whole clip when the film is not ready (ad warms up)...
             if not ad.get('warm'):
                 if now - ad['queued_at'] > AD_LOAD_TIMEOUT_S:
                     self._end_ad('error')  # A creative that never decodes never blocks the film.
                 return
-            # ...then the warmed-up Pre-roll takes over at once, without waiting for the end of the intro clip.
+            # ...then the warmed-up Pre-roll takes over at once. It always plays in full.
             self._start_ad(now)
             return
         if core.get('eof-reached') is True:
@@ -1102,6 +1165,7 @@ class CinemaSurface(QObject):
         self.intro_choice = self._resolve_intro()
         self.presented_at = time.monotonic()
         self.intro_frame_at = None
+        self._arm_intro_gate()
         choice = self.intro_choice
         self.view.set_poster(choice.first_frame if choice.enabled else None)
         try:
@@ -1179,6 +1243,7 @@ class CinemaSurface(QObject):
         self.audio_fade.stop()
         self.ad_fade.stop()
         self.ready_timer.stop()
+        self.intro_mark.stop()
         self.watchdog.stop()
         self.frame_watch.stop()
         self.ad_timer.stop()
@@ -1370,8 +1435,8 @@ class CinemaSurface(QObject):
         if self._ad_holds(now):
             return  # Intro -> Pre-roll -> film: the warmed-up film waits for the ad.
         with_intro = self.intro_choice.enabled
-        if with_intro and self.presented_at is not None and (now - self.presented_at) * 1000 < MIN_INTRO_MS:
-            return
+        if self._intro_holds(now):
+            return  # Film not ready at the 5 s mark: the intro plays to its end, never a black screen.
         cached = film.get('demuxer-cache-duration')
         idle = film.get('demuxer-cache-idle')
         held = (now - self.film_frame_at) * 1000

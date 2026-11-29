@@ -18,6 +18,8 @@ const api = vi.hoisted(() => ({
 }))
 const authMock = vi.hoisted(() => ({ token: null as null | Ref<string | null> }))
 
+// The film's first bytes (one Range request to its Media Node) answer at once in these tests; see introGate.spec.ts.
+vi.mock('@/lib/cinemaIntro', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/lib/cinemaIntro')>()), probeFilmBytes: vi.fn(async () => 'ready') }))
 vi.mock('@/api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/client')>()
   return {
@@ -179,6 +181,23 @@ describe('TvPlayerView.vue', () => {
     await flushPromises()
     expect(has('tv-intro-layer')).toBe(false)
     expect(wrapper!.get('[data-testid="tv-video"]').attributes('src')).toBe('https://node.example/m1.mp4')
+  })
+
+  it('a film source that gives no byte for the whole wait limit ends with an explicit error, not a silent hand-over', async () => {
+    const { probeFilmBytes } = await import('@/lib/cinemaIntro')
+    vi.mocked(probeFilmBytes).mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve('timeout'), 12_000)))
+    try {
+      await mountPlayer(movieQuery, { introElapsed: false })
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(has('tv-intro-layer')).toBe(true)
+      expect(wrapper!.get('[data-testid="tv-video"]').attributes('src')).toBeUndefined()
+      await vi.advanceTimersByTimeAsync(61_000)
+      await flushPromises()
+      expect(has('tv-intro-layer')).toBe(false)
+      expect(wrapper!.text()).toContain('Не удалось начать воспроизведение')
+    } finally {
+      vi.mocked(probeFilmBytes).mockImplementation(async () => 'ready')
+    }
   })
 
   it('torrent titles play through a playback ticket', async () => {

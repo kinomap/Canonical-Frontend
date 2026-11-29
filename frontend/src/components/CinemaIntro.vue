@@ -13,6 +13,7 @@
  * When the intro is switched off (or no node serves it) the layer is a plain backdrop and nothing plays.
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { tr } from '@/i18n'
 import { DISSOLVE_MS, HOLD_LEAD_S, attachIntroAudio, introConfig, introEnabledFor, introSources, loadIntroConfig, prefersReducedMotion, startIntro, type IntroAudio, type IntroStart, type IntroTarget } from '@/lib/cinemaIntro'
 
 /** `target`: the playback surface; the intro plays only where the admin enabled it. */
@@ -29,6 +30,8 @@ const poster = config.poster_url
 const backdrop = computed(() => (poster ? { backgroundImage: `url('${poster}')` } : undefined))
 const holdStill = config.is_custom ? config.still_url : null
 const holding = ref(false)
+/** The browser started the intro muted (strict autoplay policy): a visible control brings the sound in. */
+const soundBlocked = ref(false)
 let audio: IntroAudio | null = null
 let ending: Promise<void> | null = null
 
@@ -36,7 +39,19 @@ async function begin() {
   const media = video.value
   if (!media || still || !enabled) return
   audio = attachIntroAudio(media)
-  emit('started', await startIntro(media))
+  const result = await startIntro(media)
+  // A strict autoplay policy started the intro muted: the viewer's next gesture brings the sound in.
+  if (result === 'muted') { soundBlocked.value = true; armUnmute(media) }
+  emit('started', result)
+}
+
+const UNMUTE_EVENTS = ['pointerdown', 'touchstart', 'keydown'] as const
+let disarmUnmute: (() => void) | null = null
+function armUnmute(media: HTMLMediaElement) {
+  if (typeof window === 'undefined') return
+  const unmute = () => { disarmUnmute?.(); if (!ending) { media.muted = false; soundBlocked.value = false } }
+  disarmUnmute = () => { UNMUTE_EVENTS.forEach((name) => window.removeEventListener(name, unmute)); disarmUnmute = null }
+  UNMUTE_EVENTS.forEach((name) => window.addEventListener(name, unmute, { passive: true }))
 }
 
 /** Sound out over the dissolve, then pause. Safe to call more than once. */
@@ -72,8 +87,18 @@ onMounted(() => {
   void loadIntroConfig()
   if (props.active) void begin()
 })
-onBeforeUnmount(() => { void end() })
-defineExpose({ end, enabled, holding })
+onBeforeUnmount(() => { disarmUnmute?.(); void end() })
+/** The visible «Включить звук» control: the tap is a user gesture, the sound comes in at once. */
+function enableSound() {
+  const media = video.value
+  disarmUnmute?.()
+  soundBlocked.value = false
+  if (!media || ending) return
+  media.muted = false
+  try { media.volume = 1 } catch { /* read-only volume (iOS) */ }
+  if (media.paused) { try { void (media.play() as Promise<void> | undefined)?.catch?.(() => {}) } catch { /* jsdom */ } }
+}
+defineExpose({ end, enabled, holding, soundBlocked })
 </script>
 
 <template>
@@ -85,6 +110,7 @@ defineExpose({ end, enabled, holding })
       ref="video"
       class="cinema-intro__media"
       :poster="poster"
+      crossorigin="anonymous"
       playsinline
       preload="auto"
       disablepictureinpicture
@@ -95,6 +121,7 @@ defineExpose({ end, enabled, holding })
     >
       <source v-for="source in sources" :key="source.src" :src="source.src" :type="source.type" />
     </video>
+    <button v-if="soundBlocked" type="button" class="cinema-intro__sound" data-testid="cinema-intro-sound" @click.stop="enableSound" @pointerdown.stop @touchstart.stop>{{ tr('Включить звук', 'Turn sound on') }}</button>
     <img v-if="enabled && !still && holdStill" :src="holdStill" alt="" class="cinema-intro__media cinema-intro__hold" data-testid="cinema-intro-hold" />
   </div>
 </template>
@@ -103,6 +130,7 @@ defineExpose({ end, enabled, holding })
 .cinema-intro{position:absolute;inset:0;z-index:0;overflow:hidden;pointer-events:none;background:#1d2e39 center/cover no-repeat}
 .cinema-intro.is-off{background:#070b0e}
 .cinema-intro__media{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
+.cinema-intro__sound{position:absolute;right:16px;bottom:16px;z-index:2;pointer-events:auto;padding:8px 16px;border:0;border-radius:999px;background:rgba(7,11,14,.72);color:#fff;font:600 14px/1.2 inherit;cursor:pointer}
 .cinema-intro__hold{opacity:0;transition:opacity 600ms ease}
 .cinema-intro.is-holding .cinema-intro__hold{opacity:1}
 .cinema-intro.is-holding .cinema-intro__media{animation:cinema-intro-ambient 24s cubic-bezier(.22,.61,.36,1) forwards;transform-origin:50% 50%}

@@ -1,10 +1,12 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import MovieDetailsView from '@/views/MovieDetailsView.vue'
 import { apiClient, ApiError } from '@/api/client'
 import { createRouter, createMemoryHistory } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { openDeepLink, waitForPlayer } from '@/lib/desktopLaunch'
+import { resetIntroConfigForTests } from '@/lib/cinemaIntro'
+import { useNodeIntro } from './nodeIntro'
 
 vi.mock('@/lib/desktopLaunch', async (orig) => ({ ...(await orig<typeof import('@/lib/desktopLaunch')>()), openDeepLink: vi.fn(), waitForPlayer: vi.fn() }))
 
@@ -497,4 +499,56 @@ describe('MovieDetailsView.vue', () => {
     w.unmount()
   })
 
+})
+
+
+describe('MovieDetailsView.vue: the intro starts inside the Play click (user gesture kept)', () => {
+  let router: any
+  beforeEach(async () => {
+    vi.resetAllMocks()
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
+    vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
+    useNodeIntro()
+    router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { template: '<div />' } }, { path: '/movies/:id', component: MovieDetailsView }] })
+    await router.push('/movies/movie-123')
+    await router.isReady()
+    vi.mocked(apiClient.getMovie).mockResolvedValue({ id: 'movie-123', title: 'Gesture Movie', original_title: '', year: 2024, poster: '/p.jpg', rating: null, runtime: 90, quality: 'HD', status: 'available', genres: [], overview: '', backdrop: null, tmdb_id: null, mime_type: 'video/mp4', file_size: 1000000 } as any)
+    vi.mocked(apiClient.getAudioTracks).mockResolvedValue([])
+    vi.mocked(apiClient.getCurrentUser).mockResolvedValue({ id: 'u1', username: 'viewer' } as any)
+    vi.mocked(apiClient.stopPlayback).mockResolvedValue({ ok: true } as any)
+    useAuthStore().setToken('test-token')
+  })
+  afterEach(() => { resetIntroConfigForTests() })
+
+  it('the intro is on screen while the stream request is still pending, and goes away when the stream cannot be started', async () => {
+    let rejectStart!: (error: Error) => void
+    vi.mocked(apiClient.startPlayback).mockReturnValueOnce(new Promise((_resolve, reject) => { rejectStart = reject }))
+    const wrapper = mount(MovieDetailsView, { global: { plugins: [router] } })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="telegram-intro"]').exists()).toBe(false)
+    await wrapper.find('.player-container').trigger('click')
+    await flushPromises()
+    expect(apiClient.startPlayback).toHaveBeenCalledTimes(1)
+    expect(wrapper.findComponent({ name: 'VideoPlayer' }).props('src')).toBe('') // no stream URL yet...
+    expect(wrapper.find('[data-testid="telegram-intro"]').exists()).toBe(true) // ...but the intro already plays
+    rejectStart(new Error('Node unavailable'))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="telegram-intro"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('the intro that began in the click carries on with the stream (the same intro, not a second one)', async () => {
+    let resolveStart!: (value: any) => void
+    vi.mocked(apiClient.startPlayback).mockReturnValueOnce(new Promise((resolve) => { resolveStart = resolve }))
+    const wrapper = mount(MovieDetailsView, { global: { plugins: [router] } })
+    await flushPromises()
+    await wrapper.find('.player-container').trigger('click')
+    await flushPromises()
+    const intro = wrapper.find('[data-testid="telegram-intro"]').element
+    resolveStart({ session_id: 's1', media_url: 'https://tg-node-1.scenrix.com/stream/1?token=t', heartbeat_interval_seconds: 30 })
+    await flushPromises()
+    expect(wrapper.findComponent({ name: 'VideoPlayer' }).props('requested')).toBe(true)
+    expect(wrapper.find('[data-testid="telegram-intro"]').element).toBe(intro)
+    wrapper.unmount()
+  })
 })

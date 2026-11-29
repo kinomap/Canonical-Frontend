@@ -57,6 +57,10 @@
     var MIN_INTRO_MS = 5000;
     var FILM_PREPROBE_MAX_WAIT_MS = 12000;
     var FILM_PROBE_RANGE = 'bytes=0-65535';
+    /* A probe that merely timed out proves nothing (no byte arrived): it is repeated until this total limit; only an
+       explicit failure, or the limit, ends the wait (1:1 with FILM_WAIT_LIMIT_MS of lib/cinemaIntro.ts). */
+    var FILM_WAIT_LIMIT_MS = 120000;
+    var FILM_PROBE_RETRY_MS = 1500;
     /* Stage hand-over veil (#lite-transition-veil, #070b0e): 400 ms over native planes (Orsay / Tizen),
        900 ms dissolve + volume fade in HTML5 mode. */
     var VEIL_FADE_MS = 400;
@@ -2170,7 +2174,7 @@
         engineSeq: 0, openTimer: null, rescueTimer: null, echoTimer: null, nativeReleasedAt: 0,
         /* v15 hand-over state: Intro >= MIN_INTRO_MS, film first bytes (probe), veil / Ambient Hold. */
         introShownAt: 0, introClipEnded: false, handoffTimer: null, handoffStarted: false,
-        filmBytesReady: false, probeTimedOut: false, probeXhr: null, probeTimer: null,
+        filmBytesReady: false, probeTimedOut: false, probeFirstAt: 0, probeXhr: null, probeTimer: null, introFullClip: undefined,
         adWaitSince: 0, adWaitExpired: false, veilTimer: null, posterTimer: null, filmNoticeTimer: null,
         lastReleaseClean: false, volumeTimer: null, volumeBefore: -1,
         /* v15: the 6:4 error screen offers the ready 1080p torrent instead of «Выбрать другой источник». */
@@ -4398,6 +4402,7 @@
             return;
         }
         var startedAt = new Date().getTime();
+        if (!player.probeFirstAt) player.probeFirstAt = startedAt;
         var settled = false;
         function settle(ok, tag) {
             if (settled) return;
@@ -4410,6 +4415,27 @@
                 try { xhr.abort(); } catch (e2) {}
             }
             if (loadId !== player.loadId) return;
+            var failStatus = 0;
+            if (!ok && tag.indexOf('st') === 0) failStatus = parseInt(tag.slice(2), 10) || 0;
+            /* A cold node / torrent worker answers 5xx, 408, 425 or 429 while it warms up: not dead, ask again. */
+            var transient = tag === 'timeout' || failStatus >= 500 || failStatus === 408 || failStatus === 425 || failStatus === 429;
+            var withinLimit = new Date().getTime() - player.probeFirstAt < FILM_WAIT_LIMIT_MS;
+            if (!ok && transient && withinLimit) {
+                reportTvDiag('film_probe', 'retry|' + tag + '|t=' + (new Date().getTime() - startedAt));
+                if (tag === 'timeout') probeStreamFirstBytes(rawUrl, loadId);
+                else player.probeTimer = setTimeout(function () { player.probeTimer = null; probeStreamFirstBytes(rawUrl, loadId); }, FILM_PROBE_RETRY_MS);
+                return;
+            }
+            /* A really dead source (an explicit HTTP error, or nothing at all for the whole limit): the viewer gets the
+               error message at once, never a frozen intro and a hand-over into emptiness. */
+            if (!ok && (transient || failStatus >= 400)) {
+                var deadError = new Error('FILM_UNAVAILABLE');
+                deadError.status = tag === 'timeout' ? 504 : 502;
+                reportTvDiag('film_probe', 'dead|' + tag + '|t=' + (new Date().getTime() - startedAt));
+                player.streamError = deadError;
+                abortStreamError(deadError, loadId);
+                return;
+            }
             if (ok) player.filmBytesReady = true; else player.probeTimedOut = true;
             reportTvDiag('film_probe', tag + '|t=' + (new Date().getTime() - startedAt));
             evaluateIntroHandoff(loadId);
@@ -4455,10 +4481,19 @@
         if (!player.introShownAt) return;
         var now = new Date().getTime();
         var elapsed = now - player.introShownAt;
+        /* The film's first bytes are asked for as soon as the stream is known: the 5 s mark must see the true state. */
+        if (player.streamDone && player.stream && player.stream.url && !player.filmBytesReady && !player.probeTimedOut && !player.probeXhr && !player.probeTimer) {
+            probeStreamFirstBytes(player.stream.url, loadId);
+            if (loadId !== player.loadId || player.handoffStarted || player.introDone) return;
+        }
         if (elapsed < MIN_INTRO_MS) {
             player.handoffTimer = setTimeout(function () { evaluateIntroHandoff(loadId); }, MIN_INTRO_MS - elapsed);
             return;
         }
+        /* Latched once, at the mark: film bytes not ready then => the 5 s minimum no longer applies and the clip
+           plays to its end (its Ambient Hold) before the intro may give way; an ended / failed clip already counts. */
+        if (player.introFullClip === undefined) player.introFullClip = !(player.filmBytesReady || player.probeTimedOut);
+        if (player.introFullClip && !player.introClipEnded) return;
         if (!player.streamDone || !player.stream || !player.stream.url) {
             holdNotice();
             return;
@@ -4736,7 +4771,9 @@
         player.introClipEnded = false;
         player.handoffStarted = false;
         player.filmBytesReady = false;
+        player.introFullClip = undefined;
         player.probeTimedOut = false;
+        player.probeFirstAt = 0;
         player.adWaitSince = 0;
         player.adWaitExpired = false;
         restoreVideoVolume();

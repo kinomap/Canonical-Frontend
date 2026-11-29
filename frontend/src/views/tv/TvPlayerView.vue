@@ -15,7 +15,7 @@ import { useAuthStore } from '@/stores/auth'
 import { resolveTvKey, useTvNavigation, type TvAction, type TvRow, type TvSelectTarget } from '@/composables/useTvNavigation'
 import AdPlaybackContainer from '@/components/AdPlaybackContainer.vue'
 import CinemaIntro from '@/components/CinemaIntro.vue'
-import { introClock, introRemaining, type IntroStart, type IntroTarget } from '@/lib/cinemaIntro'
+import { FILM_WAIT_LIMIT_MS, createIntroGate, introClock, introRemaining, probeFilmBytes, type IntroStart, type IntroTarget } from '@/lib/cinemaIntro'
 import {
   SEEK_COMMIT_MS, SEEK_SERIES_MS, TV_CONTROLS_HIDE_MS,
   formatClock, formatSeekDelta, parseTvPlayTarget, seekStep, tvPlayerQuery, type TvPlayTarget,
@@ -115,6 +115,17 @@ let introFallbackTimer: ReturnType<typeof setTimeout> | undefined
  */
 let introStartedAt = introClock.now()
 let introHoldTimer: ReturnType<typeof setTimeout> | undefined
+/**
+ * The one intro rule (see createIntroGate): the 5 s minimum counts only when the film's first bytes are ready at the
+ * mark; otherwise the clip plays to its end and the intro gives way only once the film answered. A Smart TV has one
+ * hardware decoder, so the film is probed straight on its Media Node (one Range request) instead of being buffered
+ * under the intro. Ads are never governed by this: they always play in full.
+ */
+let introGate = createIntroGate(introStartedAt)
+let clipEnded = false
+let filmBytes: 'pending' | 'ready' | 'failed' = 'pending'
+let introLimitTimer: ReturnType<typeof setTimeout> | undefined
+let filmUnavailable = false
 
 /** Smart TV surfaces (Ad Studio «Среды показа», admin «Интро престарта»): tv_telegram / tv_torrent. */
 const adSurface = computed(() => (target.value?.src === 'torrent' ? 'tv_torrent' : 'tv_telegram'))
@@ -146,15 +157,29 @@ function onIntroDone() {
       introHoldTimer = setTimeout(onIntroDone, wait)
       return
     }
+    // Not before the film's bytes are ready; a film not ready at the mark lets the clip play out first.
+    // An explicit failure (or the wait limit) gives way to the player's own error message.
+    const limitReached = introClock.now() - introStartedAt >= FILM_WAIT_LIMIT_MS
+    if (!introGate.open(filmBytes !== 'pending', clipEnded) && !limitReached) return
+    // Nothing at all came from the film's Media Node for the whole wait limit: an explicit error, never a hand-over into emptiness.
+    filmUnavailable = limitReached && filmBytes === 'pending'
   }
   clearTimeout(introHoldTimer)
   clearTimeout(introFallbackTimer)
+  clearTimeout(introLimitTimer)
   document.querySelectorAll<HTMLVideoElement>('.tv-intro-layer video').forEach((el) => {
     if (el.getAttribute('src') || el.currentSrc) commercialVideoPlayed = true
     releaseVideoElement(el)
   })
   if (commercialVideoPlayed) commercialReleasedAt = Date.now()
   introActive.value = false
+  if (filmUnavailable) {
+    filmUnavailable = false
+    phase.value = 'content'
+    status.value = 'error'
+    errorText.value = 'Не удалось начать воспроизведение. Нажмите OK, чтобы повторить, или «Назад».'
+    return
+  }
   if (!adTarget.value || adEarlySettled || adPlayer.value?.preroll === 'none') {
     tvDebugLog('info', 'intro done -> film')
     startFilm()
@@ -164,9 +189,40 @@ function onIntroDone() {
   phase.value = 'ads'
 }
 
+/**
+ * A clip that is still moving is never cut off (an admin may upload an intro longer than INTRO_MAX_MS); only one
+ * that made no progress for INTRO_MAX_MS counts as played out.
+ */
+function watchIntroClip(lastTime: number) {
+  clearTimeout(introFallbackTimer)
+  introFallbackTimer = setTimeout(() => {
+    if (released || phase.value !== 'intro') return
+    const clip = document.querySelector<HTMLVideoElement>('.tv-intro-layer video')
+    const time = clip && !clip.ended && !clip.paused ? clip.currentTime : -1
+    if (time > lastTime && time >= 0) return watchIntroClip(time)
+    onIntroClipDone()
+  }, INTRO_MAX_MS)
+}
+
 /** Autoplay refused (even muted): the poster has had its 5 s, then the next stage starts (not after 15 s). */
 function onIntroStarted(result: IntroStart) {
-  if (result === 'blocked') onIntroDone()
+  if (result === 'blocked') onIntroClipDone()
+}
+/** The clip reached its final picture (or cannot play): it may give way as soon as the film is ready. */
+function onIntroClipDone() {
+  clipEnded = true
+  onIntroDone()
+}
+/** The film's first bytes, asked of its Media Node; the intro waits for the answer (an explicit failure ends the wait). */
+async function probeFilm(url: string) {
+  while (!released && streamUrl.value === url && phase.value === 'intro') {
+    const result = await probeFilmBytes(url)
+    if (result === 'timeout') continue
+    if (released || streamUrl.value !== url) return
+    filmBytes = result === 'ready' ? 'ready' : 'failed'
+    onIntroDone()
+    return
+  }
 }
 
 function onAdsSettled() {
@@ -184,6 +240,7 @@ function startFilm() {
   if (phase.value === 'content') return
   clearTimeout(introHoldTimer)
   clearTimeout(introFallbackTimer)
+  clearTimeout(introLimitTimer)
   // Free the intro's decoder slot before the film opens (one hardware stream on most TVs).
   document.querySelectorAll<HTMLVideoElement>('.tv-intro-layer video').forEach((el) => {
     if (el.getAttribute('src') || el.currentSrc) commercialVideoPlayed = true
@@ -639,6 +696,7 @@ async function loadStream() {
   status.value = 'loading'
   errorText.value = ''
   streamUrl.value = ''
+  filmBytes = 'pending'
   buffering.value = true
   currentTime.value = 0
   duration.value = 0
@@ -676,8 +734,11 @@ async function loadStream() {
     streamUrl.value = url
     status.value = 'ready'
     showControls()
+    if (phase.value === 'intro') void probeFilm(url)
   } catch (error) {
     if (id !== loadId) return
+    filmBytes = 'failed'
+    if (phase.value === 'intro') onIntroDone()
     status.value = 'error'
     errorText.value = failText(error)
   }
@@ -694,12 +755,16 @@ async function start() {
   if (released) return
   // Re-entering the intro (its layer mounts again) restarts the 5 s minimum.
   if (phase.value !== 'intro') introStartedAt = introClock.now()
+  introGate = createIntroGate(introStartedAt)
+  clipEnded = false
   phase.value = 'intro'
   introActive.value = true
   adEarlySettled = false
   adsReady.value = true
   clearTimeout(introFallbackTimer)
-  introFallbackTimer = setTimeout(onIntroDone, INTRO_MAX_MS)
+  watchIntroClip(-1)
+  clearTimeout(introLimitTimer)
+  introLimitTimer = setTimeout(onIntroDone, FILM_WAIT_LIMIT_MS)
   void nextTick(() => { if (introPlayer.value && introPlayer.value.enabled === false) onIntroDone() })
   await loadStream()
 }
@@ -899,7 +964,7 @@ defineExpose({ handle, phase, startFilm })
     />
 
     <div v-if="phase === 'intro'" class="tv-intro-layer" data-testid="tv-intro-layer">
-      <CinemaIntro ref="introPlayer" :active="introActive" :target="introTarget" @started="onIntroStarted" @finished="onIntroDone" />
+      <CinemaIntro ref="introPlayer" :active="introActive" :target="introTarget" @started="onIntroStarted" @finished="onIntroClipDone" />
     </div>
 
     <div v-if="phase === 'content' && (status === 'loading' || (status === 'ready' && buffering && !paused))" class="tv-spinner" role="status" aria-live="polite" data-testid="tv-player-loading">

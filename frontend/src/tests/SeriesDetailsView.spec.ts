@@ -297,4 +297,31 @@ describe('SeriesDetailsView.vue', () => {
       auth.setToken(null)
     }
   })
+
+  it('the Play click starts the intro at once (before the stream request answers) and cancels it when the stream fails', async () => {
+    const auth = useAuthStore()
+    auth.setToken('session')
+    const prime = vi.fn(), cancel = vi.fn()
+    const PlayerStub = { name: 'VideoPlayer', props: ['src', 'requested'], methods: { primeIntro: prime, cancelPrimedIntro: cancel }, template: '<div />' }
+    try {
+      await router.push('/series/series-123')
+      await router.isReady()
+      vi.mocked(apiClient.getSeriesDetail).mockResolvedValueOnce(mockSeries as any)
+      let rejectStart!: (error: Error) => void
+      vi.mocked(apiClient.startSeriesPlayback).mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectStart = reject }) as any)
+      const wrapper = mount(SeriesDetailsView, { global: { plugins: [router], stubs: { VideoPlayer: PlayerStub, ReactionsBlock: true, CommentsBlock: true } } })
+      await flushPromises()
+      expect(prime).not.toHaveBeenCalled()
+      await wrapper.get('.player-container').trigger('click')
+      // Synchronously inside the click, while the stream request is still pending.
+      expect(prime).toHaveBeenCalledTimes(1)
+      expect(apiClient.startSeriesPlayback).toHaveBeenCalledTimes(1)
+      expect(cancel).not.toHaveBeenCalled()
+      rejectStart(new Error('Node unavailable'))
+      await flushPromises()
+      expect(cancel).toHaveBeenCalledTimes(1)
+    } finally {
+      auth.setToken(null)
+    }
+  })
 })
