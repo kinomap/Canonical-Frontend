@@ -60,8 +60,8 @@ export const FILM_WAIT_LIMIT_MS = 120_000
 
 /** HTMLMediaElement.HAVE_FUTURE_DATA: data for the current position and ahead is buffered. */
 const HAVE_FUTURE_DATA = 3
+const HAVE_METADATA = 1
 const HAVE_CURRENT_DATA = 2
-const SUSPENDED_AHEAD_S = 1
 /**
  * A film held paused under the intro is ready to show: data ahead is buffered, or — a browser that stops
  * loading a paused video on purpose (`suspend`, iOS / data saver) — its first bytes (metadata) are in.
@@ -69,11 +69,13 @@ const SUSPENDED_AHEAD_S = 1
 export function pausedFilmReady(media: HTMLMediaElement | null | undefined, suspended = false): boolean {
     if (!media || media.error) return false
     if (media.readyState >= HAVE_FUTURE_DATA) return true
-    // Suspended on purpose: metadata alone is not enough, a decoded frame and a second of data ahead are.
-    if (!suspended || media.readyState < HAVE_CURRENT_DATA) return false
+    if (!suspended || media.readyState < HAVE_METADATA) return false
+    // Suspended on purpose (Safari / iOS stop a paused video right after its header, `readyState === 1`): the
+    // first bytes of the film really arrived and the browser just idles until play(), so waiting longer would
+    // only freeze the player. A decoded frame needs no extra second of data ahead either.
+    if (media.readyState >= HAVE_CURRENT_DATA) return true
     const ranges = media.buffered
-    if (!ranges || ranges.length === 0) return false
-    return ranges.end(ranges.length - 1) - (media.currentTime || 0) >= SUSPENDED_AHEAD_S
+    return !!ranges && ranges.length > 0 && ranges.end(ranges.length - 1) > 0
 }
 
 export type FilmBytes = 'ready' | 'failed' | 'timeout'

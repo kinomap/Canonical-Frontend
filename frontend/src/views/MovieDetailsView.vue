@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { t } from '@/i18n'
-import { ref, onMounted, onBeforeUnmount, computed, watch } from 'vue'
+import { ref, onMounted, onBeforeUnmount, computed, watch, nextTick } from 'vue'
 import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
 import { listingHistoryBack, returnToListing } from '@/router/catalogNavigation'
 import { apiClient, ApiError } from '@/api/client'
@@ -164,6 +164,9 @@ async function handlePlay() {
   handoff.reset()
   // Revalidate the admin intro targets in parallel with the stream request (no extra wait).
   void loadIntroConfig()
+  // The intro starts right here, inside the click (its sound needs the user gesture), not after the requests below.
+  // (A saved source remounts the player, see :key, so then it is primed right after the resume answer.)
+  if (!streamUrl.value && resumeLoaded) videoPlayer.value?.primeIntro?.()
   if (streamUrl.value) {
     shouldPlay.value = true
     return
@@ -176,6 +179,8 @@ async function handlePlay() {
         const saved=await getResume(movieId.value)
         resumeLoaded=true
         if(saved?.item?.available&&!saved.item.completed){selectedSourceId.value=saved.item.source_id||undefined;resumePosition.value=saved.item.position}
+        await nextTick()
+        if(!disposed)videoPlayer.value?.primeIntro?.()
       }
       if(disposed)return
       const res = selectedSourceId.value
@@ -206,6 +211,7 @@ async function handlePlay() {
         playError.value = err?.message || 'Failed to start playback'
       }
       shouldPlay.value = false
+      videoPlayer.value?.cancelPrimedIntro?.()
     } finally {
       playbackStarting.value = false
     }

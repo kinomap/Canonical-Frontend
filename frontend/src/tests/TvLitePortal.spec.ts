@@ -68,7 +68,8 @@ class FakeXhr {
     const route = routes.find(item => item.method === this.method && this.url === '/api/v1' + item.path)
     setTimeout(() => {
       this.readyState = 4
-      this.status = route ? (route.status ?? 200) : 404
+      // The film first-bytes probe (Range) of a healthy Media Node answers 206 unless a test says otherwise.
+      this.status = route ? (route.status ?? 200) : (this.headers.Range ? 206 : 404)
       this.responseText = route ? JSON.stringify(route.body) : '{}'
       this.onreadystatechange?.()
     }, 0)
@@ -1774,6 +1775,60 @@ describe('Lite TV portal behaviour', () => {
       // Nothing resumes behind the closed player
       await vi.advanceTimersByTimeAsync(15000)
       expect((document.getElementById('lite-video') as HTMLVideoElement).getAttribute('src') || '').not.toContain('/stream/t.m3u8')
+    } finally {
+      probe.restore()
+    }
+  })
+
+  it('v16: an explicit HTTP error of the film source shows the error at once (no frozen intro, no hand-over into emptiness)', async () => {
+    routes.push({ method: 'GET', path: '/cinema/intro', body: INTRO_V15 })
+    await bootLite()
+    const probe = withStreamProbe((_url, reply) => { setTimeout(() => reply(404), 30) })
+    try {
+      vi.useFakeTimers()
+      press('', 29443)
+      await vi.advanceTimersByTimeAsync(600)
+      expect(litePlayer().phase).toBe('film')
+      expect(document.getElementById('lite-player-message')?.textContent || '').not.toBe('')
+      await vi.advanceTimersByTimeAsync(20000)
+      expect((document.getElementById('lite-video') as HTMLVideoElement).getAttribute('src') || '').not.toContain('/stream/t.m3u8')
+      press('', 88)
+    } finally {
+      probe.restore()
+    }
+  })
+
+  it('v16: a cold node answering 503 is asked again, not declared dead; the 206 then lets the intro give way', async () => {
+    routes.push({ method: 'GET', path: '/cinema/intro', body: INTRO_V15 })
+    await bootLite()
+    let asked = 0
+    const probe = withStreamProbe((_url, reply) => { asked += 1; const status = asked < 3 ? 503 : 206; setTimeout(() => reply(status), 30) })
+    try {
+      vi.useFakeTimers()
+      press('', 29443)
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(asked).toBeGreaterThanOrEqual(3)
+      expect(litePlayer().filmBytesReady).toBe(true)
+      expect(document.getElementById('lite-player-message')?.textContent || '').not.toContain('недоступ')
+      press('', 88)
+    } finally {
+      probe.restore()
+    }
+  })
+
+  it('v16: a source that never answers for the whole wait limit ends with the error message, not a silent hand-over', async () => {
+    routes.push({ method: 'GET', path: '/cinema/intro', body: INTRO_V15 })
+    await bootLite()
+    const probe = withStreamProbe(() => { /* never answers */ })
+    try {
+      vi.useFakeTimers()
+      press('', 29443)
+      await vi.advanceTimersByTimeAsync(60000)
+      expect(litePlayer().phase).toBe('intro')
+      await vi.advanceTimersByTimeAsync(70000)
+      expect(litePlayer().phase).toBe('film')
+      expect(document.getElementById('lite-player-message')?.textContent || '').not.toBe('')
+      press('', 88)
     } finally {
       probe.restore()
     }

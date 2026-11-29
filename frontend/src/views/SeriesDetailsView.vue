@@ -23,6 +23,7 @@ const selectedEpisode = ref<SeriesEpisode | null>(null)
 const streamUrl = ref<string | null>(null)
 const trafficId = ref('')
 const shouldPlay = ref(false)
+const videoPlayer = ref<InstanceType<typeof VideoPlayer> | null>(null)
 const playbackStarting = ref(false)
 
 const loading = ref(true)
@@ -114,6 +115,8 @@ async function handlePlay() {
     shouldPlay.value = true
     return
   }
+  // The intro starts right here, inside the click (its sound needs the user gesture), not after the stream request.
+  videoPlayer.value?.primeIntro?.()
 
   // Keep the splash mounted until a usable URL is ready: mounting the player without a source
   // flashed the ad container («Загрузка рекламы…») before the intro.
@@ -121,6 +124,7 @@ async function handlePlay() {
   try {
     const started = await startEpisodePlayback(selectedEpisode.value.id)
     shouldPlay.value = started && Boolean(streamUrl.value)
+    if (!shouldPlay.value) videoPlayer.value?.cancelPrimedIntro?.()
   } finally {
     playbackStarting.value = false
   }
@@ -291,7 +295,7 @@ onMounted(() => {
           </div>
         </div>
 
-        <VideoPlayer :traffic-id="trafficId" :target-id="isAuthenticated?selectedEpisode?.id:undefined" target-type="episode"
+        <VideoPlayer ref="videoPlayer" :traffic-id="trafficId" :target-id="isAuthenticated?selectedEpisode?.id:undefined" target-type="episode"
           v-show="shouldPlay" :requested="shouldPlay"
           :src="shouldPlay ? (streamUrl || '') : ''"
           :poster="series.backdrop_url || series.poster_url || undefined"

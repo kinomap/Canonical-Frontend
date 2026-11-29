@@ -143,6 +143,9 @@ let ignoreSilent = false
 let launchId = 0
 /** Intro switched off in the admin: no intro layer, the film's sound starts at full volume on its first frames. */
 let introOn = true
+/** Autoplay was refused although the film's metadata arrived: its bytes are there, only play() is not allowed. */
+let refusedReady = false
+const filmReady = () => filmWarm || refusedReady
 const sound = soundWatcher(4)
 const frames = firstFrameWatcher()
 /** The film warms up muted under the intro; the dissolve brings its sound in. */
@@ -162,9 +165,16 @@ async function startPlayback(force = false) {
   issue.value = null
   streamError.value = ''
   streamLoading.value = true
-  // Revalidate the admin switch for the next start without delaying this one (the boot answer decides now).
-  void loadIntroConfig().catch(() => {})
+  // A known «on» starts the intro at once (the Play click keeps its user gesture); only a cached «off» waits
+  // for the fresh admin answer, so a stale tab still sees a newly enabled intro and never reads it half loaded.
+  const configured = loadIntroConfig().catch(() => {})
+  const cachedOn = introEnabledFor(introConfig.value, 'browser_torrents')
+  if (!cachedOn) {
+    await configured
+    if (id !== launchId) return
+  }
   introOn = introEnabledFor(introConfig.value, 'browser_torrents')
+  refusedReady = false
   launching.value = true
   introKey.value++
   introStart = introClock.now()
@@ -185,6 +195,12 @@ async function startPlayback(force = false) {
   adKey.value++
   // The mark decides: the gate latches "film ready or not" exactly at MIN_INTRO_MS.
   if (introOn) introHold = setTimeout(() => { introHold = undefined; handoff() }, MIN_INTRO_MS)
+  // The admin switched the intro off meanwhile (fresh answer after a cached «on»): it gives way as if it were off.
+  if (cachedOn) void configured.then(() => {
+    if (id !== launchId || !launching.value || introGone.value || !introOn || introEnabledFor(introConfig.value, 'browser_torrents')) return
+    introOn = false; clearTimeout(introHold); introHold = undefined
+    handoff()
+  })
   filmLimit = setTimeout(() => {
     if (id !== launchId || !launching.value || filmWarm || introGone.value) return
     stopPlayback()
@@ -222,6 +238,7 @@ function stopPlayback() {
   clearTimeout(refusedHold); refusedHold = undefined
   clearTimeout(filmLimit)
   filmWarm = false
+  refusedReady = false
   introGone.value = false
   adsRequested.value = false
   soundLocked.value = false
@@ -270,9 +287,14 @@ function playFilm(v: HTMLVideoElement, refused?: () => void) {
 /** Even muted autoplay refused (iOS Low Power Mode, a strict site setting): hand over the film's own play control. */
 function autoplayRefused(v: HTMLVideoElement) {
   if (video.value !== v || !launching.value) return
-  // Never before the intro minimum: the viewer has not had the intro's 5 s yet.
-  const wait = introOn && !introGone.value ? introRemaining(introStart) : 0
-  if (wait > 0) { clearTimeout(refusedHold); refusedHold = setTimeout(() => { refusedHold = undefined; autoplayRefused(v) }, wait); return }
+  // The film's metadata is in (its bytes are ready), only play() is not allowed. The refusal never bypasses the
+  // intro gate (minimum / whole clip) nor a pre-roll: the same flow runs, the film then gets its own play control.
+  refusedReady = true
+  const preroll = adsRef.value?.preroll
+  const flowPending = (introOn && !introGone.value && !adsSettled.value) || (adsRequested.value && !adsSettled.value)
+    || (!adsSettled.value && !!props.kind && (preroll === 'ready' || preroll === 'pending'))
+  if (flowPending) { handoff(); return }
+  clearTimeout(refusedHold); refusedHold = undefined
   launching.value = false
   unmuteFilm(v)
 }
@@ -314,13 +336,13 @@ function handoff() {
   if (!launching.value || introGone.value) return
   if (introOn) {
     // Never before the minimum, nor before the film's frames are ready; a film not ready at the mark: the clip plays to its end.
-    if (!introGate?.open(filmWarm, clipEnded)) {
+    if (!introGate?.open(filmReady(), clipEnded)) {
       if (filmWarm && !adsRequested.value) v?.pause() // The ready film holds, paused and muted, under the intro.
       const wait = introRemaining(introStart)
       if (wait > 0 && !introHold) introHold = setTimeout(() => { introHold = undefined; handoff() }, wait)
       return
     }
-  } else if (!filmWarm && !(!adsRequested.value && adsRef.value?.preroll === 'ready')) return
+  } else if (!filmReady() && !(!adsRequested.value && adsRef.value?.preroll === 'ready')) return
   if (adsSettled.value || (!adsRequested.value && adsRef.value?.preroll === 'none')) {
     // No pre-roll: Intro (>= 5 s, and on for as long as the film needs) → film, as soon as it has frames.
     if (v && filmWarm) {
@@ -328,6 +350,12 @@ function handoff() {
       adsSettled.value = true
       if (v.paused) playFilm(v, () => autoplayRefused(v)) // Held under the intro for its 5 s.
       revealFilm(v)
+    } else if (v && refusedReady) {
+      // Autoplay refused: the intro (and any pre-roll) ran its course, the viewer starts the film with its own control.
+      clearTimeout(adWait)
+      adsSettled.value = true
+      launching.value = false
+      unmuteFilm(v)
     }
     return
   }
@@ -348,14 +376,17 @@ function onAdsSettled() {
   // The pre-roll played: straight into the film, no second intro, no overlay animation.
   if (introGone.value) return startFilmAfterAd(v)
   // No ad was shown: the intro dissolves into the film (as soon as it has frames).
-  if (!filmWarm) return
+  if (!filmWarm) {
+    if (refusedReady) { launching.value = false; unmuteFilm(v) }
+    return
+  }
   playFilm(v, () => autoplayRefused(v))
   revealFilm(v)
 }
 function startFilmAfterAd(v: HTMLVideoElement) {
   launching.value = false
   unmuteFilm(v)
-  playFilm(v)
+  playFilm(v, () => { v.muted = true; filmMuted.value = true; soundLocked.value = true; playFilm(v) })
   guardSound(v)
 }
 function revealFilm(v: HTMLVideoElement) {

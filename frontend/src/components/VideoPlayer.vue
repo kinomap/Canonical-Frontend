@@ -5,7 +5,7 @@ import {createHistoryWriter} from '@/api/watchHistory'
 import AdPlaybackContainer from './AdPlaybackContainer.vue'
 import CinemaIntro from './CinemaIntro.vue'
 import { missingPicture, soundWatcher } from '@/lib/browserCodecs'
-import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, pausedFilmReady, prefersReducedMotion, type IntroGate } from '@/lib/cinemaIntro'
+import { DISSOLVE_MS, FILM_PROBE_TIMEOUT_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, pausedFilmReady, prefersReducedMotion, probeFilmBytes, type IntroGate } from '@/lib/cinemaIntro'
 import { computed, ref, onMounted, onBeforeUnmount, watch } from 'vue'
 
 const props = withDefaults(defineProps<{
@@ -48,9 +48,19 @@ const INTRO_SAFETY_MS = FILM_WAIT_LIMIT_MS
 let introGate: IntroGate | null = null
 let clipEnded = false
 const filmSuspended = ref(false)
+/** The intro clip ended but the film's bytes are not ready yet: a visible «loading» status over the held frame. */
+const waitingFilm = ref(false)
+/** Direct Range probe of the film's Media Node (never via this site): the bytes really arrive, whatever a paused <video> does. */
+let filmBytesReady = false, filmProbeFailed = false
+let probeAbort: AbortController | null = null
+/** The intro started inside the Play click (before the stream URL is known): keeps the user gesture for its sound. */
+let primed = false
+let primeTimer: ReturnType<typeof setTimeout> | undefined
+const PRIME_LIMIT_MS = 20_000
+let startGuard: ReturnType<typeof setTimeout> | undefined
 let adReveal: ReturnType<typeof setTimeout> | undefined
 const introLeaving = computed(() => !introPlaying.value && !(awaitingAd.value && !adsRef.value?.playing && !adsRef.value?.blocked))
-function clearIntroTimers() { clearTimeout(introTimer); clearTimeout(introFade); clearTimeout(introMin); clearInterval(introPoll); clearTimeout(adReveal); introMin = undefined; introPoll = undefined; introFade = undefined }
+function clearIntroTimers() { clearTimeout(startGuard); clearTimeout(introTimer); clearTimeout(introFade); clearTimeout(introMin); clearInterval(introPoll); clearTimeout(adReveal); introMin = undefined; introPoll = undefined; introFade = undefined }
 /** Bumped on every new source: a late config answer for an older source never starts its intro. */
 let introDecision = 0
 /**
@@ -60,35 +70,97 @@ let introDecision = 0
  * While the answer is on its way (one revalidation, at most its 3 s timeout) the film and the
  * pre-roll are held exactly as during the intro, so neither starts under an intro that follows.
  */
+function resetProbe() { probeAbort?.abort(); probeAbort = null; filmBytesReady = false; filmProbeFailed = false }
+/** Bytes or frames of the film are there: paused-element readiness OR the Media Node answered the Range probe. */
+function filmReadyNow(film: HTMLVideoElement | null | undefined) { return filmBytesReady || pausedFilmReady(film, filmSuspended.value) }
+async function probeFilm(src: string, decision: number) {
+  probeAbort?.abort()
+  const control = probeAbort = typeof AbortController === 'function' ? new AbortController() : null
+  filmBytesReady = false; filmProbeFailed = false
+  if (typeof fetch !== 'function') return
+  const attempts = Math.ceil(FILM_WAIT_LIMIT_MS / FILM_PROBE_TIMEOUT_MS)
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const result = await probeFilmBytes(src, { signal: control?.signal })
+    if (decision !== introDecision || control?.signal.aborted) return
+    if (result === 'ready') { filmBytesReady = true; if (introPlaying.value) introHandoff(); return }
+    if (result === 'failed') { filmProbeFailed = true; return }
+    // 'timeout': nothing arrived yet, the Media Node is slow, not dead: ask again.
+  }
+}
 function startIntroFor(src: string) {
-  clearIntroTimers()
   const decision = ++introDecision
-  awaitingAd.value = false; introShown.value = false
   // The browser's «suspend» of the previous source/episode says nothing about this one.
   filmSuspended.value = false
+  if (primed && introShown.value && src) {
+    // The intro already runs (started inside the Play click): only the film's own readiness is new.
+    primed = false; clearTimeout(primeTimer)
+    introPlaying.value = true
+    resetProbe()
+    void probeFilm(src, decision)
+    void loadIntroConfig().then(() => {
+      if (decision === introDecision && introShown.value && !introEnabledFor(introConfig.value, 'browser_telegram')) finishIntro(true)
+    }, () => {})
+    return
+  }
+  primed = false; clearTimeout(primeTimer)
+  clearIntroTimers(); resetProbe()
+  awaitingAd.value = false; introShown.value = false; waitingFilm.value = false
   if (!src) { introPlaying.value = false; return }
   introPlaying.value = true
   videoRef.value?.pause()
+  // The admin checkbox is always decided with the FRESH answer (never a stored copy); the intro of a Play click
+  // keeps its user gesture through primeIntro() instead.
   void loadIntroConfig().then(() => decideIntro(src, decision), () => decideIntro(src, decision))
+}
+function beginIntro() {
+  introShown.value = true
+  introKey.value++
+  introStartedAt = introClock.now()
+  introGate = createIntroGate(introStartedAt)
+  clipEnded = prefersReducedMotion()
+  waitingFilm.value = false
+  videoRef.value?.pause()
+  // Explicit unavailability only: a film that is still not ready this long gives way to the player's error.
+  clearTimeout(introTimer); introTimer = setTimeout(introSafety, INTRO_SAFETY_MS)
+  // After its 5 s the intro hands over to whatever is ready first (see introHandoff).
+  clearTimeout(introMin); clearInterval(introPoll)
+  introMin = setTimeout(() => { introMin = undefined; introPoll = setInterval(introHandoff, 250); introHandoff() }, MIN_INTRO_MS)
 }
 function decideIntro(src: string, decision: number) {
   if (decision !== introDecision || props.src !== src || props.requested !== true || !introPlaying.value) return
   if (!introEnabledFor(introConfig.value, 'browser_telegram')) {
     introPlaying.value = false
     // No ads for this video: the film starts itself; otherwise the released ad container starts it.
-    if (!props.targetId) videoRef.value?.play()?.catch(() => {})
+    if (!props.targetId) resilientPlay(videoRef.value)
     return
   }
-  introShown.value = true
-  introKey.value++
-  introStartedAt = introClock.now()
-  introGate = createIntroGate(introStartedAt)
-  clipEnded = prefersReducedMotion()
-  videoRef.value?.pause()
-  // Safety net: a clip that never reports its end (reduced motion, refused autoplay) never blocks the film.
-  introTimer = setTimeout(finishIntro, INTRO_SAFETY_MS)
-  // After its 5 s the intro hands over to whatever is ready first (see introHandoff).
-  introMin = setTimeout(() => { introMin = undefined; introPoll = setInterval(introHandoff, 250); introHandoff() }, MIN_INTRO_MS)
+  beginIntro()
+  void probeFilm(src, decision)
+}
+/**
+ * Called by the details view synchronously inside the Play click, BEFORE the resume / stream requests: the intro
+ * (and its sound) then starts within the user gesture, not seconds later when the gesture has expired.
+ */
+function primeIntro() {
+  if (props.requested === true || introShown.value || !introEnabledFor(introConfig.value, 'browser_telegram')) return
+  primed = true
+  introPlaying.value = true
+  beginIntro()
+  // The fresh admin answer overrules the stored copy this early start was based on.
+  void loadIntroConfig().then(() => { if (primed && !introEnabledFor(introConfig.value, "browser_telegram")) cancelPrimedIntro() }, () => {})
+  clearTimeout(primeTimer)
+  primeTimer = setTimeout(cancelPrimedIntro, PRIME_LIMIT_MS)
+}
+/** The stream could not be started: the primed intro goes away (its sound stops with it). */
+function cancelPrimedIntro() {
+  if (!primed) return
+  primed = false; clearTimeout(primeTimer)
+  stopIntro()
+}
+function introSafety() {
+  if (!introPlaying.value) return
+  if (!filmReadyNow(videoRef.value)) { emit('media-error', videoRef.value?.error?.code || 0); finishIntro(true); return }
+  finishIntro()
 }
 /** Past the 5 s minimum: a prepared pre-roll takes over at once; without an ad, the film once it can play. */
 function introHandoff() {
@@ -96,8 +168,15 @@ function introHandoff() {
   const film = videoRef.value
   // A broken film source gives way to the player's error message, never to a black screen.
   if (film?.error) return finishIntro(true)
+  const ready = filmReadyNow(film)
   // The intro minimum counts only when the film's bytes are ready; otherwise the clip plays to its end.
-  if (!introGate?.open(pausedFilmReady(film, filmSuspended.value), clipEnded)) return
+  if (!introGate?.open(ready, clipEnded)) {
+    waitingFilm.value = clipEnded && introRemaining(introStartedAt) <= 0
+    // The source is really unreachable (the probe failed and the element has not got a single byte): no waiting.
+    if (waitingFilm.value && filmProbeFailed && !ready && (film?.readyState ?? 0) === 0) { emit('media-error', 0); finishIntro(true) }
+    return
+  }
+  waitingFilm.value = false
   const preroll = adsRef.value?.preroll
   if (preroll === 'ready') return finishIntro()
   const noAd = !props.targetId || preroll === 'none'
@@ -111,12 +190,34 @@ function finishIntro(force: boolean | Event = false) {
   if (wait > 0) { clearTimeout(introTimer); introTimer = setTimeout(finishIntro, wait); return }
   clearTimeout(introTimer)
   clearTimeout(introMin); clearInterval(introPoll); introMin = undefined; introPoll = undefined
+  waitingFilm.value = false
   // A warmed-up pre-roll takes over: the intro stays on until the ad picture moves, then dissolves over it.
   awaitingAd.value = !!props.targetId && adsRef.value?.preroll === 'ready'
   if (awaitingAd.value) adReveal = setTimeout(() => { awaitingAd.value = false }, AD_REVEAL_GRACE_MS)
   introPlaying.value = false
   // No ads for this video: the film starts itself; otherwise the ad container starts the pre-roll, then the film.
-  if (!props.targetId && props.requested !== false) videoRef.value?.play()?.catch(() => {})
+  if (!props.targetId && props.requested !== false) resilientPlay(videoRef.value)
+  guardFilmStart()
+}
+/** play() of the film: an audible start refused by a strict autoplay policy falls back to muted, never to a dead pause. */
+function resilientPlay(v: HTMLVideoElement | null | undefined) {
+  if (!v) return
+  let played: Promise<void> | undefined
+  try { played = v.play() as Promise<void> | undefined } catch { return }
+  played?.catch?.((error: { name?: string }) => {
+    if (error?.name !== 'NotAllowedError') return
+    v.muted = true; isMuted.value = true
+    try { (v.play() as Promise<void> | undefined)?.catch?.(() => {}) } catch { /* ignore */ }
+  })
+}
+/** Whoever starts the film (host, ad container) may be refused: a film still paused 1.5 s after the hand-over is started (muted if need be). */
+function guardFilmStart() {
+  clearTimeout(startGuard)
+  startGuard = setTimeout(() => {
+    const v = videoRef.value
+    if (!v || props.requested !== true || !props.src || introPlaying.value || adsRef.value?.busy || !v.paused || v.ended) return
+    resilientPlay(v)
+  }, 1500)
 }
 function onFilmError() {
   emit('media-error', videoRef.value?.error?.code || 0)
@@ -136,7 +237,7 @@ watch(introLeaving, (leaving) => {
  * must never be armed by a prefetched source alone — only by an explicit `requested`.
  */
 function stopIntro() {
-  clearIntroTimers()
+  clearIntroTimers(); resetProbe(); waitingFilm.value = false; primed = false; clearTimeout(primeTimer)
   ++introDecision
   introPlaying.value = false
   introShown.value = false
@@ -146,7 +247,7 @@ watch([() => props.src, () => props.requested], ([src, requested]) => {
   if (!src || requested !== true) { stopIntro(); videoRef.value?.pause(); return }
   startIntroFor(src)
 }, { immediate: true })
-onBeforeUnmount(() => clearIntroTimers())
+onBeforeUnmount(() => { clearIntroTimers(); resetProbe(); clearTimeout(primeTimer) })
 const isPlaying = ref(false)
 const currentTime = ref(0)
 const duration = ref(0)
@@ -248,7 +349,7 @@ const sound=soundWatcher(4)
 function pause(){videoRef.value?.pause()}
 /** Continue in the browser after the incompatibility notice (no second report). */
 function resume(){silentReported=true;sound.finish();const played=videoRef.value?.play() as Promise<void>|undefined;played?.catch?.(()=>{})}
-defineExpose({pause,resume})
+defineExpose({pause,resume,primeIntro,cancelPrimedIntro})
 function handleSeeked(){if(videoRef.value&&!videoRef.value.ended)historyEnded=false;void saveHistory()}
 function handleLoadedMetadata() {
   if (!videoRef.value) return
@@ -451,9 +552,10 @@ onBeforeUnmount(() => {
         @seeked="handleSeeked"
       ></video>
       
-      <AdPlaybackContainer ref="adsRef" :main="videoRef" :target-id="targetId" :target-type="targetType" :source="src" :requested="requested && Boolean(src) && !introPlaying" :covered="(introPlaying || introShown) && !introLeaving" surface="telegram_browser" @settled="awaitingAd = false" />
+      <AdPlaybackContainer ref="adsRef" :main="videoRef" :target-id="targetId" :target-type="targetType" :source="src" :requested="requested && Boolean(src) && !introPlaying" :covered="(introPlaying || introShown) && !introLeaving" surface="telegram_browser" @settled="awaitingAd = false; guardFilmStart()" />
       <div v-if="introShown" class="vp-intro" :class="{ 'is-leaving': introLeaving }" :style="{ transitionDuration: DISSOLVE_MS + 'ms' }" data-testid="telegram-intro" @click.stop>
         <CinemaIntro :key="introKey" :active="introPlaying" :fade-ms="DISSOLVE_MS" target="browser_telegram" @started="introStarted" @finished="introClipDone" />
+        <div v-if="waitingFilm" class="vp-intro-wait" role="status" data-testid="intro-film-wait"><span class="spinner"></span>{{ tr('Загружаем фильм…', 'Loading the film…') }}</div>
       </div>
       <slot name="overlay" />
       <!-- Buffering overlay -->
@@ -561,6 +663,8 @@ onBeforeUnmount(() => {
 
 .vp-intro { position: absolute; inset: 0; z-index: 40; opacity: 1; transition-property: opacity; transition-timing-function: ease; }
 .vp-intro.is-leaving { opacity: 0; pointer-events: none; }
+.vp-intro-wait { position: absolute; left: 50%; bottom: 12%; transform: translateX(-50%); z-index: 3; display: flex; align-items: center; gap: 10px; padding: 8px 16px; border-radius: 999px; background: rgba(7,11,14,.72); color: #fff; font-size: 14px; pointer-events: none; }
+.vp-intro-wait .spinner { width: 16px; height: 16px; border-width: 2px; }
 .video-wrap {
   width: 100%;
   height: 100%;

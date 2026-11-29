@@ -30,9 +30,11 @@ describe('film readiness', () => {
   it('needs future data, or a decoded frame plus buffer ahead when the browser suspended loading', () => {
     expect(pausedFilmReady(null)).toBe(false)
     expect(pausedFilmReady(film({ readyState: 3 }))).toBe(true)
-    expect(pausedFilmReady(film({ readyState: 1 }), true)).toBe(false) // metadata only: not ready
-    expect(pausedFilmReady(film({ readyState: 2, buffered: { length: 1, end: () => 0.3 } }), true)).toBe(false)
-    expect(pausedFilmReady(film({ readyState: 2, buffered: { length: 1, end: () => 2 } }), true)).toBe(true)
+    expect(pausedFilmReady(film({ readyState: 1 }))).toBe(false) // metadata only and still loading: not ready
+    expect(pausedFilmReady(film({ readyState: 0 }), true)).toBe(false) // nothing arrived at all
+    // Safari / iOS stop a paused video after its header (suspend, readyState 1): the first bytes did arrive.
+    expect(pausedFilmReady(film({ readyState: 1, buffered: { length: 1, end: () => 0.4 } }), true)).toBe(true)
+    expect(pausedFilmReady(film({ readyState: 2, buffered: { length: 1, end: () => 0.3 } }), true)).toBe(true)
     expect(pausedFilmReady(film({ readyState: 3, error: {} }))).toBe(false)
   })
   it('probes the film bytes with one Range request, never with credentials', async () => {

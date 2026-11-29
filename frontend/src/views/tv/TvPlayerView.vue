@@ -125,6 +125,7 @@ let introGate = createIntroGate(introStartedAt)
 let clipEnded = false
 let filmBytes: 'pending' | 'ready' | 'failed' = 'pending'
 let introLimitTimer: ReturnType<typeof setTimeout> | undefined
+let filmUnavailable = false
 
 /** Smart TV surfaces (Ad Studio «Среды показа», admin «Интро престарта»): tv_telegram / tv_torrent. */
 const adSurface = computed(() => (target.value?.src === 'torrent' ? 'tv_torrent' : 'tv_telegram'))
@@ -158,8 +159,10 @@ function onIntroDone() {
     }
     // Not before the film's bytes are ready; a film not ready at the mark lets the clip play out first.
     // An explicit failure (or the wait limit) gives way to the player's own error message.
-    const waited = introClock.now() - introStartedAt
-    if (!introGate.open(filmBytes !== 'pending', clipEnded) && waited < FILM_WAIT_LIMIT_MS) return
+    const limitReached = introClock.now() - introStartedAt >= FILM_WAIT_LIMIT_MS
+    if (!introGate.open(filmBytes !== 'pending', clipEnded) && !limitReached) return
+    // Nothing at all came from the film's Media Node for the whole wait limit: an explicit error, never a hand-over into emptiness.
+    filmUnavailable = limitReached && filmBytes === 'pending'
   }
   clearTimeout(introHoldTimer)
   clearTimeout(introFallbackTimer)
@@ -170,6 +173,13 @@ function onIntroDone() {
   })
   if (commercialVideoPlayed) commercialReleasedAt = Date.now()
   introActive.value = false
+  if (filmUnavailable) {
+    filmUnavailable = false
+    phase.value = 'content'
+    status.value = 'error'
+    errorText.value = 'Не удалось начать воспроизведение. Нажмите OK, чтобы повторить, или «Назад».'
+    return
+  }
   if (!adTarget.value || adEarlySettled || adPlayer.value?.preroll === 'none') {
     tvDebugLog('info', 'intro done -> film')
     startFilm()

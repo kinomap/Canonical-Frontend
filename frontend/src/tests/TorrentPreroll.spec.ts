@@ -8,7 +8,8 @@ vi.mock('@/api/client',async(orig)=>({...(await orig<typeof import('@/api/client
 import Player from '@/components/TorrentPlayer.vue'
 import {ApiError} from '@/api/client'
 import {introClock,MIN_INTRO_MS,resetIntroConfigForTests} from '@/lib/cinemaIntro'
-import {useNodeIntro} from './nodeIntro'
+import {useNodeIntro,nodeIntroAnswer} from './nodeIntro'
+import {allTargets} from '@/lib/cinemaIntro'
 
 const ticket={stream_url:'https://media.example/stream/7.mp4',expires_at:'2026-11-20T12:00:00Z'}
 const creative={delivery_id:'d1',media_url:'https://media.example/ads/1.mp4',duration_sec:10,skip_after:5,cta_url:'',cta_text:''}
@@ -210,6 +211,82 @@ describe('Web Torrent pre-roll: Intro → Pre-roll → film',()=>{
   Object.defineProperty(media.element,'currentTime',{configurable:true,get:()=>10})
   await media.trigger('ended');await flushPromises()
   expect(film.muted).toBe(false)
+ })
+
+
+ const refuse=(film:HTMLVideoElement)=>Object.defineProperty(film,'play',{configurable:true,value:vi.fn(()=>Promise.reject(new DOMException('autoplay refused','NotAllowedError')))})
+
+ it('a refused autoplay never skips the pre-roll: the ad plays in full, only then the film gets its own play control',async()=>{
+  vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']})
+  vi.mocked(introClock.now).mockImplementation(()=>Date.now())
+  request.mockImplementation(plan([{id:'pre',kind:'pre',at_sec:0}]))
+  const w=await start();await flushPromises()
+  const ad=w.get('.ad-playback-container'),media=ad.get('video')
+  await media.trigger('canplay')
+  const el=w.get('video.torrent-video'),film=el.element as HTMLVideoElement
+  refuse(film)
+  await el.trigger('loadedmetadata');await flushPromises()
+  // Refused at once, long before the 5 s mark: the launch screen stays, nothing is skipped.
+  expect(overlay(w).classes()).not.toContain('is-hidden')
+  expect(ad.classes()).not.toContain('visible')
+  await vi.advanceTimersByTimeAsync(MIN_INTRO_MS-500);await flushPromises()
+  expect(overlay(w).classes()).not.toContain('is-hidden')
+  const clip=w.find('.cinema-intro video');if(clip.exists()){await clip.trigger('ended')}
+  await vi.advanceTimersByTimeAsync(700);await flushPromises()
+  // The intro is over: the pre-roll takes the screen (it was NOT jumped over).
+  expect(ad.classes()).toContain('visible')
+  await media.trigger('playing')
+  await vi.advanceTimersByTimeAsync(8000);await flushPromises()
+  expect(ad.classes()).toContain('visible') // never cut short
+  Object.defineProperty(media.element,'currentTime',{configurable:true,get:()=>10})
+  await media.trigger('ended');await flushPromises()
+  // The ad is over: the film is asked to play (refused again: muted retry + the viewer's own control), launch screen gone.
+  expect(overlay(w).classes()).toContain('is-hidden')
+  expect(vi.mocked(film.play).mock.calls.length).toBeGreaterThanOrEqual(2)
+ })
+
+ it('a refused autoplay without an ad still keeps the intro minimum (5 s), then hands over the film play control',async()=>{
+  vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']})
+  vi.mocked(introClock.now).mockImplementation(()=>Date.now())
+  request.mockImplementation(plan([]))
+  const w=await start();await flushPromises()
+  const el=w.get('video.torrent-video'),film=el.element as HTMLVideoElement
+  refuse(film)
+  await el.trigger('loadedmetadata');await flushPromises()
+  await vi.advanceTimersByTimeAsync(MIN_INTRO_MS-500);await flushPromises()
+  expect(overlay(w).classes()).not.toContain('is-hidden')
+  await vi.advanceTimersByTimeAsync(700);await flushPromises()
+  expect(overlay(w).classes()).toContain('is-hidden')
+  expect(film.muted).toBe(false)
+ })
+
+ it('the intro config is the FRESH answer, never read half loaded: a cached «off» waits for the server and shows a newly enabled intro',async()=>{
+  useNodeIntro({enabled:false,targets:{...allTargets(false)}})
+  const fetcher=vi.fn(async()=>({ok:true,status:200,json:async()=>nodeIntroAnswer()}))
+  vi.stubGlobal('fetch',fetcher)
+  try{
+   const w=await start();await flushPromises()
+   expect(fetcher).toHaveBeenCalled()
+   const intro=w.find('[data-testid="cinema-intro"]')
+   expect(intro.exists()).toBe(true)
+   expect(intro.classes()).not.toContain('is-off')
+  }finally{vi.unstubAllGlobals()}
+ })
+
+ it('an intro switched off by the admin meanwhile (fresh answer after a cached «on») gives way like an intro that is off',async()=>{
+  vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']})
+  vi.mocked(introClock.now).mockImplementation(()=>Date.now())
+  request.mockImplementation(plan([]))
+  const fetcher=vi.fn(async()=>({ok:true,status:200,json:async()=>nodeIntroAnswer({enabled:false,targets:{...allTargets(false)}})}))
+  vi.stubGlobal('fetch',fetcher)
+  try{
+   const w=await start();await flushPromises()
+   const {film}=await frames(w)
+   await flushPromises()
+   // The fresh «off» arrived: no 5 s minimum is imposed on the ready film.
+   expect(overlay(w).classes()).toContain('is-hidden')
+   expect(film.muted).toBe(false)
+  }finally{vi.unstubAllGlobals()}
  })
 
  it('an ad service that never answers lets the film go on after 5 s',async()=>{

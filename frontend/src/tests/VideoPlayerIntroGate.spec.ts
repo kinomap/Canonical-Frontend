@@ -132,3 +132,139 @@ describe('VideoPlayer intro: errors and source changes', () => {
     expect(introActive(w)).toBe(true)
   })
 })
+
+// ── Defects 1 and 2: Safari / iOS suspend, the direct Media Node probe, the status, the Play-click start ──
+const probeBody = { getReader: () => ({ read: async () => ({ value: new Uint8Array(4) }), cancel: async () => {} }) }
+const stubFetch = (impl: (...args: any[]) => Promise<any>) => { const fetcher = vi.fn(impl); vi.stubGlobal('fetch', fetcher); return fetcher }
+const waitStatus = (w: any) => w.find('[data-testid="intro-film-wait"]').exists()
+
+describe('VideoPlayer: no 120 s freeze on Safari / iOS and a real Media Node probe', () => {
+  afterEach(() => { vi.unstubAllGlobals() })
+
+  it('a paused film that the browser suspended after its header (readyState 1) is ready: the intro gives way at the mark', async () => {
+    stubFetch(() => new Promise(() => {}))
+    const w = await mountPlayer()
+    film(w, { readyState: 1, end: 0.4 })
+    await w.get('video').trigger('suspend')
+    await vi.advanceTimersByTimeAsync(MIN_INTRO_MS - 500)
+    expect(introActive(w)).toBe(true) // never before the minimum
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(introActive(w)).toBe(false) // long before FILM_WAIT_LIMIT_MS (120 s)
+  })
+
+  it('the same header-only film WITHOUT a suspend is still loading: the intro keeps playing', async () => {
+    stubFetch(() => new Promise(() => {}))
+    const w = await mountPlayer()
+    film(w, { readyState: 1, end: 0.4 })
+    await vi.advanceTimersByTimeAsync(MIN_INTRO_MS + 6000)
+    expect(introActive(w)).toBe(true)
+  })
+
+  it('the Range probe of the Media Node (never this site) proves the bytes: ready at the mark whatever a paused video does', async () => {
+    const fetcher = stubFetch(async () => ({ status: 206, body: probeBody }))
+    const w = await mountPlayer()
+    film(w, { readyState: 0 })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fetcher).toHaveBeenCalledWith(SRC, expect.objectContaining({ credentials: 'omit', headers: { Range: 'bytes=0-65535' } }))
+    await vi.advanceTimersByTimeAsync(MIN_INTRO_MS + 500)
+    expect(introActive(w)).toBe(false)
+    expect(w.emitted('media-error')).toBeUndefined()
+  })
+
+  it('bytes that are really not there at the mark: the intro plays on, with a loading status once its clip is over', async () => {
+    stubFetch(() => new Promise(() => {}))
+    const w = await mountPlayer()
+    film(w, { readyState: 0 })
+    await vi.advanceTimersByTimeAsync(MIN_INTRO_MS + 1000)
+    expect(introActive(w)).toBe(true)
+    expect(waitStatus(w)).toBe(false) // the clip still plays: no status over a moving picture
+    await clipEnds(w)
+    await vi.advanceTimersByTimeAsync(500)
+    expect(introActive(w)).toBe(true)
+    expect(waitStatus(w)).toBe(true) // a held frame with a visible status, never a dead screen
+  })
+
+  it('an unreachable source (probe failed, not one byte in the element) shows the error at once, not after 120 s', async () => {
+    stubFetch(async () => ({ status: 404 }))
+    const w = await mountPlayer()
+    film(w, { readyState: 0 })
+    await vi.advanceTimersByTimeAsync(MIN_INTRO_MS + 1000)
+    await clipEnds(w)
+    await vi.advanceTimersByTimeAsync(500)
+    expect(w.emitted('media-error')).toBeTruthy()
+    expect(introActive(w)).toBe(false)
+  })
+
+  it('a probe that fails (e.g. CORS) while the element itself got its bytes never kills a good stream', async () => {
+    stubFetch(async () => { throw new TypeError('Failed to fetch') })
+    const w = await mountPlayer()
+    film(w, { readyState: 3 })
+    await vi.advanceTimersByTimeAsync(MIN_INTRO_MS + 1000)
+    expect(introActive(w)).toBe(false)
+    expect(w.emitted('media-error')).toBeUndefined()
+  })
+
+  it('a source that gives nothing for the whole wait limit ends with an explicit error', async () => {
+    stubFetch((_url: string, init: { signal: AbortSignal }) => new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(new Error('aborted')))))
+    const w = await mountPlayer()
+    film(w, { readyState: 0 })
+    await vi.advanceTimersByTimeAsync(110_000)
+    expect(introActive(w)).toBe(true)
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(w.emitted('media-error')).toBeTruthy()
+    expect(introActive(w)).toBe(false)
+  })
+
+  it('a film whose audible start is refused (NotAllowedError) starts muted instead of freezing on a pause', async () => {
+    stubFetch(async () => ({ status: 206, body: probeBody }))
+    const play = vi.mocked(HTMLMediaElement.prototype.play)
+    play.mockReset()
+    play.mockRejectedValueOnce(new DOMException('', 'NotAllowedError')).mockResolvedValue(undefined)
+    const w = await mountPlayer()
+    const el = film(w, { readyState: 3 })
+    await vi.advanceTimersByTimeAsync(MIN_INTRO_MS + 1000)
+    await vi.advanceTimersByTimeAsync(10)
+    expect(play.mock.calls.length).toBeGreaterThanOrEqual(2)
+    expect(el.muted).toBe(true)
+  })
+})
+
+describe('VideoPlayer: the intro starts inside the Play click', () => {
+  afterEach(() => { vi.unstubAllGlobals() })
+
+  it('primeIntro() mounts the intro before the stream URL is known and the stream then continues it (no restart)', async () => {
+    stubFetch(async () => ({ status: 206, body: probeBody }))
+    const w = mount(VideoPlayer, { props: { src: '', requested: false }, global: { stubs: { CinemaIntro: true } } }); wrappers.push(w)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(w.findComponent(CinemaIntro).exists()).toBe(false)
+    ;(w.vm as any).primeIntro()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(introActive(w)).toBe(true) // inside the click, seconds before the resume / stream answers
+    const first = w.findComponent(CinemaIntro).vm.$.uid
+    await vi.advanceTimersByTimeAsync(2000)
+    await w.setProps({ src: SRC, requested: true })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(introActive(w)).toBe(true)
+    expect(w.findComponent(CinemaIntro).vm.$.uid).toBe(first) // the same intro, not restarted
+    film(w, { readyState: 3 })
+    await vi.advanceTimersByTimeAsync(MIN_INTRO_MS)
+    expect(introActive(w)).toBe(false)
+  })
+
+  it('a stream that cannot be started cancels the primed intro (no endless intro without a film)', async () => {
+    const w = mount(VideoPlayer, { props: { src: '', requested: false }, global: { stubs: { CinemaIntro: true } } }); wrappers.push(w)
+    ;(w.vm as any).primeIntro()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(introActive(w)).toBe(true)
+    ;(w.vm as any).cancelPrimedIntro()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(introActive(w)).toBe(false)
+  })
+
+  it('a primed intro that never gets a stream goes away by itself', async () => {
+    const w = mount(VideoPlayer, { props: { src: '', requested: false }, global: { stubs: { CinemaIntro: true } } }); wrappers.push(w)
+    ;(w.vm as any).primeIntro()
+    await vi.advanceTimersByTimeAsync(25_000)
+    expect(introActive(w)).toBe(false)
+  })
+})

@@ -183,6 +183,23 @@ describe('TvPlayerView.vue', () => {
     expect(wrapper!.get('[data-testid="tv-video"]').attributes('src')).toBe('https://node.example/m1.mp4')
   })
 
+  it('a film source that gives no byte for the whole wait limit ends with an explicit error, not a silent hand-over', async () => {
+    const { probeFilmBytes } = await import('@/lib/cinemaIntro')
+    vi.mocked(probeFilmBytes).mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve('timeout'), 12_000)))
+    try {
+      await mountPlayer(movieQuery, { introElapsed: false })
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(has('tv-intro-layer')).toBe(true)
+      expect(wrapper!.get('[data-testid="tv-video"]').attributes('src')).toBeUndefined()
+      await vi.advanceTimersByTimeAsync(61_000)
+      await flushPromises()
+      expect(has('tv-intro-layer')).toBe(false)
+      expect(wrapper!.text()).toContain('Не удалось начать воспроизведение')
+    } finally {
+      vi.mocked(probeFilmBytes).mockImplementation(async () => 'ready')
+    }
+  })
+
   it('torrent titles play through a playback ticket', async () => {
     await mountPlayer({ src: 'torrent', kind: 'movie', id: '550' })
     expect(api.playbackTicket).toHaveBeenCalledWith('movie', 550, {})

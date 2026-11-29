@@ -167,6 +167,35 @@ describe('KINOSOTA web intro', () => {
     await vi.waitFor(() => expect(pause).toHaveBeenCalled()) // The fade-out settles before the next test.
   })
 
+  it('shows a visible «Включить звук» button when the intro had to start muted, and removes it once the sound is on', async () => {
+    const play = vi.fn().mockRejectedValueOnce(new Error('NotAllowedError')).mockResolvedValue(undefined)
+    Object.defineProperty(HTMLMediaElement.prototype, 'play', { configurable: true, value: play })
+    const pause = vi.fn()
+    Object.defineProperty(HTMLMediaElement.prototype, 'pause', { configurable: true, value: pause })
+    const wrapper = mount(CinemaIntro, { props: { active: true, fadeMs: 1 } })
+    await vi.waitFor(() => expect(wrapper.emitted('started')?.[0]).toEqual(['muted']))
+    const clip = wrapper.get('video').element as HTMLVideoElement
+    const button = wrapper.get('[data-testid="cinema-intro-sound"]')
+    expect(button.text()).toMatch(/Включить звук|Turn sound on/)
+    expect(clip.muted).toBe(true)
+    await button.trigger('click')
+    expect(clip.muted).toBe(false)
+    expect(wrapper.find('[data-testid="cinema-intro-sound"]').exists()).toBe(false)
+    wrapper.unmount()
+    await vi.waitFor(() => expect(pause).toHaveBeenCalled())
+  })
+
+  it('has no sound button when the intro started with sound', async () => {
+    Object.defineProperty(HTMLMediaElement.prototype, 'play', { configurable: true, value: vi.fn(() => Promise.resolve()) })
+    const pause = vi.fn()
+    Object.defineProperty(HTMLMediaElement.prototype, 'pause', { configurable: true, value: pause })
+    const wrapper = mount(CinemaIntro, { props: { active: true, fadeMs: 1 } })
+    await vi.waitFor(() => expect(wrapper.emitted('started')?.[0]).toEqual(['sound']))
+    expect(wrapper.find('[data-testid="cinema-intro-sound"]').exists()).toBe(false)
+    wrapper.unmount()
+    await vi.waitFor(() => expect(pause).toHaveBeenCalled())
+  })
+
   it('holds its final picture while the film still loads instead of meeting black', async () => {
     Object.defineProperty(HTMLMediaElement.prototype, 'play', { configurable: true, value: vi.fn(() => Promise.resolve()) })
     const pause = vi.fn()
