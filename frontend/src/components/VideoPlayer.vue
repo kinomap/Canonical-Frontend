@@ -661,9 +661,11 @@ onBeforeUnmount(() => {
   cursor: none !important;
 }
 
-.vp-intro { position: absolute; inset: 0; z-index: 40; opacity: 1; transition-property: opacity; transition-timing-function: ease; }
+.vp-intro { position: absolute; inset: 0; z-index: 40; container-type: inline-size; opacity: 1; transition-property: opacity; transition-timing-function: ease; }
 .vp-intro.is-leaving { opacity: 0; pointer-events: none; }
-.vp-intro-wait { position: absolute; left: 50%; bottom: 12%; transform: translateX(-50%); z-index: 3; display: flex; align-items: center; gap: 10px; padding: 8px 16px; border-radius: 999px; background: rgba(7,11,14,.72); color: #fff; font-size: 14px; pointer-events: none; }
+.vp-intro-wait { position: absolute; left: 50%; bottom: 12%; transform: translateX(-50%); z-index: 3; display: flex; align-items: center; justify-content: center; gap: 10px; box-sizing: border-box; max-width: calc(100% - 16px); padding: 8px 16px; border-radius: 999px; background: rgba(7,11,14,.72); color: #fff; font-size: 14px; line-height: 1.3; text-align: center; pointer-events: none; }
+@container (max-width: 420px) { .vp-intro-wait { gap: 6px; padding: 5px 10px; font-size: 12px; } }
+@container (max-width: 240px) { .vp-intro-wait { padding: 4px 8px; font-size: 10px; } }
 .vp-intro-wait .spinner { width: 16px; height: 16px; border-width: 2px; }
 .video-wrap {
   width: 100%;
