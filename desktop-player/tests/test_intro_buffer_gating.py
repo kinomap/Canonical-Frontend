@@ -141,3 +141,25 @@ def test_a_slow_ad_service_never_cuts_a_playing_preroll_short(tmp_path):
     surface._check_ready()
     assert surface.phase == 'warmup'  # The ready film waits for the ad to finish.
     surface.shutdown()
+
+
+def test_ad_wait_never_cancels_a_pending_preroll_while_the_intro_still_holds_the_screen(tmp_path):
+    surface, events = surface_for(tmp_path, config())
+    surface.set_intro_target('player_telegram')
+    surface.present()
+    token = surface.expect_preroll()  # The ad service is still preparing: the Pre-roll stays pending.
+    surface.load_film(URL)
+    intro_on_screen(surface, seconds=cinema.MIN_INTRO_MS / 1000 + 0.05)
+    surface._decide_intro_gate()  # Film not ready at 5 s: the intro plays on to its end.
+    film_first_frame(surface, cached=6.0)
+    surface.film_frame_at -= cinema.AD_WAIT_MS / 1000 + 1  # The frame is long past AD_WAIT_MS, still no cancel.
+    surface._check_ready()
+    assert surface.preroll_state() == 'pending' and surface.phase == 'warmup' and events == []
+    surface.handles['intro'].props['eof-reached'] = True  # The intro lets go of the screen.
+    surface._check_ready()
+    assert surface.preroll_state() == 'pending' and surface.phase == 'warmup'  # The wait starts only now.
+    surface._intro_released_at -= cinema.AD_WAIT_MS / 1000 + 0.1
+    surface._check_ready()
+    assert surface.preroll_state() == 'done' and surface.phase == 'dissolve'  # A truly slow ad never blocks.
+    assert token
+    surface.shutdown()

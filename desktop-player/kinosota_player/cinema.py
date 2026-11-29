@@ -741,6 +741,7 @@ class CinemaSurface(QObject):
         self.intro_frame_at = None
         self.intro_full_clip = False    # Latched at MIN_INTRO_MS: the film was not ready, the intro plays to its end.
         self._intro_decided = False
+        self._intro_released_at = None
         self.film_loaded_at = None
         self.film_frame_at = None
         self.film_started_at = None
@@ -966,6 +967,7 @@ class CinemaSurface(QObject):
     # Intro gate ---------------------------------------------------------------------------------------------
     def _arm_intro_gate(self):
         self.intro_full_clip = False
+        self._intro_released_at = None
         self._intro_decided = False
         self.intro_mark.stop()
         if self.intro_choice.enabled:
@@ -1004,6 +1006,12 @@ class CinemaSurface(QObject):
             self._decide_intro_gate()
         return self.intro_full_clip and not self._intro_clip_ended()
 
+    def _intro_release_at(self, now):
+        """When the intro let go of the screen: its 5 s minimum, or (full clip) the moment its end was seen."""
+        if self._intro_released_at is None:
+            self._intro_released_at = now if self.intro_full_clip else self.presented_at + MIN_INTRO_MS / 1000
+        return self._intro_released_at
+
     def _ad_holds(self, now):
         ad = self._ad
         if ad is None:
@@ -1011,7 +1019,12 @@ class CinemaSurface(QObject):
         if ad['state'] in ('queued', 'playing'):
             return True
         if ad['state'] == 'pending':
-            if self.film_frame_at is not None and (now - self.film_frame_at) * 1000 >= AD_WAIT_MS:
+            if self._intro_holds(now):
+                return True  # The intro still owns the screen: AD_WAIT_MS never cancels a Pre-roll meanwhile.
+            since = self.film_frame_at
+            if since is not None and self.presented_at is not None and self.intro_full_clip:
+                since = max(since, self._intro_release_at(now))
+            if since is not None and (now - since) * 1000 >= AD_WAIT_MS:
                 ad['state'] = 'done'  # The ad service is slow: the film is never held hostage by it.
                 return False
             return True
