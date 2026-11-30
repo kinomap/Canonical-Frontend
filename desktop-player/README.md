@@ -112,7 +112,7 @@ Pending release gates: native Windows/macOS builds/icon verification/signatures,
 VM installation and uninstall tests, full site + player staging end-to-end test,
 operator-reviewed catalogue reconciliation, and production deployment.
 
-## «ТВ» section and the local LAN TV bridge (unreleased, version bump is done at release)
+## «ТВ» section and the local LAN TV bridge (0.3.0)
 
 Old Smart TVs (Samsung Orsay, LG NetCast) cannot talk TLS 1.2/1.3 and are no longer served by the public
 showcase (`/tv/lite` is gone from watch.scenrix.com). They play through this app instead:
