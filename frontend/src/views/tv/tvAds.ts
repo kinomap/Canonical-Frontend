@@ -79,7 +79,7 @@ export interface TvAdPlan {
   cancel: () => void
 }
 
-export function createTvAdPlan(path: string): TvAdPlan {
+export function createTvAdPlan(path: string, options: { preroll?: boolean } = {}): TvAdPlan {
   let cues: Cue[] = []
   let token = ''
   let cancelled = false
@@ -121,8 +121,9 @@ export function createTvAdPlan(path: string): TvAdPlan {
 
   const preroll: Promise<TvAd | null> = ready.then(async () => {
     const first = cues.find((cue) => cue.kind === 'pre')
-    if (cancelled || !token || !first) { status = 'none'; return null }
-    played.add(first.id)
+    if (first) played.add(first.id)
+    // preroll: false (another episode of the same session): the pre-roll was shown once, never prepared again.
+    if (cancelled || !token || !first || options.preroll === false) { status = 'none'; return null }
     const ad = await prepare(first)
     if (cancelled) return null
     status = ad ? 'ready' : 'none'

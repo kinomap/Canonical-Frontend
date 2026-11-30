@@ -37,6 +37,8 @@ vi.mock('@/stores/auth', async () => {
 })
 
 import TvPlayerView from '@/views/tv/TvPlayerView.vue'
+import tvViewSource from '../views/tv/TvPlayerView.vue?raw'
+import { ApiError } from '@/api/client'
 import { MIN_INTRO_MS, introClock, resetIntroConfigForTests } from '@/lib/cinemaIntro'
 import { DECODER_RELEASE_MS } from '@/views/tv/tvNativePlayer'
 import { useNodeIntro } from './nodeIntro'
@@ -46,7 +48,7 @@ const AD = 'https://tg-node.scenrix.com/ads/ad-1?token=ad-secret'
 const MID_AD = 'https://tg-node.scenrix.com/ads/ad-2?token=ad-secret'
 const creative = (id: string, url: string, skip: number | null = 5) => ({ delivery_id: id, media_url: url, duration_sec: 10, skip_after: skip, cta_url: '', cta_text: '' })
 
-interface Avplay { log: string[]; opens: string[]; emit: (name: string) => void; set: (time: number, duration: number) => void; seeks: number[] }
+interface Avplay { log: string[]; opens: string[]; emit: (name: string) => void; set: (time: number, duration: number) => void; seeks: number[]; hold: () => void; releasePrepare: () => void }
 
 function installAvplay(): Avplay {
   const log: string[] = []
@@ -56,10 +58,12 @@ function installAvplay(): Avplay {
   let state = 'NONE'
   let time = 0
   let total = 600_000
+  let holding = false
+  let pending: (() => void) | null = null
   const avplay = {
     open: vi.fn((url: string) => { log.push('open'); opens.push(url); state = 'IDLE' }),
     close: vi.fn(() => { log.push('close'); state = 'NONE' }),
-    prepareAsync: vi.fn((ok: () => void) => { state = 'READY'; setTimeout(ok, 0) }),
+    prepareAsync: vi.fn((ok: () => void) => { state = 'READY'; if (holding) pending = ok; else setTimeout(ok, 0) }),
     play: vi.fn(() => { log.push('play'); state = 'PLAYING' }),
     pause: vi.fn(() => { state = 'PAUSED' }),
     stop: vi.fn(() => { log.push('stop'); state = 'IDLE' }),
@@ -76,7 +80,7 @@ function installAvplay(): Avplay {
     setSelectTrack: vi.fn(),
   }
   ;(window as unknown as { webapis: unknown }).webapis = { avplay }
-  return { log, opens, seeks, emit: (name) => listener[name]?.(), set: (nextTime, nextTotal) => { time = nextTime * 1000; total = nextTotal * 1000 } }
+  return { log, opens, seeks, hold: () => { holding = true }, releasePrepare: () => { holding = false; pending?.(); pending = null }, emit: (name) => listener[name]?.(), set: (nextTime, nextTotal) => { time = nextTime * 1000; total = nextTotal * 1000 } }
 }
 
 const probeBody = { getReader: () => ({ read: async () => ({ value: new Uint8Array(8) }), cancel: async () => undefined }) }
@@ -267,6 +271,96 @@ describe('/tv/player on Tizen: one AVPlay for the intro, the ad and the film', (
     const text = log.mock.calls.flat().join(' ')
     expect(text).not.toContain('film-secret')
     expect(text).not.toContain('ad-secret')
+  })
+})
+
+describe('round 2: review fixes', () => {
+  it('Tizen: the page layers are transparent over av-player, and the plane class is set while AVPlay is active and removed on leave', async () => {
+    const html = tvViewSource.slice(tvViewSource.lastIndexOf('<style>'))
+    for (const selector of ['html.tv-native-plane,', 'html.tv-native-plane body,', 'html.tv-native-plane #app,', 'html.tv-native-plane .app-wrapper,', 'html.tv-native-plane .app-main {']) {
+      expect(html).toContain(selector)
+    }
+    expect(html).toMatch(/background: transparent !important;\s*background-color: transparent !important;/)
+    installAvplay()
+    await mountPlayer()
+    expect(document.documentElement.classList.contains('tv-native-plane')).toBe(true)
+    expect((wrapper as VueWrapper).find('[data-testid="tv-player"]').classes()).toContain('tv-native-plane')
+    expect(has('tv-avplayer')).toBe(true)
+    expect(videos()).toBe(0)
+    wrapper?.unmount()
+    wrapper = undefined
+    expect(document.documentElement.classList.contains('tv-native-plane')).toBe(false)
+  })
+
+  it('AVPlay that is already loaded renders the <object> plane from the first frame (no <video> flash)', async () => {
+    installAvplay()
+    await router.push({ path: '/tv/player', query: { src: 'torrent', kind: 'movie', id: '550' } })
+    wrapper = mount(TvPlayerView, { global: { plugins: [router] }, attachTo: document.body })
+    // Synchronously after the mount, before any promise settled:
+    expect(has('tv-avplayer')).toBe(true)
+    expect(videos()).toBe(0)
+  })
+
+  it('no intro and no ad: while the film opens there is the spinner, never the pause glyph; a real pause shows it', async () => {
+    resetIntroConfigForTests() // the intro is off in the admin
+    api.adRequest.mockImplementation(async () => ({ cue_points: [], plan_token: null }))
+    const av = installAvplay()
+    av.hold()
+    await mountPlayer()
+    await tick(50)
+    expect(av.opens).toEqual([FILM])
+    expect(has('tv-player-loading')).toBe(true)
+    expect(has('tv-paused')).toBe(false)
+    av.releasePrepare()
+    await tick(10)
+    av.emit('onbufferingcomplete')
+    await tick(10)
+    expect(has('tv-player-loading')).toBe(false)
+    expect(has('tv-paused')).toBe(false)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+    await tick(10)
+    expect(has('tv-paused')).toBe(true)
+  })
+
+  it.each([401, 403, 409])('a ticket that failed with %i goes straight to the error screen: no pre-roll over the failed film', async (code) => {
+    const av = installAvplay()
+    api.playbackTicket.mockRejectedValue(new ApiError(code, 'TICKET'))
+    await mountPlayer()
+    await tick(MIN_INTRO_MS + 200)
+    await tick(DECODER_RELEASE_MS + 3000)
+    expect(av.opens).toEqual([expect.stringContaining('/intro/')]) // the creative was never opened
+    expect(av.opens).not.toContain(AD)
+    expect(api.adRequest.mock.calls.some(([path]) => String(path).startsWith('/ads/events/'))).toBe(false)
+    expect(has('tv-player-error')).toBe(true)
+    expect(has('tv-ad-hud')).toBe(false)
+    expect(av.log).toContain('stop') // the intro clip does not keep playing under the error screen
+  })
+
+  it('another episode gets its own ad plan: the old one is cancelled, mid / post-rolls follow the new episode, the pre-roll is not prepared again', async () => {
+    const av = installAvplay()
+    api.sources.mockResolvedValue({ episodes: [{ season: 1, episode: 1 }, { season: 1, episode: 2 }] })
+    await router.push({ path: '/tv/player', query: { src: 'torrent', kind: 'tv', id: '1408', season: '1', episode: '1' } })
+    wrapper = mount(TvPlayerView, { global: { plugins: [router] }, attachTo: document.body })
+    await tick(MIN_INTRO_MS + DECODER_RELEASE_MS + 100)
+    av.emit('onstreamcompleted') // the pre-roll of episode 1 ends
+    await tick(DECODER_RELEASE_MS + 100)
+    av.emit('onbufferingcomplete')
+    await tick(10)
+    const plans = () => api.adRequest.mock.calls.map(([path]) => String(path)).filter((path) => path.startsWith('/ads/plan/'))
+    const prepares = () => api.adRequest.mock.calls.filter(([path]) => path === '/ads/prepare').length
+    expect(plans()).toEqual(['/ads/plan/torrent/tv/1408?surface=tv_torrent&season=1&episode=1'])
+    const preparesBefore = prepares()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }))
+    await tick(10)
+    await (wrapper as VueWrapper).get('[data-testid="tv-panel-tab-episodes"]').trigger('click')
+    await (wrapper as VueWrapper).get('[data-testid="tv-panel-option-1"]').trigger('click')
+    await tick(DECODER_RELEASE_MS + 100)
+    expect(plans()).toEqual([
+      '/ads/plan/torrent/tv/1408?surface=tv_torrent&season=1&episode=1',
+      '/ads/plan/torrent/tv/1408?surface=tv_torrent&season=1&episode=2',
+    ])
+    expect(prepares()).toBe(preparesBefore) // the new plan did not prepare a pre-roll nobody shows
+    expect(api.playbackTicket).toHaveBeenLastCalledWith('tv', 1408, { season: 1, episode: 2 })
   })
 })
 

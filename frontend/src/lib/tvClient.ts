@@ -6,7 +6,7 @@
  * Media Node (https://<node>/...), and it never caps the resolution (4K TVs keep 2160p).
  */
 /** The TV platforms of the portal Launcher (Launcher/index.html): Samsung, LG, Android TV / Google TV / Fire TV, Bravia, Philips, VIDAA, HbbTV. */
-const SMART_TV_UA = /tizen|webos|web0s|maple|netcast|smarttv|smart-tv|android tv|googletv|google tv|\baft[a-z0-9]{1,6}\b|bravia|philips|vidaa|hisense|hbbtv|netrange|tpvision|sonydtv/i
+const SMART_TV_UA = /tizen|webos|web0s|maple|netcast|smarttv|smart-tv|android tv|googletv|google tv|\baft[a-z0-9]{1,6}\b|bravia|philips|vidaa|hisense|hbbtv|netrange|tpvision|sonydtv|mibox|mitv|androidtv|crkey|shield android tv/i
 /** Objects only a TV runtime injects (Tizen, Samsung AVPlay, LG webOS, Philips / Hisense interaction plugins). */
 function hasTvBridge(): boolean {
   const win = window as unknown as Record<string, unknown>

@@ -27,6 +27,11 @@ const UA = {
   bravia: 'Mozilla/5.0 (Linux; Sony BRAVIA KD-55X80J) AppleWebKit/537.36 Chrome/90.0 Safari/537.36',
   philips: 'Mozilla/5.0 (Linux; Philips TPVision) AppleWebKit/537.36 Chrome/76.0 Safari/537.36',
   hbbtv: 'HbbTV/1.5.1 (+DRM; Samsung; SmartTV2015; T-HKM6DEUC-1490.5; ) Opera/9.80',
+  miBox: 'Mozilla/5.0 (Linux; Android 9; MIBOX4 Build/PI) AppleWebKit/537.36 Chrome/80.0 Safari/537.36',
+  miTv: 'Mozilla/5.0 (Linux; Android 10; MiTV-AXSO0 Build/QTG3) AppleWebKit/537.36 Chrome/83.0 Safari/537.36',
+  androidtvToken: 'Mozilla/5.0 (Linux; androidtv 11; Box) AppleWebKit/537.36 Chrome/90.0 Safari/537.36',
+  chromecast: 'Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36 Chrome/96.0 Safari/537.36 CrKey/1.56.500000',
+  shield: 'Mozilla/5.0 (Linux; Android 11; SHIELD Android TV Build/RQ1A) AppleWebKit/537.36 Chrome/100.0 Safari/537.36',
   desktop: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36',
   mac: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 Version/17.0 Safari/605.1.15',
   android: 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36',
@@ -47,7 +52,7 @@ describe('isSmartTvClient', () => {
     delete (window as unknown as Record<string, unknown>).webOSSystem
   })
 
-  it.each(['tizen', 'webos', 'androidTv', 'googleTv', 'androidTvPlain', 'fireTv', 'vidaa', 'bravia', 'philips', 'hbbtv'] as const)(
+  it.each(['tizen', 'webos', 'androidTv', 'googleTv', 'androidTvPlain', 'fireTv', 'vidaa', 'bravia', 'philips', 'hbbtv', 'miBox', 'miTv', 'androidtvToken', 'chromecast', 'shield'] as const)(
     '%s on /tv sends tv=true', (name) => {
       withClient(UA[name], '/tv/player')
       expect(isSmartTvClient()).toBe(true)

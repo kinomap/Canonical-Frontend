@@ -101,8 +101,10 @@ let released = false
 let seekPending = false
 let historyWriter = createHistoryWriter()
 const seekSeries = { dir: 0, count: 0, last: 0 }
-const useNativeAvplay = ref(false)
-const activeEngine = ref<'Tizen AVPlay' | 'HTML5'>('HTML5')
+// AVPlay already present (webapis.js loaded with the page): the <object> plane renders from the first frame, never a <video>.
+const useNativeAvplay = ref(hasTizenAvplay())
+const activeEngine = ref<'Tizen AVPlay' | 'HTML5'>(useNativeAvplay.value ? 'Tizen AVPlay' : 'HTML5')
+if (useNativeAvplay.value && typeof document !== 'undefined') document.documentElement.classList.add('tv-native-plane')
 let suspendedAt = -1
 
 const currentEpisode = computed(() => episodes.value[episodeIndex.value] ?? null)
@@ -255,6 +257,12 @@ function leaveIntro() {
 
 /** Pre-roll (when planned and prepared) or straight to the film. */
 async function afterIntro() {
+  // The ticket already failed (401 / 403 / 409 ...): straight to the error screen, no pre-roll over a film that cannot play.
+  if (status.value === 'error' || (filmBytes === 'failed' && !streamUrl.value)) {
+    tvDebugLog('info', 'intro done -> error screen (no ad over a failed film)')
+    void startFilm()
+    return
+  }
   const plan = adPlan
   let ad: TvAd | null = null
   if (plan && plan.state() === 'pending') {
@@ -409,6 +417,7 @@ async function startFilm() {
   stage = 'film'
   phase.value = 'content'
   showControls()
+  if (!streamUrl.value) void closeClip() // the intro clip never keeps playing under the error screen / the ticket wait
   if (streamUrl.value && !filmOpened) await openFilm()
   // else loadStream() opens it the moment the ticket arrives (the spinner «Подготовка потока…» meanwhile)
 }
@@ -419,6 +428,7 @@ async function openFilm() {
   if (!url || released || stage !== 'film') return
   filmOpened = true
   buffering.value = true
+  paused.value = false // the film is on its way: the spinner, never the pause glyph
   const opened = await openClip(url)
   if (!opened && !released) onMediaError()
 }
@@ -503,6 +513,11 @@ function selectEpisode(index: number) {
   if (target.value) void router.replace({ path: '/tv/player', query: tvPlayerQuery(target.value) })
   closePanel()
   resumeAt = 0
+  // Another episode has its own mid / post-rolls: the old plan (and its played set) is dropped.
+  adPlan?.cancel()
+  postRolls = []
+  midRollBusy = false
+  adPlan = createTvAdPlan(adPlanPath(adTarget.value, adSurface.value), { preroll: false })
   void loadStream()
 }
 
@@ -1539,7 +1554,9 @@ defineExpose({ handle, phase, startFilm })
 <style>
 html.tv-native-plane,
 html.tv-native-plane body,
-html.tv-native-plane #app {
+html.tv-native-plane #app,
+html.tv-native-plane .app-wrapper,
+html.tv-native-plane .app-main {
   background: transparent !important;
   background-color: transparent !important;
 }
