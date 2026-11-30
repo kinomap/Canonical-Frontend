@@ -102,6 +102,7 @@
         try {
           var path = window.location.pathname || '';
           if (path.indexOf('/tv') !== 0) return;
+          var isTizen = String((window.navigator && window.navigator.userAgent) || '').toLowerCase().indexOf('tizen') !== -1;
           // Only /tv* is checked. Legacy TVs (Orsay / NetCast / no ES modules or Proxy / Chrome < 64) never load the SPA.
           // Tizen / webOS / Android TV with Chromium 64+ pass (the build targets chrome64 and down-levels CSS inset).
           if (isUnsupportedLegacyTv()) { window.__KINOSOTA_TV_LEGACY__ = true; showLegacyTvScreen(); return; }

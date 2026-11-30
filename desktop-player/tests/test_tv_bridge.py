@@ -1,5 +1,5 @@
 """Local LAN TV bridge: MSX documents, packaged tv-lite, key, URL rewriting / SSRF, Range pipe, tray, sleep lock."""
-import http.client, json, os, re, shutil, socket, subprocess, threading, time
+import http.client, json, os, re, shutil, socket, struct, subprocess, threading, time
 from pathlib import Path
 import httpx
 import pytest
@@ -250,6 +250,19 @@ def test_tv_lite_boots_in_a_fake_tv_runtime_and_talks_only_to_the_bridge(authent
         assert r['url'].startswith('/tv/KEY/api/v1/'), r
         assert r['auth'] is None, r  # neither the fake bridge marker nor any bearer token
     assert report['storageKeys'] == []  # no token is ever stored on the TV
+    # The intro config stays in this page only: the stale cache of a previous run is never read, nothing is written.
+    assert report['introAnswered'] is True and report['introReads'] == 0 and report['introWrites'] == 0
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_fake_tv_runtime_control_run_without_bridge_does_use_the_intro_cache():
+    """Guards the check above against passing vacuously: outside the bridge the same page reads and writes the cache."""
+    fixture = Path(__file__).parent / 'fixtures' / 'tv_lite_runtime.js'
+    result = subprocess.run([shutil.which('node'), str(fixture), str(ASSETS / 'tv-lite.js'), '0', 'nobridge'], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout.strip().splitlines()[-1])
+    assert report['bootError'] == '' and report['introAnswered'] is True
+    assert report['introReads'] >= 1 and report['introWrites'] >= 1
 
 
 # ---------------- API proxy ----------------
@@ -301,6 +314,21 @@ def test_tv_flag_and_full_hd_ceiling_are_forced_on_playback_requests(rig, path):
     assert body['max_width'] == 1280 and body['max_height'] == 720 and body['tv'] is True
     call(bridge, 'POST', '/tv/%s/api/v1/%s' % (k, path), body=b'not json')
     assert json.loads(up.requests[-1].content) == {'tv': True, 'max_width': 1920, 'max_height': 1080}
+
+
+def test_movies_home_and_lists_never_get_the_frame_query_but_details_do(rig):
+    bridge, up = rig('tok')
+    up.routes.append((lambda r: True, httpx.Response(200, json={'ok': True})))
+    bridge.start()
+    k = bridge.key
+    call(bridge, 'GET', '/tv/%s/api/v1/movies/home' % k)
+    assert up.requests[-1].url.query == b''
+    call(bridge, 'GET', '/tv/%s/api/v1/movies/home?x=1' % k)
+    assert dict(up.requests[-1].url.params) == {'x': '1'}
+    call(bridge, 'GET', '/tv/%s/api/v1/movies/homes' % k)  # only the exact /movies/home is a shelf, not a title id
+    assert dict(up.requests[-1].url.params) == {'tv': '1', 'max_width': '1920', 'max_height': '1080'}
+    call(bridge, 'GET', '/tv/%s/api/v1/movies/3f2a' % k)
+    assert dict(up.requests[-1].url.params) == {'tv': '1', 'max_width': '1920', 'max_height': '1080'}
 
 
 def test_movie_detail_gets_tv_and_frame_query(rig):
@@ -473,6 +501,48 @@ def test_media_rejects_unknown_ids_bad_ranges_and_never_follows_redirects(rig):
     assert call(bridge, 'POST', '/tv/%s/media/%s' % (k, good), body=b'x')[0] == 404
 
 
+def test_posters_do_not_wake_the_sleep_lock_but_video_and_audio_do(rig):
+    bridge, up = rig('tok')
+    up.routes.append((lambda r: r.url.path == '/poster.jpg', httpx.Response(200, content=b'\xff\xd8img', headers={'content-type': 'image/jpeg'})))
+    up.routes.append((lambda r: r.url.path == '/poster.png', httpx.Response(200, content=b'png', headers={'content-type': 'IMAGE/PNG; x=1'})))
+    up.routes.append((lambda r: r.url.path == '/track.mp3', httpx.Response(200, content=b'abc', headers={'content-type': 'audio/mpeg'})))
+    film_upstream(up)
+    bridge.start()
+    k = bridge.key
+    for path in ('/poster.jpg', '/poster.png'):
+        media_id = bridge.registry.register('https://image.tmdb.org' + path)
+        assert call(bridge, 'GET', '/tv/%s/media/%s' % (k, media_id))[0] == 200
+        assert bridge.playing is False and bridge._playback_until == 0.0, path
+    audio = bridge.registry.register(NODE + '/track.mp3')
+    assert call(bridge, 'GET', '/tv/%s/media/%s' % (k, audio))[0] == 200
+    assert bridge.playing is True
+    bridge.end_playback()
+    assert bridge.playing is False
+    film = bridge.registry.register(NODE + '/stream/film')
+    assert call(bridge, 'GET', '/tv/%s/media/%s' % (k, film))[0] == 200
+    assert bridge.playing is True  # a real video transfer wakes the lock for the grace period
+    bridge.end_playback()
+    assert bridge.playing is False
+
+
+def test_an_open_picture_transfer_is_counted_but_never_counts_as_playing(rig):
+    bridge, _ = rig('tok')
+    bridge.start()
+
+    class Transfer:
+        def close(self): pass
+
+    picture, video = Transfer(), Transfer()
+    bridge._open_stream(picture, image=True)
+    assert bridge.active_connections == 1 and bridge.playing is False
+    bridge._open_stream(video)
+    assert bridge.active_connections == 2 and bridge.playing is True
+    bridge._close_stream(video)
+    assert bridge.playing is False
+    bridge._close_stream(picture)
+    assert bridge.active_connections == 0
+
+
 def test_media_pipe_never_writes_to_disk(rig, tmp_path, monkeypatch):
     import builtins, tempfile
     bridge, up = rig('tok')
@@ -540,7 +610,7 @@ def test_tv_disconnect_cancels_the_node_transfer_and_counts_connections(rig):
     bridge.start()
     stream, conn = open_endless(bridge, up)
     assert wait_for(lambda: bridge.active_connections == 1) and bridge.playing
-    conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b'\x01\x00\x00\x00\x00\x00\x00\x00')  # RST like a TV that powered off
+    conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('hh' if os.name == 'nt' else 'ii', 1, 0))  # RST like a TV that powered off
     conn.close()
     assert wait_for(stream.closed.is_set), 'upstream response must be closed after the TV is gone'
     assert wait_for(lambda: bridge.active_connections == 0)

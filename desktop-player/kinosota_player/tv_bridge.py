@@ -197,6 +197,7 @@ class TvBridge:
         self._key = ''
         self._lock = threading.RLock()
         self._streams = set()
+        self._images = set()  # open transfers that are pictures: cancellable and counted, but never "playing"
         self._requests = 0
         self._playback_until = 0.0
         self._http = None
@@ -298,13 +299,16 @@ class TvBridge:
         self.registry.clear()
 
     # ----- activity -----
-    def _open_stream(self, response):
+    def _open_stream(self, response, image=False):
         with self._lock:
             self._streams.add(response)
+            if image:
+                self._images.add(response)
 
     def _close_stream(self, response):
         with self._lock:
             self._streams.discard(response)
+            self._images.discard(response)
         try:
             response.close()
         except Exception:
@@ -334,7 +338,7 @@ class TvBridge:
     def playing(self):
         """True only while a TV transfer is open or a playback session is fresh (never merely because the bridge is on)."""
         with self._lock:
-            return self.server is not None and (bool(self._streams) or self.clock() < self._playback_until)
+            return self.server is not None and (bool(self._streams - self._images) or self.clock() < self._playback_until)
 
     @property
     def authenticated(self):
@@ -564,7 +568,7 @@ def _make_handler(bridge):
                 body = raw
                 if self.command == 'POST' and path in TV_POST_PATHS:
                     body = self._tv_body(raw)
-            if self.command == 'GET' and re.fullmatch(r'movies/[^/]+', path):
+            if self.command == 'GET' and re.fullmatch(r'movies/(?!home$)[^/]+', path):
                 items = dict(parse_qsl(query, keep_blank_values=True))
                 items['tv'] = '1'
                 items['max_width'] = str(TV_MAX_WIDTH)
@@ -635,7 +639,8 @@ def _make_handler(bridge):
                 response = http.send(request, stream=True)
             except httpx.HTTPError:
                 return self._send(502, b'', 'text/plain; charset=utf-8')
-            bridge._open_stream(response)
+            is_image = response.headers.get('content-type', '').lower().startswith('image/')
+            bridge._open_stream(response, image=is_image)
             try:
                 status = response.status_code
                 if 300 <= status < 400:
@@ -652,7 +657,8 @@ def _make_handler(bridge):
                 self.end_headers()
                 if self.command == 'HEAD':
                     return
-                bridge.touch_playback()
+                if not is_image:
+                    bridge.touch_playback()  # posters never wake the sleep lock; only video / audio does
                 for chunk in _body_chunks(response):
                     self.wfile.write(chunk)
                     self.wfile.flush()

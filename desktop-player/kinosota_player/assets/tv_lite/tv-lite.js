@@ -4224,6 +4224,8 @@
 
     function readIntroCache() {
         if (introCache.cfg) return introCache.cfg;
+        /* Bridge mode: /tv/<key>/media/<id> links die with the player's MediaRegistry, so the intro config lives only in this page. */
+        if (BRIDGE) return introCache.cfg;
         try {
             var raw = window.localStorage ? window.localStorage.getItem(INTRO_CACHE_KEY) : null;
             var parsed = raw ? JSON.parse(raw) : null;
@@ -4236,6 +4238,7 @@
     function storeIntroCache(cfg) {
         if (!introCacheValid(cfg)) return;
         introCache.cfg = cfg;
+        if (BRIDGE) return;
         try {
             if (window.localStorage) window.localStorage.setItem(INTRO_CACHE_KEY, JSON.stringify({ at: new Date().getTime(), cfg: cfg }));
         } catch (e) {}
