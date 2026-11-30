@@ -135,6 +135,19 @@ class PublicEdgeZeroMedia(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertTrue((packaged / name).is_file())
 
+    def test_tv_routes_bypass_seo_index_snapshot(self):
+        for name, target in [('nginx.public-only.conf.template', self.config), ('nginx.public-only.conf', STANDALONE.read_text())]:
+            with self.subTest(config=name):
+                for section in servers(target):
+                    tv = block(section, section.index('location = /tv {'))
+                    tv_prefix = block(section, section.index('location ^~ /tv/ {'))
+                    self.assertIn('root /usr/share/nginx/html/public;', tv)
+                    self.assertIn('try_files /index.html =404;', tv)
+                    self.assertIn('root /usr/share/nginx/html/public;', tv_prefix)
+                    self.assertIn('try_files $uri /index.html =404;', tv_prefix)
+                    self.assertNotIn('/seo/', tv)
+                    self.assertNotIn('/seo/', tv_prefix)
+
 
 if __name__ == '__main__':
     unittest.main()

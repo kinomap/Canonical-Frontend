@@ -591,7 +591,7 @@ class Endless(httpx.SyncByteStream):
         while not self.closed.is_set():
             self.sent += 1
             yield b'x' * 65536
-            time.sleep(0.002)
+            self.closed.wait(0.01)
 
     def close(self):
         self.closed.set()
@@ -654,6 +654,22 @@ def test_sign_out_and_key_reset_cut_active_streams(rig):
     bridge2.reset_key()
     assert wait_for(stream2.closed.is_set)
     conn2.close()
+
+
+def test_drop_streams_shuts_down_active_handler_socket(rig):
+    bridge, _ = rig('tok')
+    events = []
+
+    class FakeResponse:
+        def close(self): events.append('response')
+
+    class FakeSock:
+        def shutdown(self, how): events.append(('shutdown', how))
+
+    bridge._open_stream(FakeResponse(), sock=FakeSock())
+    bridge.drop_streams()
+    assert events == ['response', ('shutdown', socket.SHUT_RDWR)]
+    assert bridge.active_connections == 0
 
 
 def test_playing_means_a_transfer_or_a_fresh_session_not_merely_a_running_bridge(rig):

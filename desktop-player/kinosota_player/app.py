@@ -996,7 +996,7 @@ class Window(QMainWindow):
             event.ignore();self.update_lock.raise_();return
         if not self._quitting and not self._update_quitting and self.tv_bridge.running and self.tray_available():
             event.ignore();self.hide_to_tray();return  # The TV bridge (and a film playing on the TV) outlive the window.
-        self.tv_timer.stop();self.tv_bridge.stop();self.sleep.release();self.hide_tray()
+        self.tv.ip_timer.stop();self.tv_timer.stop();self.tv_bridge.stop();self.sleep.release();self.hide_tray()
         if hasattr(self,'update_lock'):self.update_lock.hide_lock()
         if not self.remember.isChecked():self.vault.clear()
         if hasattr(self,'splash'):self.splash.dismiss()
