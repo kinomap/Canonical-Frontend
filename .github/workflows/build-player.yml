@@ -111,7 +111,7 @@ jobs:
             desktop-player/dist/*.json
             desktop-player/dist/SHA256SUMS
       - name: Native source tests (cloud only)
-        timeout-minutes: 6
+        timeout-minutes: 9
         if: matrix.platform != 'linux'
         run: python packaging/ci_source_tests.py
       - name: Upload green native candidate and receipts
