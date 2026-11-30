@@ -5,6 +5,14 @@
  * subtitles / episodes sheet, ↑ — title card, Back — save progress, release the stream
  * and return to the same card of /tv (useTvNavigation focus memory).
  * Torrents: torrentPlaybackApi.playbackTicket; catalogue: apiClient.startPlayback / startSeriesPlayback.
+ *
+ * One mechanism for every TV: the moment the view opens (the Play click), control passes to ONE TV PlayerAdapter that plays
+ * the whole prestart and the film in turn on the same hardware decoder:
+ *   Intro -> Pre-roll ad -> Film (+ Mid-roll / Post-roll)
+ * Tizen: Samsung AVPlay on the <object id="av-player"> plane, NO <video> in the DOM in any phase.
+ * Other Smart TVs: one <video> element, released and given DECODER_RELEASE_MS between clips (no background <video> that
+ * warms the ad, no AudioContext, no crossorigin). Ads are plain JSON (tvAds.ts) until the adapter opens their creative.
+ * Every clip, the film and the Range probe come straight from a Media Node (ZERO MEDIA ON VPS1/VPS2).
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -13,33 +21,41 @@ import { torrentPlaybackApi, torrentsApi } from '@/api/torrents'
 import { createHistoryWriter, getResume } from '@/api/watchHistory'
 import { useAuthStore } from '@/stores/auth'
 import { resolveTvKey, useTvNavigation, type TvAction, type TvRow, type TvSelectTarget } from '@/composables/useTvNavigation'
-import AdPlaybackContainer from '@/components/AdPlaybackContainer.vue'
-import CinemaIntro from '@/components/CinemaIntro.vue'
-import { FILM_WAIT_LIMIT_MS, createIntroGate, introClock, introRemaining, probeFilmBytes, type IntroStart, type IntroTarget } from '@/lib/cinemaIntro'
+import {
+  FILM_WAIT_LIMIT_MS, createIntroGate, introClock, introConfig, introEnabledFor, introPosterHint, introRemaining, loadIntroConfig,
+  probeFilmBytes, type IntroTarget,
+} from '@/lib/cinemaIntro'
 import {
   SEEK_COMMIT_MS, SEEK_SERIES_MS, TV_CONTROLS_HIDE_MS,
   formatClock, formatSeekDelta, parseTvPlayTarget, seekStep, tvPlayerQuery, type TvPlayTarget,
 } from './tvPlayback'
 import {
   DECODER_RELEASE_MS,
-  createTizenAvplayController,
+  createHtml5TvAdapter,
+  createTizenAvplayAdapter,
   hasTizenAvplay,
   loadTizenWebApis,
   registerTizenMediaKeys,
-  releaseVideoElement,
   waitDecoderRelease,
-  type NativePlayerController,
+  type NativePlayerCallbacks,
+  type PlayerAdapter,
 } from './tvNativePlayer'
+import { AD_PREPARE_WAIT_MS, AD_WATCHDOG_MS, adPlanPath, createTvAdPlan, type TvAd, type TvAdPlan, type TvAdSurface, type TvAdTarget } from './tvAds'
+import type { Cue } from '@/utils/adTimeline'
 import { installTvDebugConsole, tvDebugFatal, tvDebugLog } from './tvDebugConsole'
 
 interface TvEpisode { key: string; label: string; season: number; episode: number; episodeId?: string }
 interface TrackOption { label: string; active: boolean }
 type PanelTab = 'audio' | 'subtitles' | 'episodes'
 type Mode = 'playback' | 'panel' | 'info'
+/** What the adapter plays right now. */
+type Stage = 'intro' | 'preroll' | 'film' | 'midroll' | 'postroll'
+/** What the viewer sees: the intro layer, an ad (HUD), or the film (+ controls). */
+type Phase = 'intro' | 'ads' | 'content'
 
 const HISTORY_SAVE_EVERY_MS = 30_000
 const SEEK_PLAQUE_MS = 1200
-/** The intro never holds the film longer than this (switched-off / reduced-motion / stalled clip). */
+/** The intro clip that makes no progress this long counts as played out (a stalled clip never holds the film). */
 const INTRO_MAX_MS = 15_000
 
 const route = useRoute()
@@ -87,10 +103,6 @@ let historyWriter = createHistoryWriter()
 const seekSeries = { dir: 0, count: 0, last: 0 }
 const useNativeAvplay = ref(false)
 const activeEngine = ref<'Tizen AVPlay' | 'HTML5'>('HTML5')
-let nativeController: NativePlayerController | null = null
-/** A pre-roll / intro <video> really played: the TV decoder needs DECODER_RELEASE_MS before the film opens. */
-let commercialVideoPlayed = false
-let commercialReleasedAt = 0
 let suspendedAt = -1
 
 const currentEpisode = computed(() => episodes.value[episodeIndex.value] ?? null)
@@ -98,124 +110,173 @@ const isSeries = computed(() => target.value?.kind === 'tv' || target.value?.kin
 const progress = computed(() => (duration.value > 0 ? Math.min(100, (currentTime.value / duration.value) * 100) : 0))
 const historyEnabled = computed(() => auth.isAuthenticated.value && target.value?.src === 'catalog' && target.value.kind === 'movie')
 
-// ── Commercial cycle: 1) KINOSOTA intro (CinemaIntro) → 2) pre-roll (AdPlaybackContainer) → 3) the film ──
-// While the intro plays, the ad plan warms and the stream URL is fetched; the film is attached only in phase 3.
-type Phase = 'intro' | 'ads' | 'content'
+// ── The one TV PlayerAdapter and the sequence it plays ───────────────────────────────────────────────
 const phase = ref<Phase>('intro')
-const adsReady = ref(false)
-const introActive = ref(true)
-let adEarlySettled = false
-const adPlayer = ref<InstanceType<typeof AdPlaybackContainer> | null>(null)
-const introPlayer = ref<InstanceType<typeof CinemaIntro> | null>(null)
-let introFallbackTimer: ReturnType<typeof setTimeout> | undefined
+let stage: Stage = 'intro'
+let adapter: PlayerAdapter | null = null
+/** Clips the adapter opened: the TV needs DECODER_RELEASE_MS between two of them. */
+let clipsOpened = 0
+
+/** Intro layer: the still / poster the moment the view opens (never black); «Загружаем фильм…» only after the clip. */
+const introPoster = ref(introPosterHint())
+const introPosterOk = ref(true)
+const introClipPlaying = ref(false)
+const waitingFilm = ref(false)
+/** The browser of a TV refused a start with sound: the clip plays muted, OK brings the sound in. */
+const soundBlocked = ref(false)
+
+interface AdHud { remaining: number; canSkip: boolean; skipIn: number }
+const adHud = ref<AdHud | null>(null)
+let adPlan: TvAdPlan | null = null
+let currentAd: TvAd | null = null
+let adStarted = false
+let adWatchdog: ReturnType<typeof setTimeout> | undefined
+let midRollBusy = false
+
 /**
- * Intro (>= MIN_INTRO_MS, 5 s) → pre-roll → film, exactly as VideoPlayer.vue / TorrentPlayer.vue: whatever
- * ends the intro earlier (a short clip, a refused autoplay) waits until the intro has been on screen 5 s.
- * The intro layer is rendered from the very first paint, so its clock starts with the view.
+ * Intro (>= MIN_INTRO_MS, 5 s) → pre-roll → film, as VideoPlayer.vue / TorrentPlayer.vue / Desktop Player: the 5 s apply
+ * only when the film's bytes are ready at the mark; otherwise the clip plays to its end. The film is probed straight on
+ * its Media Node (one Range request), never buffered under the intro (a TV has one hardware decoder).
+ * Ads are never governed by this: they always play in full.
  */
 let introStartedAt = introClock.now()
-let introHoldTimer: ReturnType<typeof setTimeout> | undefined
-/**
- * The one intro rule (see createIntroGate): the 5 s minimum counts only when the film's first bytes are ready at the
- * mark; otherwise the clip plays to its end and the intro gives way only once the film answered. A Smart TV has one
- * hardware decoder, so the film is probed straight on its Media Node (one Range request) instead of being buffered
- * under the intro. Ads are never governed by this: they always play in full.
- */
 let introGate = createIntroGate(introStartedAt)
 let clipEnded = false
+let introSkipped = false
 let filmBytes: 'pending' | 'ready' | 'failed' = 'pending'
+let introHoldTimer: ReturnType<typeof setTimeout> | undefined
+let introFallbackTimer: ReturnType<typeof setTimeout> | undefined
 let introLimitTimer: ReturnType<typeof setTimeout> | undefined
+let introLastTime = -1
 let filmUnavailable = false
+let leavingIntro = false
 
 /** Smart TV surfaces (Ad Studio «Среды показа», admin «Интро престарта»): tv_telegram / tv_torrent. */
-const adSurface = computed(() => (target.value?.src === 'torrent' ? 'tv_torrent' : 'tv_telegram'))
+const adSurface = computed<TvAdSurface>(() => (target.value?.src === 'torrent' ? 'tv_torrent' : 'tv_telegram'))
 const introTarget = computed<IntroTarget>(() => (target.value?.src === 'torrent' ? 'tv_torrent' : 'tv_telegram'))
-const adTarget = computed(() => {
+const adTarget = computed<TvAdTarget | null>(() => {
   const current = target.value
   if (!current) return null
   if (current.src === 'torrent') {
     const episode = current.kind === 'tv' ? currentEpisode.value : null
-    return { torrentKind: current.kind, tmdbId: Number(current.id), season: episode?.season, episode: episode?.episode }
+    return { torrentKind: current.kind, tmdbId: Number(current.id), season: episode?.season ?? current.season, episode: episode?.episode ?? current.episode }
   }
   if (current.kind === 'movie') return { targetId: current.id, targetType: 'movie' as const }
-  return { targetId: currentEpisode.value?.episodeId, targetType: 'episode' as const }
+  return { targetId: currentEpisode.value?.episodeId ?? current.episodeId, targetType: 'episode' as const }
 })
-/** An ad is on screen (pre-roll or a mid-roll over the film): the remote cannot seek or skip it. */
-const adBusy = computed(() => Boolean(adPlayer.value?.busy))
+/** An ad is on screen (pre-roll or a mid-roll over the film): the remote cannot seek it. */
+const adBusy = computed(() => phase.value === 'ads')
 
-function onCommercialStarted() {
-  commercialVideoPlayed = true
+function hostOf(url: string): string {
+  try { return new URL(url).host } catch { return 'invalid-url' }
+}
+
+async function closeClip(): Promise<void> {
+  adapter?.stop()
+}
+
+/** stop → release → DECODER_RELEASE_MS → open: never two streams in the hardware decoder. */
+async function openClip(url: string): Promise<boolean> {
+  const current = adapter
+  if (!current || released) return false
+  tvDebugLog('info', `open ${stage}: ${hostOf(url)}`)
+  if (clipsOpened > 0 && current.engine !== 'HTML5') {
+    current.stop()
+    await waitDecoderRelease(DECODER_RELEASE_MS)
+    if (released || adapter !== current) return false
+  }
+  clipsOpened += 1
+  return current.open(url)
+}
+
+function clearIntroTimers() {
+  clearTimeout(introHoldTimer)
+  clearTimeout(introFallbackTimer)
+  clearTimeout(introLimitTimer)
+}
+
+/** The intro clip that makes no progress for INTRO_MAX_MS counts as played out. */
+function watchIntroClip() {
+  clearTimeout(introFallbackTimer)
+  introFallbackTimer = setTimeout(() => {
+    if (released || phase.value !== 'intro') return
+    onIntroClipDone()
+  }, INTRO_MAX_MS)
+}
+
+function onIntroClipDone() {
+  if (stage !== 'intro' || clipEnded) return
+  clipEnded = true
+  introClipPlaying.value = false
+  clearTimeout(introFallbackTimer)
+  onIntroDone()
 }
 
 function onIntroDone() {
-  if (phase.value !== 'intro') return
-  // Never before the 5 s minimum while a clip is shown; an intro switched off in the admin never waits.
-  if (introPlayer.value?.enabled !== false) {
+  if (phase.value !== 'intro' || released || leavingIntro) return
+  clearTimeout(introHoldTimer)
+  // An intro switched off in the admin never waits; otherwise never before the 5 s minimum while a clip is shown.
+  if (!introSkipped) {
     const wait = introRemaining(introStartedAt)
     if (wait > 0) {
-      clearTimeout(introHoldTimer)
       introHoldTimer = setTimeout(onIntroDone, wait)
       return
     }
     // Not before the film's bytes are ready; a film not ready at the mark lets the clip play out first.
     // An explicit failure (or the wait limit) gives way to the player's own error message.
     const limitReached = introClock.now() - introStartedAt >= FILM_WAIT_LIMIT_MS
-    if (!introGate.open(filmBytes !== 'pending', clipEnded) && !limitReached) return
+    if (!introGate.open(filmBytes !== 'pending', clipEnded) && !limitReached) {
+      // The «Загружаем фильм…» plate: only once the clip is over and neither a film nor an ad can take the screen.
+      waitingFilm.value = clipEnded
+      return
+    }
     // Nothing at all came from the film's Media Node for the whole wait limit: an explicit error, never a hand-over into emptiness.
     filmUnavailable = limitReached && filmBytes === 'pending'
   }
-  clearTimeout(introHoldTimer)
-  clearTimeout(introFallbackTimer)
-  clearTimeout(introLimitTimer)
-  document.querySelectorAll<HTMLVideoElement>('.tv-intro-layer video').forEach((el) => {
-    if (el.getAttribute('src') || el.currentSrc) commercialVideoPlayed = true
-    releaseVideoElement(el)
-  })
-  if (commercialVideoPlayed) commercialReleasedAt = Date.now()
-  introActive.value = false
+  leaveIntro()
+}
+
+function leaveIntro() {
+  leavingIntro = true
+  clearIntroTimers()
+  waitingFilm.value = false
+  introClipPlaying.value = false
   if (filmUnavailable) {
     filmUnavailable = false
+    void closeClip()
     phase.value = 'content'
+    stage = 'film'
     status.value = 'error'
     errorText.value = 'Не удалось начать воспроизведение. Нажмите OK, чтобы повторить, или «Назад».'
     return
   }
-  if (!adTarget.value || adEarlySettled || adPlayer.value?.preroll === 'none') {
-    tvDebugLog('info', 'intro done -> film')
-    startFilm()
+  void afterIntro()
+}
+
+/** Pre-roll (when planned and prepared) or straight to the film. */
+async function afterIntro() {
+  const plan = adPlan
+  let ad: TvAd | null = null
+  if (plan && plan.state() === 'pending') {
+    // A slow ad service never holds the film: the prepared creative is waited for AD_PREPARE_WAIT_MS at most.
+    ad = await Promise.race([plan.preroll, new Promise<null>((resolve) => { setTimeout(() => resolve(null), AD_PREPARE_WAIT_MS) })])
+  } else if (plan?.state() === 'ready') {
+    ad = await plan.preroll
+  }
+  if (released) return
+  if (ad) {
+    tvDebugLog('info', 'intro done -> pre-roll')
+    void playAd(ad, 'preroll')
     return
   }
-  tvDebugLog('info', 'intro done -> pre-roll')
-  phase.value = 'ads'
+  tvDebugLog('info', 'intro done -> film')
+  void startFilm()
 }
 
-/**
- * A clip that is still moving is never cut off (an admin may upload an intro longer than INTRO_MAX_MS); only one
- * that made no progress for INTRO_MAX_MS counts as played out.
- */
-function watchIntroClip(lastTime: number) {
-  clearTimeout(introFallbackTimer)
-  introFallbackTimer = setTimeout(() => {
-    if (released || phase.value !== 'intro') return
-    const clip = document.querySelector<HTMLVideoElement>('.tv-intro-layer video')
-    const time = clip && !clip.ended && !clip.paused ? clip.currentTime : -1
-    if (time > lastTime && time >= 0) return watchIntroClip(time)
-    onIntroClipDone()
-  }, INTRO_MAX_MS)
-}
-
-/** Autoplay refused (even muted): the poster has had its 5 s, then the next stage starts (not after 15 s). */
-function onIntroStarted(result: IntroStart) {
-  if (result === 'blocked') onIntroClipDone()
-}
-/** The clip reached its final picture (or cannot play): it may give way as soon as the film is ready. */
-function onIntroClipDone() {
-  clipEnded = true
-  onIntroDone()
-}
-/** The film's first bytes, asked of its Media Node; the intro waits for the answer (an explicit failure ends the wait). */
+/** The film's first bytes, asked of its Media Node; transient answers (503 / 502 / 408 / 425 / 429) are asked again. */
 async function probeFilm(url: string) {
-  while (!released && streamUrl.value === url && phase.value === 'intro') {
+  const deadline = introClock.now() + FILM_WAIT_LIMIT_MS
+  while (!released && streamUrl.value === url && phase.value === 'intro' && introClock.now() < deadline) {
     const result = await probeFilmBytes(url)
     if (result === 'timeout') continue
     if (released || streamUrl.value !== url) return
@@ -225,32 +286,141 @@ async function probeFilm(url: string) {
   }
 }
 
-function onAdsSettled() {
-  if (phase.value === 'intro') {
-    adEarlySettled = true
-    return
+// ── Ads on the same adapter ──────────────────────────────────────────────────────────────────────────
+function updateAdHud(elapsed: number) {
+  const ad = currentAd
+  if (!ad) { adHud.value = null; return }
+  const skipAfter = ad.skip_after
+  adHud.value = {
+    remaining: Math.max(0, Math.ceil((ad.duration_sec || 0) - elapsed)),
+    canSkip: skipAfter != null && elapsed >= skipAfter,
+    skipIn: skipAfter != null && elapsed < skipAfter ? Math.ceil(skipAfter - elapsed) : 0,
   }
-  if (phase.value !== 'ads') return
-  if (commercialVideoPlayed) commercialReleasedAt = Date.now()
-  tvDebugLog('info', 'pre-roll settled -> film')
-  startFilm()
 }
 
-function startFilm() {
-  if (phase.value === 'content') return
-  clearTimeout(introHoldTimer)
-  clearTimeout(introFallbackTimer)
-  clearTimeout(introLimitTimer)
-  // Free the intro's decoder slot before the film opens (one hardware stream on most TVs).
-  document.querySelectorAll<HTMLVideoElement>('.tv-intro-layer video').forEach((el) => {
-    if (el.getAttribute('src') || el.currentSrc) commercialVideoPlayed = true
-    releaseVideoElement(el)
-  })
-  if (commercialVideoPlayed) commercialReleasedAt = Date.now()
-  tvDebugLog('info', 'intro done -> film')
+function armAdWatchdog() {
+  clearTimeout(adWatchdog)
+  adWatchdog = setTimeout(() => { if (currentAd) finishAd('error') }, AD_WATCHDOG_MS)
+}
+
+async function playAd(ad: TvAd, kind: 'preroll' | 'midroll' | 'postroll') {
+  if (released) return
+  stage = kind
+  phase.value = 'ads'
+  currentAd = ad
+  adStarted = false
+  introClipPlaying.value = false
+  waitingFilm.value = false
+  paused.value = false
+  updateAdHud(0)
+  armAdWatchdog()
+  const opened = await openClip(ad.media_url)
+  if (!opened && currentAd === ad) finishAd('error')
+}
+
+function onAdStarted() {
+  const ad = currentAd
+  if (!ad || adStarted) return
+  adStarted = true
+  adPlan?.report(ad, 'impression')
+  armAdWatchdog()
+}
+
+function finishAd(kind: 'completion' | 'skip' | 'error') {
+  const ad = currentAd
+  if (!ad) return
+  if (kind === 'skip' && !adHud.value?.canSkip) return
+  clearTimeout(adWatchdog)
+  if (kind !== 'error' && adStarted) adPlan?.report(ad, kind)
+  currentAd = null
+  adHud.value = null
+  const finished = stage
+  if (finished === 'preroll') { void startFilm(); return }
+  if (finished === 'midroll') { void resumeFilm(); return }
+  void nextPostRoll()
+}
+
+function skipAd() { finishAd('skip') }
+
+/** A mid-roll is due (also crossed by a forward seek): keep the position, play the ad, reopen the film there. */
+async function runMidRoll() {
+  const plan = adPlan
+  if (!plan || midRollBusy || stage !== 'film' || released) return
+  const time = adapter?.getCurrentTime() ?? 0
+  const total = mediaDuration()
+  const due = plan.due(time, total || Infinity)
+  if (!due.length) {
+    const next = plan.upcoming(time, total || Infinity)
+    if (next) void plan.prepare(next)
+    return
+  }
+  midRollBusy = true
+  try {
+    for (const cue of due) {
+      plan.markPlayed(cue)
+      const ad = await plan.prepare(cue)
+      if (released || !ad) continue
+      resumeAt = time
+      void saveHistory(false, true)
+      await playAd(ad, 'midroll')
+      return
+    }
+  } finally {
+    midRollBusy = false
+  }
+}
+
+async function resumeFilm() {
+  if (released) return
+  stage = 'film'
   phase.value = 'content'
-  introActive.value = false
+  await openFilm()
+}
+
+let postRolls: Cue[] = []
+async function startPostRolls() {
+  const plan = adPlan
+  if (!plan) return
+  postRolls = plan.rest(mediaDuration() || Infinity)
+  await nextPostRoll()
+}
+
+async function nextPostRoll() {
+  const plan = adPlan
+  while (plan && postRolls.length && !released) {
+    const cue = postRolls.shift()!
+    plan.markPlayed(cue)
+    const ad = await plan.prepare(cue)
+    if (ad) { await playAd(ad, 'postroll'); return }
+  }
+  // Nothing (more) to show after the film: the TV rests on the end of the title.
+  stage = 'film'
+  phase.value = 'content'
+  paused.value = true
   showControls()
+}
+
+// ── The film ────────────────────────────────────────────────────────────────────────────────────────
+async function startFilm() {
+  if (released) return
+  clearIntroTimers()
+  waitingFilm.value = false
+  introClipPlaying.value = false
+  stage = 'film'
+  phase.value = 'content'
+  showControls()
+  if (streamUrl.value && !filmOpened) await openFilm()
+  // else loadStream() opens it the moment the ticket arrives (the spinner «Подготовка потока…» meanwhile)
+}
+
+let filmOpened = false
+async function openFilm() {
+  const url = streamUrl.value
+  if (!url || released || stage !== 'film') return
+  filmOpened = true
+  buffering.value = true
+  const opened = await openClip(url)
+  if (!opened && !released) onMediaError()
 }
 
 // ── Bottom sheet (audio / subtitles / episodes), its own D-pad model ─────────
@@ -279,9 +449,11 @@ watch(panelNav.focusKey, (key) => {
 
 function openPanel() {
   mode.value = 'panel'
+  controlsVisible.value = true
+  clearTimeout(hideTimer)
   panelTab.value = 0
-  panelNav.focusRow('tabs', 0)
-  showControls()
+  readTracks()
+  void nextTick(() => panelNav.focusRow('tabs', 0))
 }
 
 function closePanel() {
@@ -302,72 +474,22 @@ function onPanelSelect(selected: TvSelectTarget) {
   else selectEpisode(selected.index)
 }
 
-// ── Media tracks ─────────────────────────────────────────────────────────
-interface AudioTrackLike { enabled: boolean; label?: string; language?: string }
-interface AudioTrackListLike { length: number; [index: number]: AudioTrackLike }
-
-function audioTrackList(): AudioTrackListLike | null {
-  return (video.value as unknown as { audioTracks?: AudioTrackListLike } | null)?.audioTracks ?? null
-}
-
-function trackLabel(track: { label?: string; language?: string }, index: number, fallback: string): string {
-  return track.label?.trim() || (track.language ? track.language.toUpperCase() : '') || `${fallback} ${index + 1}`
-}
-
+// ── Media tracks (the adapter knows its engine: AVPlay streams or <video> tracks) ────────
 function readTracks() {
-  if (nativeController) {
-    audioOptions.value = nativeController.getAudioTracks().map(({ label, active }) => ({ label, active }))
-    subtitleOptions.value = nativeController.getSubtitleTracks().map(({ label, active }) => ({ label, active }))
-    return
-  }
-  const audio = audioTrackList()
-  const list: TrackOption[] = []
-  if (audio) for (let i = 0; i < audio.length; i++) list.push({ label: trackLabel(audio[i], i, 'Дорожка'), active: audio[i].enabled })
-  audioOptions.value = list
-  const text = video.value?.textTracks
-  const subs: TrackOption[] = [{ label: 'Выкл', active: true }]
-  if (text) {
-    for (let i = 0; i < text.length; i++) {
-      const track = text[i]
-      if (track.kind !== 'subtitles' && track.kind !== 'captions') continue
-      const showing = track.mode === 'showing'
-      if (showing) subs[0].active = false
-      subs.push({ label: trackLabel(track, i, 'Субтитры'), active: showing })
-    }
-  }
-  subtitleOptions.value = subs
+  if (!adapter || stage !== 'film') return
+  const found = adapter.getTracks()
+  audioOptions.value = found.audio.map(({ label, active }) => ({ label, active }))
+  subtitleOptions.value = found.text.map(({ label, active }) => ({ label, active }))
 }
 
 function selectAudio(index: number) {
-  if (nativeController) {
-    nativeController.selectAudioTrack(index)
-    readTracks()
-    return
-  }
-  const audio = audioTrackList()
-  if (audio && index < audio.length) {
-    for (let i = 0; i < audio.length; i++) audio[i].enabled = i === index
-    readTracks()
-  }
+  adapter?.setAudio(index)
+  readTracks()
 }
 
 function selectSubtitle(index: number) {
-  if (nativeController) {
-    nativeController.selectSubtitleTrack(index)
-    readTracks()
-    return
-  }
-  const text = video.value?.textTracks
-  if (text) {
-    let n = 0
-    for (let i = 0; i < text.length; i++) {
-      const track = text[i]
-      if (track.kind !== 'subtitles' && track.kind !== 'captions') continue
-      n++
-      track.mode = n === index ? 'showing' : 'disabled'
-    }
-  }
-  subtitleOptions.value = subtitleOptions.value.map((option, i) => ({ ...option, active: i === index }))
+  adapter?.setSubtitle(index)
+  readTracks()
 }
 
 function selectEpisode(index: number) {
@@ -380,10 +502,11 @@ function selectEpisode(index: number) {
   else if (current?.src === 'catalog') target.value = { ...current, episodeId: episode.episodeId }
   if (target.value) void router.replace({ path: '/tv/player', query: tvPlayerQuery(target.value) })
   closePanel()
+  resumeAt = 0
   void loadStream()
 }
 
-// ── Controls visibility ──────────────────────────────────────────────────
+// ── Controls visibility ───────────────────────────────────────────────────────────────
 function showControls() {
   controlsVisible.value = true
   clearTimeout(hideTimer)
@@ -392,56 +515,44 @@ function showControls() {
   }
 }
 
-// ── Playback control ─────────────────────────────────────────────────────
+// ── Playback control ──────────────────────────────────────────────────────────────────
 function mediaCurrentTime(): number {
-  return nativeController ? nativeController.getCurrentTime() : (video.value?.currentTime || 0)
+  return adapter?.getCurrentTime() ?? 0
 }
 
 function mediaDuration(): number {
-  const value = nativeController ? nativeController.getDuration() : (video.value?.duration ?? 0)
+  const value = adapter?.getDuration() ?? 0
   return Number.isFinite(value) && value > 0 ? value : duration.value
 }
 
-const adMainProxy = computed<HTMLVideoElement | null>(() => {
-  if (!useNativeAvplay.value) return video.value
-  return {
-    get currentTime() { return mediaCurrentTime() },
-    get duration() { return mediaDuration() || Infinity },
-    play: () => { play(); return Promise.resolve() },
-    pause: () => pause(),
-  } as unknown as HTMLVideoElement
-})
-
 function play() {
-  if (nativeController) {
-    nativeController.play()
-    onPlay()
-    return
-  }
-  const el = video.value
-  if (!el) return
-  const started = el.play()
-  if (started && typeof started.catch === 'function') started.catch(() => { paused.value = true; showControls() })
+  if (!adapter || stage !== 'film') return
+  adapter.play()
+  onPlay()
 }
 
 function pause() {
-  if (nativeController) {
-    nativeController.pause()
-    onPause()
-    return
-  }
-  video.value?.pause()
+  if (!adapter || stage !== 'film') return
+  adapter.pause()
+  onPause()
 }
 
 function togglePlay() {
   if (status.value !== 'ready') return
-  const isPaused = nativeController ? nativeController.isPaused() : (video.value?.paused ?? paused.value)
-  if (isPaused) play()
+  if (adapter?.isPaused() ?? paused.value) play()
   else pause()
 }
 
+/** OK on a TV that had to start muted: the sound comes in. */
+function enableSound() {
+  soundBlocked.value = false
+  const el = video.value
+  if (el) { el.muted = false; try { el.volume = 1 } catch { /* read-only volume */ } }
+  adapter?.resume()
+}
+
 function seekBy(dir: 1 | -1) {
-  if (!nativeController && !video.value) return
+  if (!adapter || stage !== 'film') return
   if (status.value !== 'ready') return
   const now = Date.now()
   const continues = seekSeries.dir === dir && now - seekSeries.last <= SEEK_SERIES_MS
@@ -465,14 +576,9 @@ function seekBy(dir: 1 | -1) {
 }
 
 function commitSeek() {
-  if (seekPending) {
-    if (nativeController) {
-      nativeController.seekTo(seekTarget.value)
-      currentTime.value = seekTarget.value
-    } else if (video.value) {
-      video.value.currentTime = seekTarget.value
-      currentTime.value = seekTarget.value
-    }
+  if (seekPending && adapter) {
+    adapter.seek(seekTarget.value)
+    currentTime.value = seekTarget.value
   }
   seekPending = false
   seekSeries.dir = 0
@@ -480,10 +586,17 @@ function commitSeek() {
   seekPlaqueTimer = setTimeout(() => { seekDelta.value = null }, SEEK_PLAQUE_MS)
 }
 
-// ── Remote ───────────────────────────────────────────────────────────────
+// ── Remote ──────────────────────────────────────────────────────────────────────────────
 function handle(action: TvAction) {
-  // Pre-roll, intro and mid-rolls are not seekable or skippable from the remote; Back leaves the player.
-  if (phase.value !== 'content' || adBusy.value) {
+  if (action === 'select' && soundBlocked.value) { enableSound(); return }
+  // An ad cannot be seeked; it can be skipped when its campaign allows (after skip_after); Back leaves the player.
+  if (phase.value === 'ads') {
+    if (action === 'back') void exit()
+    else if (action === 'select' || action === 'playPause') skipAd()
+    return
+  }
+  // The intro is not seekable or skippable from the remote; Back leaves the player.
+  if (phase.value !== 'content') {
     if (action === 'back') void exit()
     return
   }
@@ -532,34 +645,89 @@ function onKeydown(event: KeyboardEvent) {
   if (!released) showControls()
 }
 
-// ── Video element events ─────────────────────────────────────────────────
+// ── Engine events (the adapter reports them, the current stage decides what they mean) ──────────
 function onPlay() { paused.value = false; showControls() }
 function onPause() { paused.value = true; showControls(); void saveHistory(false, true) }
-function onTimeUpdate() {
-  const el = video.value
-  if (!el) return
-  if (!seekPending) currentTime.value = el.currentTime
-  adPlayer.value?.tick()
-  if (Date.now() - lastHistorySave >= HISTORY_SAVE_EVERY_MS) void saveHistory(false, false)
+
+function onEnded() {
+  paused.value = true
+  showControls()
+  void saveHistory(true, true)
+  void startPostRolls()
 }
-function onDuration() { const value = video.value?.duration ?? 0; duration.value = Number.isFinite(value) ? value : 0 }
-function onLoadedMetadata() {
-  onDuration()
-  readTracks()
-  const el = video.value
-  if (el && resumeAt > 0) { el.currentTime = resumeAt; currentTime.value = resumeAt; resumeAt = 0 }
-}
-function onEnded() { paused.value = true; showControls(); void saveHistory(true, true); void adPlayer.value?.end() }
+
 function onMediaError() {
   if (!streamUrl.value) return
-  tvDebugFatal(`playback error · engine ${activeEngine.value} · ${streamUrl.value}`)
+  tvDebugFatal(`playback error · engine ${activeEngine.value} · ${hostOf(streamUrl.value)}`)
   status.value = 'error'
   errorText.value = 'Видео не удалось воспроизвести на этом устройстве. Нажмите OK, чтобы повторить.'
 }
 
-// ── Watch history & session lease ────────────────────────────────────────
+const engineCallbacks: NativePlayerCallbacks = {
+  onCanPlay() {
+    if (stage !== 'film') return
+    buffering.value = false
+    const total = adapter?.getDuration() ?? 0
+    if (total > 0) duration.value = total
+    if (resumeAt > 0) {
+      adapter?.seek(resumeAt)
+      currentTime.value = resumeAt
+      resumeAt = 0
+    }
+    readTracks()
+  },
+  onPlaying() {
+    if (stage === 'intro') {
+      introClipPlaying.value = true
+      watchIntroClip()
+    } else if (stage === 'film') {
+      buffering.value = false
+      onPlay()
+    } else {
+      onAdStarted()
+    }
+  },
+  onWaiting() {
+    if (stage === 'film') buffering.value = true
+  },
+  onTimeUpdate(cur, dur) {
+    if (stage === 'intro') {
+      // A moving clip is never cut off (an admin may upload an intro longer than INTRO_MAX_MS).
+      if (cur > introLastTime) { introLastTime = cur; watchIntroClip() }
+      return
+    }
+    if (stage === 'film') {
+      if (!seekPending) currentTime.value = cur
+      if (dur > 0) duration.value = dur
+      void runMidRoll()
+      if (Date.now() - lastHistorySave >= HISTORY_SAVE_EVERY_MS) void saveHistory(false, false)
+      return
+    }
+    updateAdHud(cur)
+    armAdWatchdog()
+  },
+  onTracksChanged(audioTracks, subtitleTracks) {
+    if (stage !== 'film') return
+    audioOptions.value = audioTracks.map(({ label, active }) => ({ label, active }))
+    subtitleOptions.value = subtitleTracks.map(({ label, active }) => ({ label, active }))
+  },
+  onEnded() {
+    if (stage === 'intro') onIntroClipDone()
+    else if (stage === 'film') onEnded()
+    else finishAd('completion')
+  },
+  onError() {
+    if (stage === 'intro') { onIntroClipDone(); return }
+    if (stage === 'film') { tvDebugLog('error', `${activeEngine.value} error`); onMediaError(); return }
+    finishAd('error')
+  },
+  onPlay() { if (stage === 'film') onPlay() },
+  onPause() { if (stage === 'film') onPause() },
+}
+
+// ── Watch history & session lease ───────────────────────────────────────────────────────
 async function saveHistory(ended: boolean, keepalive: boolean) {
-  if (!historyEnabled.value || !sessionId || (!nativeController && !video.value)) return
+  if (!historyEnabled.value || !sessionId || !adapter || stage !== 'film') return
   const total = mediaDuration()
   if (!(total > 0)) return
   lastHistorySave = Date.now()
@@ -581,33 +749,19 @@ function endLease() {
   sessionId = ''
 }
 
-function detachVideo() {
-  if (nativeController) {
-    nativeController.destroy()
-    nativeController = null
-  }
-  useNativeAvplay.value = false
-  activeEngine.value = 'HTML5'
-  document.documentElement.classList.remove('tv-native-plane')
-  const el = video.value
-  if (!el) return
-  try {
-    el.pause()
-    el.removeAttribute('src')
-    el.load()
-  } catch { /* already detached */ }
-}
-
 function release() {
   if (released) return
   released = true
   loadId++
-  clearTimeout(introHoldTimer)
-  clearTimeout(introFallbackTimer)
+  clearIntroTimers()
+  clearTimeout(adWatchdog)
   clearTimeout(hideTimer)
   clearTimeout(seekCommitTimer)
   clearTimeout(seekPlaqueTimer)
-  detachVideo()
+  adPlan?.cancel()
+  adapter?.stop()
+  adapter = null
+  document.documentElement.classList.remove('tv-native-plane')
   streamUrl.value = ''
   endLease()
 }
@@ -620,7 +774,7 @@ async function exit() {
   else void router.replace('/tv')
 }
 
-// ── Loading ──────────────────────────────────────────────────────────────
+// ── Loading ───────────────────────────────────────────────────────────────────────────────────────────────
 function failText(error: unknown): string {
   const code = error instanceof ApiError ? error.status : 0
   if (code === 401) return 'Войдите в аккаунт: «Профиль» в меню ТВ.'
@@ -687,12 +841,13 @@ async function loadInfo(current: TvPlayTarget) {
   episodeIndex.value = Math.max(0, episodes.value.findIndex(item => item.episodeId === current.episodeId))
 }
 
+
 async function loadStream() {
   const current = target.value
   if (!current) return
   const id = ++loadId
   endLease()
-  detachVideo()
+  if (stage === 'film') { void closeClip(); filmOpened = false }  // a retry / another episode: the film restarts
   status.value = 'loading'
   errorText.value = ''
   streamUrl.value = ''
@@ -705,8 +860,11 @@ async function loadStream() {
   try {
     let url = ''
     if (current.src === 'torrent') {
-      if (current.kind === 'tv' && !currentEpisode.value) throw new ApiError(409, 'NO_EPISODES')
-      const choice = current.kind === 'tv' ? { season: currentEpisode.value!.season, episode: currentEpisode.value!.episode } : {}
+      // The title card (loadInfo) runs beside the ticket, never before it: season / episode come from the query.
+      const season = currentEpisode.value?.season ?? current.season
+      const episode = currentEpisode.value?.episode ?? current.episode
+      if (current.kind === 'tv' && (season == null || episode == null)) throw new ApiError(409, 'NO_EPISODES')
+      const choice = current.kind === 'tv' ? { season: season!, episode: episode! } : {}
       const request = (sourceId?: string) => torrentPlaybackApi.playbackTicket(current.kind, Number(current.id), sourceId ? { ...choice, source_id: sourceId } : choice)
       const ticket = await request(current.sourceId).catch((error: unknown) => {
         // The chosen file does not suit this TV: the server names a fitting one of the same title.
@@ -724,9 +882,9 @@ async function loadStream() {
       beginLease(res.session_id, res.heartbeat_interval_seconds)
       url = res.media_url
     } else {
-      const episode = currentEpisode.value
-      if (!episode?.episodeId) throw new ApiError(409, 'NO_EPISODES')
-      const res = await apiClient.startSeriesPlayback(episode.episodeId)
+      const episodeId = currentEpisode.value?.episodeId ?? current.episodeId
+      if (!episodeId) throw new ApiError(409, 'NO_EPISODES')
+      const res = await apiClient.startSeriesPlayback(episodeId)
       if (id !== loadId) return
       if (!res.media_url) throw new Error('NO_MEDIA_URL')
       url = res.media_url
@@ -735,15 +893,46 @@ async function loadStream() {
     status.value = 'ready'
     showControls()
     if (phase.value === 'intro') void probeFilm(url)
+    else if (phase.value === 'content' && stage === 'film' && !filmOpened) void openFilm()
   } catch (error) {
     if (id !== loadId) return
     filmBytes = 'failed'
-    if (phase.value === 'intro') onIntroDone()
     status.value = 'error'
     errorText.value = failText(error)
+    if (phase.value === 'intro') onIntroDone()
   }
 }
 
+/** webm where the TV browser plays it, otherwise the MP4 (AVPlay always takes the MP4). */
+function introClipUrl(): string {
+  const config = introConfig.value
+  const webm = config.webm_url
+  if (webm && !hasTizenAvplay() && video.value?.canPlayType?.('video/webm')) return webm
+  return config.video_url
+}
+
+async function createAdapter(): Promise<PlayerAdapter | null> {
+  const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '').toLowerCase() : ''
+  const tizen = ua.includes('tizen') || Boolean((window as unknown as { tizen?: unknown }).tizen)
+  // Never fall back to <video> while $WEBAPIS/webapis.js may still be loading.
+  if (tizen) await loadTizenWebApis()
+  if (released) return null
+  if (hasTizenAvplay()) {
+    tvDebugLog('info', 'engine: Tizen AVPlay for the intro, the ads and the film (no <video> in the DOM)')
+    useNativeAvplay.value = true
+    activeEngine.value = 'Tizen AVPlay'
+    document.documentElement.classList.add('tv-native-plane')
+    await nextTick() // the <object id="av-player"> exists before AVPlay opens a clip
+    return released ? null : createTizenAvplayAdapter(engineCallbacks)
+  }
+  tvDebugLog(tizen ? 'warn' : 'info', `engine: one HTML5 <video> for the intro, the ads and the film${tizen ? ' (webapis.avplay unavailable)' : ''}`)
+  useNativeAvplay.value = false
+  activeEngine.value = 'HTML5'
+  await nextTick() // the single <video> is in the DOM
+  return released ? null : createHtml5TvAdapter(() => video.value, engineCallbacks, { onSoundBlocked: (blocked) => { soundBlocked.value = blocked } })
+}
+
+/** The Play click: control goes to the adapter at once; nothing waits for the title card. */
 async function start() {
   const current = target.value
   if (!current) {
@@ -751,117 +940,41 @@ async function start() {
     errorText.value = 'Не удалось определить видео. Нажмите «Назад», чтобы вернуться в каталог.'
     return
   }
-  try { await loadInfo(current) } catch { /* the title card is optional */ }
-  if (released) return
-  // Re-entering the intro (its layer mounts again) restarts the 5 s minimum.
-  if (phase.value !== 'intro') introStartedAt = introClock.now()
+  introStartedAt = introClock.now()
   introGate = createIntroGate(introStartedAt)
   clipEnded = false
+  introSkipped = false
+  leavingIntro = false
+  filmOpened = false
   phase.value = 'intro'
-  introActive.value = true
-  adEarlySettled = false
-  adsReady.value = true
-  clearTimeout(introFallbackTimer)
-  watchIntroClip(-1)
+  stage = 'intro'
+  adPlan?.cancel()
+  adPlan = createTvAdPlan(adPlanPath(adTarget.value, adSurface.value))  // JSON only, no <video> warms the creative
+  const freshIntro = loadIntroConfig().catch(() => introConfig.value)
+  void loadInfo(current).catch(() => { /* the title card is optional */ })
+  const streaming = loadStream()
   clearTimeout(introLimitTimer)
   introLimitTimer = setTimeout(onIntroDone, FILM_WAIT_LIMIT_MS)
-  void nextTick(() => { if (introPlayer.value && introPlayer.value.enabled === false) onIntroDone() })
-  await loadStream()
-}
-
-async function startNativeOrHtml5(url: string) {
-  const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '').toLowerCase() : ''
-  tvDebugLog('info', `open: ${url}`)
-  if (!hasTizenAvplay() && (ua.includes('tizen') || Boolean((window as unknown as { tizen?: unknown }).tizen))) {
-    // Never fall back to <video> while $WEBAPIS/webapis.js may still be loading.
-    await loadTizenWebApis()
-    if (released || phase.value !== 'content' || streamUrl.value !== url) return
-  }
-  if (commercialReleasedAt) {
-    const wait = DECODER_RELEASE_MS - (Date.now() - commercialReleasedAt)
-    commercialReleasedAt = 0
-    if (wait > 0) {
-      await waitDecoderRelease(wait)
-      if (released || phase.value !== 'content' || streamUrl.value !== url) return
-    }
-  }
-  if (!hasTizenAvplay()) {
-    tvDebugLog(ua.includes('tizen') ? 'warn' : 'info', `engine: HTML5 <video>${ua.includes('tizen') ? ' (webapis.avplay unavailable)' : ''}`)
-    useNativeAvplay.value = false
-    activeEngine.value = 'HTML5'
-    void nextTick(play)
+  adapter = await createAdapter()
+  if (!adapter || released) return
+  // A cached answer starts the intro at once; otherwise the fresh one (3 s at most) decides.
+  if (!introEnabledFor(introConfig.value, introTarget.value)) await freshIntro
+  if (released) return
+  const config = introConfig.value
+  const clip = introEnabledFor(config, introTarget.value) ? introClipUrl() : ''
+  if (!clip) {
+    introSkipped = true
+    introPoster.value = ''
+    onIntroDone()
+    await streaming
     return
   }
-  if (nativeController) {
-    nativeController.destroy()
-    nativeController = null
-  }
-  tvDebugLog('info', 'engine: Tizen AVPlay (setDisplayRect 0,0,1920,1080, prepareAsync -> play)')
-  useNativeAvplay.value = true
-  activeEngine.value = 'Tizen AVPlay'
-  document.documentElement.classList.add('tv-native-plane')
-  void nextTick(() => {
-    if (released || phase.value !== 'content' || streamUrl.value !== url) return
-    nativeController = createTizenAvplayController(url, {
-      onCanPlay() {
-        buffering.value = false
-        if (nativeController) {
-          duration.value = nativeController.getDuration() || 0
-          if (resumeAt > 0) {
-            nativeController.seekTo(resumeAt)
-            currentTime.value = resumeAt
-            resumeAt = 0
-          }
-        }
-      },
-      onPlaying() {
-        buffering.value = false
-        onPlay()
-      },
-      onWaiting() {
-        buffering.value = true
-      },
-      onTimeUpdate(cur, dur) {
-        if (!seekPending) currentTime.value = cur
-        if (dur > 0) duration.value = dur
-        adPlayer.value?.tick()
-        if (Date.now() - lastHistorySave >= HISTORY_SAVE_EVERY_MS) void saveHistory(false, false)
-      },
-      onTracksChanged(audioTracks, subtitleTracks) {
-        audioOptions.value = audioTracks.map(({ label, active }) => ({ label, active }))
-        subtitleOptions.value = subtitleTracks.map(({ label, active }) => ({ label, active }))
-      },
-      onEnded() {
-        onEnded()
-      },
-      onError() {
-        tvDebugLog('error', 'Tizen AVPlay onerror / prepareAsync failure')
-        onMediaError()
-      },
-    })
-    if (nativeController) {
-      readTracks()
-      const dur = nativeController.getDuration()
-      if (dur > 0) duration.value = dur
-      if (resumeAt > 0) {
-        nativeController.seekTo(resumeAt)
-        currentTime.value = resumeAt
-        resumeAt = 0
-      }
-    } else {
-      useNativeAvplay.value = false
-      activeEngine.value = 'HTML5'
-      document.documentElement.classList.remove('tv-native-plane')
-      void nextTick(play)
-    }
-  })
+  introPoster.value = config.poster_url || config.still_url || introPoster.value
+  watchIntroClip()
+  const opened = await openClip(clip)
+  if (!opened) onIntroClipDone()
+  await streaming
 }
-
-const videoSrc = computed(() => (phase.value === 'content' && streamUrl.value && !useNativeAvplay.value ? streamUrl.value : undefined))
-watch(
-  () => (phase.value === 'content' && streamUrl.value ? streamUrl.value : undefined),
-  (url) => { if (url) void startNativeOrHtml5(url) },
-)
 
 function onPageHide() {
   void saveHistory(false, true)
@@ -871,21 +984,20 @@ function onPageHide() {
 // Tizen suspend / Smart Hub: a hidden app gives the hardware decoder back and reopens at the same position.
 function onVisibilityChange() {
   if (document.hidden) {
-    if (!nativeController || phase.value !== 'content') return
+    if (!adapter || phase.value !== 'content' || !useNativeAvplay.value) return
     suspendedAt = mediaCurrentTime()
     tvDebugLog('info', `hidden: closing Tizen AVPlay at ${Math.round(suspendedAt)}s`)
     void saveHistory(false, true)
-    nativeController.destroy()
-    nativeController = null
+    adapter.stop()
+    filmOpened = false
     return
   }
   if (suspendedAt < 0 || released) return
-  const url = streamUrl.value
   resumeAt = suspendedAt > 1 ? suspendedAt : 0
   suspendedAt = -1
-  if (url && phase.value === 'content') {
+  if (streamUrl.value && phase.value === 'content') {
     tvDebugLog('info', 'visible again: reopening the stream')
-    void startNativeOrHtml5(url)
+    void openFilm()
   }
 }
 
@@ -915,7 +1027,7 @@ defineExpose({ handle, phase, startFilm })
 <template>
   <div
     class="tv-player"
-    :class="{ 'controls-hidden': !controlsVisible && mode === 'playback' && !paused, 'tv-native-plane': useNativeAvplay }"
+    :class="{ 'controls-hidden': !controlsVisible && mode === 'playback' && !paused && phase === 'content', 'tv-native-plane': useNativeAvplay }"
     data-testid="tv-player"
   >
     <object
@@ -930,42 +1042,34 @@ defineExpose({ handle, phase, startFilm })
       v-else
       ref="video"
       class="tv-video"
-      :src="videoSrc"
-      :poster="backdrop || undefined"
-      autoplay
       playsinline
       preload="auto"
       data-testid="tv-video"
-      @play="onPlay"
-      @playing="buffering = false"
-      @waiting="buffering = true"
-      @canplay="buffering = false"
-      @pause="onPause"
-      @timeupdate="onTimeUpdate"
-      @durationchange="onDuration"
-      @loadedmetadata="onLoadedMetadata"
-      @ended="onEnded"
-      @error="onMediaError"
     />
 
-    <AdPlaybackContainer
-      v-if="adsReady && adTarget"
-      ref="adPlayer"
-      :main="adMainProxy"
-      :source="streamUrl"
-      :requested="phase !== 'intro'"
-      :host-starts="true"
-      :covered="phase === 'intro'"
-      :surface="adSurface"
-      v-bind="adTarget"
-      data-testid="tv-ad-container"
-      @started="onCommercialStarted"
-      @settled="onAdsSettled"
-    />
-
-    <div v-if="phase === 'intro'" class="tv-intro-layer" data-testid="tv-intro-layer">
-      <CinemaIntro ref="introPlayer" :active="introActive" :target="introTarget" @started="onIntroStarted" @finished="onIntroClipDone" />
+    <div v-if="phase === 'intro'" class="tv-intro-layer" :class="{ 'is-clip': introClipPlaying }" data-testid="tv-intro-layer">
+      <img
+        v-if="introPoster && introPosterOk"
+        class="tv-intro-poster"
+        :src="introPoster"
+        alt=""
+        data-testid="tv-intro-poster"
+        @error="introPosterOk = false"
+      >
+      <div v-if="waitingFilm" class="tv-wait-film" role="status" aria-live="polite" data-testid="tv-wait-film">
+        <span class="tv-spinner-ring" aria-hidden="true" />
+        <span>Загружаем фильм…</span>
+      </div>
     </div>
+
+    <div v-if="phase === 'ads' && adHud" class="tv-ad-hud" role="status" aria-live="polite" data-testid="tv-ad-hud">
+      <span class="tv-ad-badge" data-testid="tv-ad-badge">Реклама</span>
+      <span class="tv-ad-left" data-testid="tv-ad-remaining">{{ adHud.remaining }} с</span>
+      <span v-if="adHud.canSkip" class="tv-ad-skip" data-testid="tv-ad-skip">OK — пропустить</span>
+      <span v-else-if="adHud.skipIn > 0" class="tv-ad-skip-in" data-testid="tv-ad-skip-in">Пропуск через {{ adHud.skipIn }} с</span>
+    </div>
+
+    <div v-if="soundBlocked" class="tv-sound-hint" role="status" data-testid="tv-sound-hint">Звук выключен браузером телевизора · OK — включить звук</div>
 
     <div v-if="phase === 'content' && (status === 'loading' || (status === 'ready' && buffering && !paused))" class="tv-spinner" role="status" aria-live="polite" data-testid="tv-player-loading">
       <span class="tv-spinner-ring" aria-hidden="true" />
@@ -1068,6 +1172,81 @@ defineExpose({ handle, phase, startFilm })
   inset: 0;
   z-index: 40;
   background: #000;
+  pointer-events: none;
+}
+
+/* The clip itself plays in the engine plane under the web layer: once it moves, the poster layer is see-through. */
+.tv-intro-layer.is-clip {
+  background: transparent;
+}
+
+.tv-intro-poster {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: opacity 0.4s ease;
+}
+
+.tv-intro-layer.is-clip .tv-intro-poster {
+  opacity: 0;
+}
+
+.tv-wait-film {
+  position: absolute;
+  left: 50%;
+  bottom: 12%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 26px;
+  border-radius: 999px;
+  background: rgba(7, 11, 14, 0.72);
+  color: #fff;
+  font-size: 26px;
+}
+
+.tv-ad-hud {
+  position: absolute;
+  top: 5%;
+  right: 4%;
+  z-index: 41;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 10px 22px;
+  border-radius: 14px;
+  background: rgba(7, 11, 14, 0.72);
+  color: #fff;
+  font-size: 24px;
+}
+
+.tv-ad-badge {
+  padding: 2px 12px;
+  border-radius: 8px;
+  background: #ffd400;
+  color: #070b0e;
+  font-weight: 700;
+}
+
+.tv-ad-skip {
+  color: #ffd400;
+  font-weight: 700;
+}
+
+.tv-sound-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 5%;
+  z-index: 42;
+  transform: translateX(-50%);
+  padding: 10px 24px;
+  border-radius: 999px;
+  background: rgba(7, 11, 14, 0.8);
+  color: #ffd400;
+  font-size: 22px;
 }
 
 .tv-video {

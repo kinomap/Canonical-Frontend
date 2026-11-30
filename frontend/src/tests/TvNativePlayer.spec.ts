@@ -201,6 +201,7 @@ describe('TvPlayerView Samsung Tizen native AVPlay', () => {
 
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => false })
     document.dispatchEvent(new Event('visibilitychange'))
+    await new Promise((resolve) => setTimeout(resolve, 250)) // the TV frees its decoder before the stream reopens
     await flushPromises(); await nextTick(); await flushPromises(); await nextTick()
     expect(closesAfterHide).toBeGreaterThan(0)
     expect(calls.filter(c => c.startsWith('open:')).length).toBe(2)

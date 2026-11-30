@@ -88,7 +88,7 @@
        ZERO MEDIA ON VPS1/VPS2: films, ads and the intro never come from them, only from the Media Nodes. */
     var TV_HTTP_HOSTS = { 'watch.scenrix.com': 1, 'www.watch.scenrix.com': 1 };
     /* Media Nodes (tg-node-N, torrent-node-N, node-N) serve HTTPS only (port 80 is closed): never downgraded. */
-    var MEDIA_NODE_HOST = /^(?:(?:tg|torrent)-)?node-\d{1,3}\./i;
+    var MEDIA_NODE_HOST = /^(?:(?:tg|torrent)-)?node(?:-\d{1,3})?\./i;
     /* The node intro route: https://<node>/intro/<default|custom>/<file>?token=<intro-view JWT>. */
     var NODE_INTRO_URL = /^https:\/\/([A-Za-z0-9.-]+)(?::\d{1,5})?\/intro\/(?:default|custom)\/[0-9A-Za-z]{1,64}(?:\.mp4|\.webm|\.jpg|-still\.jpg|-poster\.jpg)\?token=[A-Za-z0-9._-]{1,4096}$/;
     /* /tv/lite (Samsung Orsay and other legacy TVs) decodes at most 1920x1080: the only client that sends a

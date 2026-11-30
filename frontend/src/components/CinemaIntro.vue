@@ -12,9 +12,9 @@
  * streamed from a Media Node (https://<node>/intro/...); nothing of it is bundled with this site.
  * When the intro is switched off (or no node serves it) the layer is a plain backdrop and nothing plays.
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { tr } from '@/i18n'
-import { DISSOLVE_MS, HOLD_LEAD_S, attachIntroAudio, introConfig, introEnabledFor, introSources, loadIntroConfig, prefersReducedMotion, startIntro, type IntroAudio, type IntroStart, type IntroTarget } from '@/lib/cinemaIntro'
+import { DISSOLVE_MS, HOLD_LEAD_S, attachIntroAudio, introConfig, introEnabledFor, introSources, loadIntroConfig, prefersReducedMotion, startIntro, type IntroAudio, type IntroConfig, type IntroStart, type IntroTarget } from '@/lib/cinemaIntro'
 
 /** `target`: the playback surface; the intro plays only where the admin enabled it. */
 const props = withDefaults(defineProps<{ active?: boolean; fadeMs?: number; target?: IntroTarget }>(), { active: true, fadeMs: DISSOLVE_MS, target: undefined })
@@ -22,22 +22,27 @@ const props = withDefaults(defineProps<{ active?: boolean; fadeMs?: number; targ
 const emit = defineEmits<{ started: [result: IntroStart]; finished: [] }>()
 const video = ref<HTMLVideoElement | null>(null)
 const still = prefersReducedMotion()
-// Frozen at mount: a config refresh mid-launch never swaps the clip under the viewer.
-const config = introConfig.value
-const enabled = !!config.video_url && (props.target ? introEnabledFor(config, props.target) : config.enabled)
-const sources = introSources(config)
-const poster = config.poster_url
-const backdrop = computed(() => (poster ? { backgroundImage: `url('${poster}')` } : undefined))
-const holdStill = config.is_custom ? config.still_url : null
+// Reactive until the clip starts: a /tv view mounted before loadIntroConfig() answered (an empty TV session) begins
+// the intro as soon as the answer enables it. From then on it is frozen: a refresh never swaps the clip under the viewer.
+const frozen = ref<IntroConfig | null>(null)
+const config = computed(() => frozen.value ?? introConfig.value)
+const enabled = computed(() => !!config.value.video_url && (props.target ? introEnabledFor(config.value, props.target) : config.value.enabled))
+const sources = computed(() => introSources(config.value))
+const poster = computed(() => config.value.poster_url)
+const backdrop = computed(() => (poster.value ? { backgroundImage: `url('${poster.value}')` } : undefined))
+const holdStill = computed(() => (config.value.is_custom ? config.value.still_url : null))
 const holding = ref(false)
 /** The browser started the intro muted (strict autoplay policy): a visible control brings the sound in. */
 const soundBlocked = ref(false)
 let audio: IntroAudio | null = null
+let begun = false
 let ending: Promise<void> | null = null
 
 async function begin() {
   const media = video.value
-  if (!media || still || !enabled) return
+  if (!media || still || !enabled.value || begun) return
+  begun = true
+  frozen.value = introConfig.value
   audio = attachIntroAudio(media)
   const result = await startIntro(media)
   // A strict autoplay policy started the intro muted: the viewer's next gesture brings the sound in.
@@ -83,6 +88,8 @@ function onTime() {
 }
 
 watch(() => props.active, (active) => { if (!active) void end() })
+// The answer of loadIntroConfig() came after the mount and switched the intro on: start it now.
+watch(enabled, (on) => { if (on && props.active) void nextTick(() => begin()) })
 onMounted(() => {
   void loadIntroConfig()
   if (props.active) void begin()

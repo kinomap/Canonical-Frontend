@@ -55,7 +55,9 @@ vi.mock('@/stores/auth', async () => {
 })
 
 import TvPlayerView from '@/views/tv/TvPlayerView.vue'
-import { MIN_INTRO_MS } from '@/lib/cinemaIntro'
+import { MIN_INTRO_MS, resetIntroConfigForTests } from '@/lib/cinemaIntro'
+import { DECODER_RELEASE_MS } from '@/views/tv/tvNativePlayer'
+import { useNodeIntro } from './nodeIntro'
 
 // The commercial cycle (pre-roll → intro → film) is covered by TvPlayerWithAds.spec.ts; here both stages
 // settle at once so the playback behaviour itself is tested.
@@ -155,6 +157,7 @@ describe('TvPlayerView.vue', () => {
     wrapper?.unmount()
     wrapper = undefined
     vi.useRealTimers()
+    resetIntroConfigForTests()
   })
 
   it('starts catalogue playback and autoplays the node stream', async () => {
@@ -168,16 +171,19 @@ describe('TvPlayerView.vue', () => {
 
   it('the intro stays on screen at least MIN_INTRO_MS (5 s) even when its clip ends at once', async () => {
     expect(MIN_INTRO_MS).toBe(5000)
+    useNodeIntro()
     await mountPlayer(movieQuery, { introElapsed: false })
     expect(api.startPlayback).toHaveBeenCalledWith('m1')
     expect(has('tv-intro-layer')).toBe(true)
-    expect(wrapper!.get('[data-testid="tv-video"]').attributes('src')).toBeUndefined()
+    // The one <video> plays the intro clip first, never the film.
+    expect(wrapper!.get('[data-testid="tv-video"]').attributes('src')).toContain('/intro/')
+    wrapper!.get('[data-testid="tv-video"]').element.dispatchEvent(new Event('ended')) // the clip ended at once
 
     await vi.advanceTimersByTimeAsync(MIN_INTRO_MS - 100)
     expect(has('tv-intro-layer')).toBe(true)
-    expect(wrapper!.get('[data-testid="tv-video"]').attributes('src')).toBeUndefined()
+    expect(wrapper!.get('[data-testid="tv-video"]').attributes('src')).toContain('/intro/')
 
-    await vi.advanceTimersByTimeAsync(100)
+    await vi.advanceTimersByTimeAsync(100 + DECODER_RELEASE_MS + 50)
     await flushPromises()
     expect(has('tv-intro-layer')).toBe(false)
     expect(wrapper!.get('[data-testid="tv-video"]').attributes('src')).toBe('https://node.example/m1.mp4')
@@ -187,10 +193,11 @@ describe('TvPlayerView.vue', () => {
     const { probeFilmBytes } = await import('@/lib/cinemaIntro')
     vi.mocked(probeFilmBytes).mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve('timeout'), 12_000)))
     try {
+      useNodeIntro()
       await mountPlayer(movieQuery, { introElapsed: false })
       await vi.advanceTimersByTimeAsync(60_000)
       expect(has('tv-intro-layer')).toBe(true)
-      expect(wrapper!.get('[data-testid="tv-video"]').attributes('src')).toBeUndefined()
+      expect(wrapper!.get('[data-testid="tv-video"]').attributes('src')).toContain('/intro/')
       await vi.advanceTimersByTimeAsync(61_000)
       await flushPromises()
       expect(has('tv-intro-layer')).toBe(false)
