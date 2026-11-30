@@ -747,6 +747,24 @@ def test_lan_ip_falls_back_to_interfaces_and_then_loopback(monkeypatch):
     assert get_lan_ip() == '127.0.0.1'
 
 
+def test_lan_ip_never_blocks_if_hostname_dns_stalls(monkeypatch):
+    class Broken:
+        def __init__(self, *args): pass
+        def settimeout(self, value): pass
+        def connect(self, peer): raise OSError('no route')
+        def close(self): pass
+
+    release = threading.Event()
+    monkeypatch.setattr(bridge_module.socket, 'socket', Broken)
+    monkeypatch.setattr(bridge_module.socket, 'getaddrinfo', lambda *a, **k: release.wait(2.0) and [])
+    try:
+        started = time.monotonic()
+        assert get_lan_ip(dns_timeout=0.05) == '127.0.0.1'
+        assert time.monotonic() - started < 0.4
+    finally:
+        release.set()
+
+
 def test_probe_never_reports_loopback_or_link_local_as_lan(monkeypatch):
     class Loop:
         def __init__(self, *args): pass

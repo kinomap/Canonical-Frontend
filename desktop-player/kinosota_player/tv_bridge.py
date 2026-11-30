@@ -46,7 +46,24 @@ URL_RE = re.compile(r'^[A-Za-z][A-Za-z0-9+.\-]*://\S+$')
 KEY_RE = re.compile(r'^[A-Za-z0-9_\-]{6,40}$')
 
 
-def get_lan_ip():
+def _resolve_hostname_addrs(timeout=0.5):
+    resolve = socket.getaddrinfo
+    hostname = socket.gethostname()
+    found = []
+
+    def worker():
+        try:
+            found.extend(resolve(hostname, None, socket.AF_INET))
+        except OSError:
+            pass
+
+    thread = threading.Thread(target=worker, name='kinosota-lan-dns', daemon=True)
+    thread.start()
+    thread.join(timeout)
+    return list(found)
+
+
+def get_lan_ip(dns_timeout=0.5):
     """This PC's LAN IPv4. A UDP "connect" only selects the outgoing interface: no packet is sent."""
     for peer in (('10.254.254.254', 1), ('192.168.254.254', 1), ('172.31.254.254', 1)):
         probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -61,7 +78,7 @@ def get_lan_ip():
         finally:
             probe.close()
     try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+        for info in _resolve_hostname_addrs(dns_timeout):
             address = info[4][0]
             if not address.startswith(('127.', '0.', '169.254.')):
                 return address
@@ -177,6 +194,7 @@ class MediaRegistry:
 
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
+    block_on_close = False
     allow_reuse_address = sys.platform != 'win32'
     request_queue_size = 32
 
