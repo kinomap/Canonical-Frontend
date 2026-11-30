@@ -182,6 +182,7 @@ def test_main_closes_the_instance_on_quit_and_after_run(monkeypatch):
     monkeypatch.setattr(app_module, 'QApplication', FakeApp)
     monkeypatch.setattr(app_module, 'configure_high_dpi', lambda: None)
     monkeypatch.setattr(deeplink, 'Instance', Instance)
+    monkeypatch.setattr(deeplink, 'forward', lambda link, timeout=1500: False)  # No other player owns the socket (0.3.0: a bare launch raises it).
     monkeypatch.setattr(app_module, 'run', lambda application, instance, link: 0)
     monkeypatch.setattr(sys, 'argv', ['kinosota-player'])
     assert app_module.main() == 0
@@ -392,3 +393,22 @@ def test_set_cinema_replaces_a_still_backdrop_with_the_rebuilt_view():
     assert splash.cinema is second and splash.backdrop is second.view and not splash.film_mode
     splash.dismiss()
     second.shutdown()
+
+
+def test_bare_second_launch_raises_the_running_window_instead_of_opening_another(monkeypatch):
+    sent, started = [], []
+
+    class FakeApp:
+        def __init__(self, argv): pass
+        def setApplicationName(self, *_): pass
+        def setOrganizationName(self, *_): pass
+        def setDesktopFileName(self, *_): pass
+
+    monkeypatch.setattr(app_module, 'QApplication', FakeApp)
+    monkeypatch.setattr(app_module, 'configure_high_dpi', lambda: None)
+    monkeypatch.setattr(deeplink, 'forward', lambda link, timeout=1500: sent.append(link) or True)
+    monkeypatch.setattr(app_module, 'run', lambda application, instance, link: started.append(True) or 0)
+    monkeypatch.setattr(sys, 'argv', ['kinosota-player'])
+    assert app_module.main() == 0
+    assert sent == [deeplink.SHOW_COMMAND] and started == []
+    assert deeplink.parse_launch(deeplink.SHOW_COMMAND) is None  # Never mistaken for a website launch.

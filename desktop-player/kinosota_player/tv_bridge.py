@@ -1,0 +1,666 @@
+"""Local LAN HTTP bridge for legacy Smart TVs (Samsung Orsay and alike) inside KINOSOTA Player.
+
+Media Node (TLS 1.2/1.3) -> this PC (authorised session, httpx stream) -> plain HTTP in the home LAN -> TV.
+
+ZERO MEDIA ON VPS1/VPS2 stays intact: media bytes travel Media Node -> user's PC -> TV only. The bridge
+* listens only while the user switched it on (nothing is opened at import or in tests);
+* needs the short per-install key in every URL (``/tv/<key>/...``), any other request is a bare 404;
+* never lets the account token, a Media Node URL or a signed ticket reach the LAN: API answers are rewritten
+  so every media / image URL becomes ``/tv/<key>/media/<opaque id>``; the PC adds the session itself;
+* registers an upstream URL only when it is a public ``https://`` URL (no http, file, localhost, loopback,
+  link-local, RFC1918 ...);
+* streams in 64 KiB chunks, forwards ``Range`` and the node's 200/206, writes nothing to disk and drops the
+  upstream response the moment the TV disconnects or the bridge stops.
+"""
+import ipaddress, json, re, secrets, socket, threading, time
+from http.cookiejar import DefaultCookiePolicy
+from collections import OrderedDict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
+import httpx
+from . import __version__
+
+DEFAULT_PORT = 18470
+PORT_SCAN = 20
+CHUNK = 64 * 1024
+MEDIA_REGISTRY_LIMIT = 2000
+MAX_BODY = 1024 * 1024
+MAX_API_BYTES = 8 * 1024 * 1024
+TV_MAX_WIDTH, TV_MAX_HEIGHT = 1920, 1080
+PLAYBACK_GRACE = 120.0  # a playback session without traffic still counts as playing for this long
+ASSETS = Path(__file__).parent / 'assets' / 'tv_lite'
+ASSET_TYPES = {
+    'index.html': 'text/html; charset=utf-8', 'tv-lite.js': 'application/javascript; charset=utf-8',
+    'tv-lite.css': 'text/css; charset=utf-8', 'kinosota-icon.svg': 'image/svg+xml',
+}
+# The only API areas the TV portal needs. Everything else (auth, pairing, billing, admin ...) is not reachable.
+ALLOWED_API = ('movies', 'series', 'torrents', 'search', 'genres', 'playback', 'series_playback', 'cinema', 'ads', 'account/library', 'poster')
+# Without a signed-in player session these answer 401 right here and nothing is sent to the server.
+PROTECTED_API = ('playback', 'series_playback', 'account', 'ads', 'torrents/playback-ticket', 'torrents/sources')
+TV_POST_PATHS = ('playback/start', 'series_playback/start', 'torrents/playback-ticket')
+SECRET_KEYS = {'access_token', 'refresh_token', 'password'}
+RANGE_RE = re.compile(r'^bytes=\d*-\d*(,\d*-\d*){0,4}$')
+HOST_RE = re.compile(r'^[A-Za-z0-9.\-]{1,253}(:\d{1,5})?$|^\[[0-9A-Fa-f:]{2,45}\](:\d{1,5})?$')
+URL_RE = re.compile(r'^[A-Za-z][A-Za-z0-9+.\-]*://\S+$')
+KEY_RE = re.compile(r'^[A-Za-z0-9_\-]{6,40}$')
+
+
+def get_lan_ip():
+    """This PC's LAN IPv4. A UDP "connect" only selects the outgoing interface: no packet is sent."""
+    for peer in (('10.254.254.254', 1), ('192.168.254.254', 1), ('172.31.254.254', 1)):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.settimeout(0.2)
+            probe.connect(peer)
+            address = probe.getsockname()[0]
+            if address and not address.startswith(('127.', '0.', '169.254.')):
+                return address
+        except OSError:
+            pass
+        finally:
+            probe.close()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            address = info[4][0]
+            if not address.startswith(('127.', '0.', '169.254.')):
+                return address
+    except OSError:
+        pass
+    return '127.0.0.1'
+
+
+def _public_address(address):
+    try:
+        ip = ipaddress.ip_address(address.split('%')[0])
+    except ValueError:
+        return False
+    if getattr(ip, 'ipv4_mapped', None):
+        ip = ip.ipv4_mapped
+    return ip.is_global and not (ip.is_multicast or ip.is_unspecified)
+
+
+class UpstreamPolicy:
+    """SSRF filter for every URL the bridge may fetch on behalf of the TV."""
+
+    def __init__(self, resolver=None, ttl=300.0, clock=time.monotonic):
+        self.resolver = resolver or self._resolve
+        self.ttl = ttl
+        self.clock = clock
+        self.cache = {}
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def _resolve(host):
+        return [info[4][0] for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)]
+
+    def allowed(self, url):
+        if not isinstance(url, str) or not url or len(url) > 4096 or any(ord(c) <= 32 or ord(c) == 127 for c in url):
+            return False
+        try:
+            parts = urlsplit(url)
+            port = parts.port
+        except ValueError:
+            return False
+        if parts.scheme != 'https' or parts.username is not None or parts.password is not None or parts.fragment:
+            return False
+        host = (parts.hostname or '').lower().rstrip('.')
+        if not host or port == 0:
+            return False
+        try:
+            ipaddress.ip_address(host)
+            return _public_address(host)  # a literal address must itself be public
+        except ValueError:
+            pass
+        if host == 'localhost' or '.' not in host or host.endswith(('.localhost', '.local', '.internal', '.lan', '.home', '.localdomain')):
+            return False
+        return self._host_is_public(host)
+
+    def _host_is_public(self, host):
+        now = self.clock()
+        with self.lock:
+            cached = self.cache.get(host)
+            if cached and now - cached[0] < self.ttl:
+                return cached[1]
+        try:
+            addresses = list(self.resolver(host))
+            verdict = all(_public_address(a) for a in addresses) if addresses else True
+        except OSError:
+            verdict = True  # unresolvable now: the connection itself will fail, nothing internal is reachable
+        with self.lock:
+            self.cache[host] = (now, verdict)
+        return verdict
+
+
+class MediaRegistry:
+    """In-memory ``opaque id -> upstream url`` map (LRU, one id per url)."""
+
+    def __init__(self, policy, limit=MEDIA_REGISTRY_LIMIT):
+        self.policy = policy
+        self.limit = limit
+        self.by_id = OrderedDict()
+        self.by_url = {}
+        self.lock = threading.Lock()
+
+    def register(self, url):
+        """The opaque id, or None when the URL is not a public https URL."""
+        if not self.policy.allowed(url):
+            return None
+        with self.lock:
+            known = self.by_url.get(url)
+            if known:
+                self.by_id.move_to_end(known)
+                return known
+            media_id = secrets.token_urlsafe(12)
+            self.by_id[media_id] = url
+            self.by_url[url] = media_id
+            while len(self.by_id) > self.limit:
+                old_id, old_url = self.by_id.popitem(last=False)
+                self.by_url.pop(old_url, None)
+            return media_id
+
+    def lookup(self, media_id):
+        with self.lock:
+            url = self.by_id.get(media_id)
+            if url:
+                self.by_id.move_to_end(media_id)
+            return url
+
+    def clear(self):
+        with self.lock:
+            self.by_id.clear()
+            self.by_url.clear()
+
+    def __len__(self):
+        return len(self.by_id)
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 32
+
+
+class TvBridge:
+    """Owns the HTTP server, the key, the media registry and the activity counters."""
+
+    def __init__(self, api, store=None, transport=None, resolver=None, clock=time.monotonic):
+        self.api = api
+        self.store = store
+        self.transport = transport
+        self.clock = clock
+        self.policy = UpstreamPolicy(resolver=resolver)
+        self.registry = MediaRegistry(self.policy)
+        self.server = None
+        self.thread = None
+        self.port = 0
+        self._key = ''
+        self._lock = threading.RLock()
+        self._streams = set()
+        self._requests = 0
+        self._playback_until = 0.0
+        self._http = None
+
+    # ----- settings -----
+    def _load(self, name, default=''):
+        if self.store is not None:
+            try:
+                value = self.store.get_value(name, default)
+                return default if value is None else str(value)
+            except Exception:
+                return default
+        return default
+
+    def _save(self, name, value):
+        if self.store is not None:
+            try:
+                self.store.set_value(name, value)
+            except Exception:
+                pass
+
+    @property
+    def key(self):
+        with self._lock:
+            if not self._key:
+                stored = self._load('tv_bridge_key')
+                self._key = stored if KEY_RE.match(stored or '') else self._new_key()
+                if self._key != stored:
+                    self._save('tv_bridge_key', self._key)
+            return self._key
+
+    @staticmethod
+    def _new_key():
+        return secrets.token_urlsafe(9)  # 12 URL-safe characters
+
+    def reset_key(self):
+        """New key; transfers made under the old one are cut and the old media ids are forgotten."""
+        with self._lock:
+            self._key = self._new_key()
+            self._save('tv_bridge_key', self._key)
+        self.drop_streams()
+        self.registry.clear()
+        with self._lock:
+            self._playback_until = 0.0
+        return self._key
+
+    def preferred_port(self):
+        try:
+            value = int(self._load('tv_bridge_port', str(DEFAULT_PORT)))
+        except ValueError:
+            value = DEFAULT_PORT
+        return value if 1024 <= value <= 65535 else DEFAULT_PORT
+
+    # ----- lifecycle -----
+    @property
+    def running(self):
+        return self.server is not None
+
+    def start(self):
+        with self._lock:
+            if self.server is not None:
+                return self.port
+            self.key  # noqa: B018  (create and persist the key before the first request)
+            preferred = self.preferred_port()
+            candidates = [preferred + i for i in range(PORT_SCAN) if preferred + i <= 65535] + [0]
+            last_error = None
+            for port in candidates:
+                try:
+                    server = _Server(('0.0.0.0', port), _make_handler(self))
+                except OSError as error:
+                    last_error = error
+                    continue
+                self.server = server
+                self.port = server.server_address[1]
+                break
+            else:
+                raise last_error or OSError('No free port for the TV bridge')
+            kwargs = {'follow_redirects': False, 'timeout': httpx.Timeout(30.0, connect=10.0), 'headers': {'User-Agent': 'KINOSOTA-Player/' + __version__}}
+            self._http = httpx.Client(transport=self.transport, **kwargs)
+            self._http.cookies.jar.set_policy(DefaultCookiePolicy(allowed_domains=[]))  # no cookie jar: nothing is replayed between TV requests
+            self._save('tv_bridge_port', self.port)
+            self.thread = threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.2}, name='kinosota-tv-bridge', daemon=True)
+            self.thread.start()
+            return self.port
+
+    def stop(self):
+        with self._lock:
+            server, thread, http = self.server, self.thread, self._http
+            self.server = self.thread = self._http = None
+            self._playback_until = 0.0
+        self.drop_streams()
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        if thread is not None:
+            thread.join(timeout=3)
+        if http is not None:
+            http.close()
+        self.registry.clear()
+
+    # ----- activity -----
+    def _open_stream(self, response):
+        with self._lock:
+            self._streams.add(response)
+
+    def _close_stream(self, response):
+        with self._lock:
+            self._streams.discard(response)
+        try:
+            response.close()
+        except Exception:
+            pass
+
+    def drop_streams(self):
+        """Cancel every running media transfer (sign-out, key reset, stop)."""
+        with self._lock:
+            streams = list(self._streams)
+        for response in streams:
+            self._close_stream(response)
+
+    def touch_playback(self):
+        with self._lock:
+            self._playback_until = self.clock() + PLAYBACK_GRACE
+
+    def end_playback(self):
+        with self._lock:
+            self._playback_until = 0.0
+
+    @property
+    def active_connections(self):
+        with self._lock:
+            return len(self._streams)
+
+    @property
+    def playing(self):
+        """True only while a TV transfer is open or a playback session is fresh (never merely because the bridge is on)."""
+        with self._lock:
+            return self.server is not None and (bool(self._streams) or self.clock() < self._playback_until)
+
+    @property
+    def authenticated(self):
+        return bool(getattr(self.api, 'token', ''))
+
+    def start_parameter(self, host=None):
+        host = host or '%s:%s' % (get_lan_ip(), self.port or self.preferred_port())
+        return 'http://%s/tv/%s/start.json' % (host, self.key)
+
+
+# ----- JSON rewriting: nothing upstream-specific may reach the TV -----
+def rewrite_payload(value, bridge):
+    base = '/tv/%s/media/' % bridge.key
+    origin = str(getattr(bridge.api, 'origin', '') or '').rstrip('/')
+
+    def convert(text):
+        if URL_RE.match(text):  # any scheme: an unregistrable URL (http, file, loopback ...) is blanked, never passed on
+            media_id = bridge.registry.register(text)
+            return base + media_id if media_id else ''
+        if text.startswith(('/media/', '/api/v1/poster/')) and origin:
+            media_id = bridge.registry.register(origin + text)
+            return base + media_id if media_id else ''
+        return text
+
+    def walk(node):
+        if isinstance(node, str):
+            return convert(node)
+        if isinstance(node, list):
+            return [walk(item) for item in node]
+        if isinstance(node, dict):
+            return {key: walk(item) for key, item in node.items() if key not in SECRET_KEYS}
+        return node
+
+    return walk(value)
+
+
+def _clean_api_path(raw):
+    """``movies/1?x=1`` -> (path, query) or None for anything outside the allow-list."""
+    parts = urlsplit(raw)
+    if parts.scheme or parts.netloc:
+        return None
+    path = parts.path.strip('/')
+    if not path or len(path) > 300 or '\\' in path or '%' in path or any(seg in ('', '.', '..') for seg in path.split('/')):
+        return None
+    if not any(path == area or path.startswith(area + '/') for area in ALLOWED_API):
+        return None
+    return path, parts.query
+
+
+def _protected(path):
+    return any(path == area or path.startswith(area + '/') for area in PROTECTED_API)
+
+
+def _body_chunks(response):
+    """64 KiB pieces of the node answer, straight off the wire (a transport that already buffered it is sliced)."""
+    if response.is_stream_consumed:
+        data = response.content
+        for start in range(0, len(data), CHUNK):
+            yield data[start:start + CHUNK]
+        return
+    yield from response.iter_raw(CHUNK)
+
+
+def _make_handler(bridge):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+        timeout = 600  # idle keep-alive connections are dropped; a paused TV that keeps its socket is fine
+        server_version = 'KINOSOTA-TV-Bridge'
+        sys_version = ''
+
+        def log_message(self, *args):  # URLs carry the key and signed tickets: never logged
+            pass
+
+        # ----- plumbing -----
+        def _send(self, status, body=b'', content_type='application/json; charset=utf-8', headers=None):
+            if isinstance(body, (dict, list)):
+                body = json.dumps(body, ensure_ascii=False).encode('utf-8')
+            self.send_response(status)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
+            self.end_headers()
+            if self.command != 'HEAD':
+                self.wfile.write(body)
+
+        def _not_found(self):
+            self._send(404, b'', 'text/plain; charset=utf-8')
+
+        def _client_ok(self):
+            try:
+                ip = ipaddress.ip_address(self.client_address[0].split('%')[0])
+                if getattr(ip, 'ipv4_mapped', None):
+                    ip = ip.ipv4_mapped
+                return ip.is_private or ip.is_loopback or ip.is_link_local
+            except ValueError:
+                return False
+
+        def _base_host(self):
+            host = (self.headers.get('Host') or '').strip()
+            if HOST_RE.match(host):
+                return host
+            return '%s:%s' % (get_lan_ip(), bridge.port)
+
+        def _route(self):
+            """(rest of the path, query) under a correct key, else None."""
+            if not self._client_ok():
+                return None
+            parts = urlsplit(self.path)
+            segments = parts.path.split('/', 3)  # ['', 'tv', key, rest]
+            if len(segments) < 3 or segments[1] != 'tv' or not secrets.compare_digest(segments[2].encode('utf-8'), bridge.key.encode('utf-8')):
+                return None
+            return (segments[3] if len(segments) > 3 else ''), parts.query
+
+        def _body(self):
+            try:
+                length = int(self.headers.get('Content-Length') or 0)
+            except ValueError:
+                return None
+            if length < 0 or length > MAX_BODY:
+                return None
+            return self.rfile.read(length) if length else b''
+
+        # ----- verbs -----
+        def do_HEAD(self):
+            self._dispatch()
+
+        def do_GET(self):
+            self._dispatch()
+
+        def do_POST(self):
+            self._dispatch()
+
+        def do_PUT(self):
+            self._dispatch()
+
+        def do_DELETE(self):
+            self._dispatch()
+
+        def do_OPTIONS(self):
+            route = self._route()
+            if route is None:
+                return self._not_found()
+            self._send(204, b'', 'text/plain; charset=utf-8', {'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type'})
+
+        def _dispatch(self):
+            try:
+                route = self._route()
+                if route is None:
+                    return self._not_found()
+                rest, query = route
+                bridge._requests += 1
+                if rest == 'start.json' and self.command in ('GET', 'HEAD'):
+                    return self._start_json()
+                if rest == 'content.json' and self.command in ('GET', 'HEAD'):
+                    return self._content_json()
+                if rest == 'lite' or rest.startswith('lite/'):
+                    return self._lite(rest[4:].lstrip('/'))
+                if rest.startswith('api/v1/'):
+                    return self._api(rest[len('api/v1/'):], query)
+                if rest.startswith('media/') and self.command in ('GET', 'HEAD'):
+                    return self._media(rest[len('media/'):])
+                self._not_found()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+            except Exception:
+                self.close_connection = True
+                try:
+                    self._send(500, {'detail': 'bridge error'})
+                except OSError:
+                    pass
+
+        # ----- MSX documents -----
+        def _msx_headers(self):
+            return {'Access-Control-Allow-Origin': '*'}
+
+        def _start_json(self):
+            host = self._base_host()
+            self._send(200, {'name': 'KINOSOTA', 'version': '1.0.0', 'parameter': 'content:http://%s/tv/%s/content.json' % (host, bridge.key)}, headers=self._msx_headers())
+
+        def _content_json(self):
+            host = self._base_host()
+            lite = 'http://%s/tv/%s/lite/' % (host, bridge.key)
+            self._send(200, {
+                'name': 'KINOSOTA', 'version': '1.0.0', 'cache': False, 'type': 'pages', 'headline': 'KINOSOTA',
+                'pages': [{'items': [
+                    {'id': 'open-kinosota-tv', 'type': 'button', 'layout': '0,0,12,1', 'focus': True,
+                     'label': 'ВОЙТИ В KINOSOTA TV', 'action': '[settings:validate_links:0|link:%s]' % lite},
+                    {'id': 'open-kinosota-tv-debug', 'type': 'button', 'layout': '0,1,12,1',
+                     'label': 'Диагностика (debug)', 'action': '[settings:validate_links:0|link:%s?debug=1]' % lite},
+                ]}],
+            }, headers=self._msx_headers())
+
+        # ----- packaged tv-lite -----
+        def _lite(self, name):
+            if self.command not in ('GET', 'HEAD'):
+                return self._not_found()
+            name = name or 'index.html'
+            if name == 'bridge-config.js':
+                config = {'basePath': '/tv/%s' % bridge.key, 'apiBase': '/tv/%s/api/v1' % bridge.key, 'authenticated': bridge.authenticated}
+                body = ('window.KINOSOTA_TV_BRIDGE = %s;\n' % json.dumps(config)).encode('utf-8')
+                return self._send(200, body, 'application/javascript; charset=utf-8')
+            if name not in ASSET_TYPES:
+                return self._not_found()
+            try:
+                body = (ASSETS / name).read_bytes()
+            except OSError:
+                return self._not_found()
+            self._send(200, body, ASSET_TYPES[name])
+
+        # ----- API proxy -----
+        def _api(self, raw_path, query):
+            cleaned = _clean_api_path(raw_path + ('?' + query if query else ''))
+            if cleaned is None:
+                return self._not_found()
+            path, query = cleaned
+            token = getattr(bridge.api, 'token', '') or ''
+            if _protected(path) and not token:
+                return self._send(401, {'detail': 'Sign in to KINOSOTA Player on the PC'})
+            body = None
+            if self.command in ('POST', 'PUT'):
+                raw = self._body()
+                if raw is None:
+                    return self._send(413, {'detail': 'too large'})
+                body = raw
+                if self.command == 'POST' and path in TV_POST_PATHS:
+                    body = self._tv_body(raw)
+            if self.command == 'GET' and re.fullmatch(r'movies/[^/]+', path):
+                items = dict(parse_qsl(query, keep_blank_values=True))
+                items['tv'] = '1'
+                items['max_width'] = str(TV_MAX_WIDTH)
+                items['max_height'] = str(TV_MAX_HEIGHT)
+                query = urlencode(items)
+            headers = {'Accept': 'application/json'}
+            if body is not None and body != b'':
+                headers['Content-Type'] = 'application/json'
+            if token:
+                headers['Authorization'] = 'Bearer ' + token  # added here, on the PC; never taken from the TV, never sent back
+            origin = str(bridge.api.origin).rstrip('/')
+            url = origin + '/api/v1/' + quote(path, safe='/-_.~') + ('?' + query if query else '')
+            http = bridge._http
+            if http is None:
+                return self._send(503, {'detail': 'bridge stopped'})
+            try:
+                reply = http.request(self.command, url, content=body if body else None, headers=headers)
+            except httpx.HTTPError:
+                return self._send(502, {'detail': 'upstream unavailable'})
+            if path in ('playback/start', 'series_playback/start', 'playback/heartbeat') and reply.is_success:
+                bridge.touch_playback()
+            elif path == 'playback/stop':
+                bridge.end_playback()
+            content = reply.content[:MAX_API_BYTES]
+            kind = reply.headers.get('content-type', '')
+            if 'json' in kind.lower():
+                try:
+                    data = rewrite_payload(json.loads(content.decode('utf-8')), bridge)
+                except ValueError:
+                    return self._send(502, {'detail': 'bad upstream answer'})
+                return self._send(reply.status_code, data)
+            if kind.lower().startswith('image/'):
+                return self._send(reply.status_code, content, kind.split(';')[0].strip().lower())
+            self._send(reply.status_code, b'', 'text/plain; charset=utf-8')
+
+        @staticmethod
+        def _tv_body(raw):
+            try:
+                data = json.loads(raw.decode('utf-8')) if raw else {}
+            except ValueError:
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            data['tv'] = True
+            for name, ceiling in (('max_width', TV_MAX_WIDTH), ('max_height', TV_MAX_HEIGHT)):
+                value = data.get(name)
+                data[name] = min(value, ceiling) if isinstance(value, int) and not isinstance(value, bool) and value > 0 else ceiling
+            return json.dumps(data).encode('utf-8')
+
+        # ----- media pipe -----
+        def _media(self, media_id):
+            url = bridge.registry.lookup(media_id) if re.fullmatch(r'[A-Za-z0-9_\-]{8,40}', media_id) else None
+            http = bridge._http
+            if not url or http is None:
+                return self._not_found()
+            headers = {'Accept-Encoding': 'identity'}
+            wanted = self.headers.get('Range')
+            if wanted:
+                if not RANGE_RE.match(wanted.strip()):
+                    return self._send(416, b'', 'text/plain; charset=utf-8')
+                headers['Range'] = wanted.strip()
+            for name in ('If-Range', 'If-None-Match', 'If-Modified-Since'):
+                value = self.headers.get(name)
+                if value and len(value) < 200:
+                    headers[name] = value
+            try:
+                request = http.build_request(self.command, url, headers=headers)
+                response = http.send(request, stream=True)
+            except httpx.HTTPError:
+                return self._send(502, b'', 'text/plain; charset=utf-8')
+            bridge._open_stream(response)
+            try:
+                status = response.status_code
+                if 300 <= status < 400:
+                    return self._send(502, b'', 'text/plain; charset=utf-8')  # a redirect is never followed
+                self.send_response(status)
+                for name in ('Content-Type', 'Content-Length', 'Content-Range', 'Accept-Ranges', 'ETag', 'Last-Modified'):
+                    value = response.headers.get(name)
+                    if value:
+                        self.send_header(name, value)
+                self.send_header('Cache-Control', 'no-store')
+                if 'content-length' not in response.headers:
+                    self.send_header('Connection', 'close')
+                    self.close_connection = True
+                self.end_headers()
+                if self.command == 'HEAD':
+                    return
+                bridge.touch_playback()
+                for chunk in _body_chunks(response):
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                self.close_connection = True  # the TV went away: the finally below cancels the node transfer
+            except (httpx.HTTPError, httpx.StreamError):
+                self.close_connection = True
+            finally:
+                bridge._close_stream(response)
+
+    return Handler

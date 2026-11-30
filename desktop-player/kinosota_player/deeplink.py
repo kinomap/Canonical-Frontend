@@ -15,6 +15,8 @@ from PySide6.QtCore import QEvent, QObject, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 SCHEME = 'kinosota'
+# A second launch without a link asks the running instance to show its (possibly tray-hidden) window.
+SHOW_COMMAND = 'kinosota://show'
 MAX_LINK = 200
 _UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 
