@@ -566,7 +566,7 @@ defineExpose({ startPlayback, playInBrowser })
 .launch-wait__dot{width:12px;height:12px;border-radius:50%;border:2px solid rgba(255,255,255,.35);border-top-color:#fff;animation:launch-wait-spin .9s linear infinite}
 @keyframes launch-wait-spin{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){.launch-overlay,.launch-overlay.is-hidden{transition:none}.launch-wait__dot{animation:none}}
-.stop-btn{z-index:3;position:absolute;top:12px;right:12px;background:rgba(0,0,0,.7);color:#fff;border:1px solid rgba(255,255,255,.3);border-radius:8px;padding:6px 12px;min-height:36px;cursor:pointer;font-size:13px}
+.stop-btn{z-index:32;position:absolute;top:12px;right:12px;background:rgba(0,0,0,.7);color:#fff;border:1px solid rgba(255,255,255,.3);border-radius:8px;padding:6px 12px;min-height:36px;cursor:pointer;font-size:13px}
 .sound-btn{z-index:3;position:absolute;top:12px;left:12px;background:rgba(0,0,0,.7);color:#fff;border:1px solid rgba(255,255,255,.3);border-radius:8px;padding:6px 12px;min-height:36px;cursor:pointer;font-size:13px}
 .stop-btn:focus-visible,.sound-btn:focus-visible{outline:2px solid #fff;outline-offset:2px}
 .voice-banner{display:flex;align-items:center;justify-content:space-between;gap:12px 16px;flex-wrap:wrap;padding:12px 16px;border-top:1px solid #313131;background:#10141c;color:#e8ecf4}

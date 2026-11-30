@@ -204,6 +204,8 @@ describe('player proportions, launch screen and closing the codec notice',()=>{
   expect(rule('.launch-overlay.is-hidden')).not.toContain('filter')
   expect(playerSource).not.toContain('.launch-overlay.is-handoff')
   expect(playerSource).not.toContain('launch-caption')
+  // Keep ✕ Закрыть плеер clickable above .launch-overlay (z-index:31) during intro.
+  expect(Number(rule('.stop-btn').match(/z-index:(\d+)/)?.[1])).toBeGreaterThan(Number(rule('.launch-overlay').match(/z-index:(\d+)/)?.[1]))
  })
  it('shows the intro (and no caption) in the same box until the stream plays, then fades it out',async()=>{
   let issue!:(value:unknown)=>void
