@@ -1,0 +1,1145 @@
+"""Local LAN TV bridge: MSX documents, packaged tv-lite, key, URL rewriting / SSRF, Range pipe, tray, sleep lock."""
+import http.client, json, os, re, shutil, socket, struct, subprocess, threading, time
+from pathlib import Path
+import httpx
+import pytest
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+from kinosota_player import tv_bridge as bridge_module
+from kinosota_player.power import ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SleepInhibitor
+from kinosota_player.tv_bridge import ASSETS, MediaRegistry, TvBridge, UpstreamPolicy, get_lan_ip, rewrite_payload
+
+NODE = 'https://tg-node-1.scenrix.com'
+PUBLIC = ['93.184.216.34']
+
+
+class Store:
+    def __init__(self, **values):
+        self.values = dict(values)
+
+    def get_value(self, key, default=''):
+        return self.values.get(key, default)
+
+    def set_value(self, key, value):
+        self.values[key] = str(value)
+
+
+class FakeApi:
+    origin = 'https://watch.scenrix.com'
+
+    def __init__(self, token=''):
+        self.token = token
+
+
+class Upstream:
+    """httpx.MockTransport handler that records every request the bridge makes."""
+
+    def __init__(self):
+        self.requests = []
+        self.routes = []
+
+    def __call__(self, request):
+        self.requests.append(request)
+        for matcher, answer in self.routes:
+            if matcher(request):
+                return answer(request) if callable(answer) else answer
+        return httpx.Response(404, json={'detail': 'no route'})
+
+
+@pytest.fixture
+def rig():
+    made = []
+
+    def make(token='', store=None, upstream=None):
+        up = upstream or Upstream()
+        bridge = TvBridge(FakeApi(token), store if store is not None else Store(), transport=httpx.MockTransport(up), resolver=lambda host: PUBLIC)
+        made.append(bridge)
+        return bridge, up
+
+    yield make
+    for bridge in made:
+        bridge.stop()
+
+
+def call(bridge, method, path, body=None, headers=None, host=None):
+    conn = http.client.HTTPConnection('127.0.0.1', bridge.port, timeout=10)
+    sent = dict(headers or {})
+    if host:
+        sent['Host'] = host
+    if body is not None and not isinstance(body, (bytes, str)):
+        body = json.dumps(body)
+        sent.setdefault('Content-Type', 'application/json')
+    conn.request(method, path, body=body, headers=sent)
+    reply = conn.getresponse()
+    data = reply.read()
+    result = (reply.status, {k.lower(): v for k, v in reply.getheaders()}, data)
+    conn.close()
+    return result
+
+
+def as_json(result):
+    return json.loads(result[2].decode('utf-8'))
+
+
+# ---------------- lifecycle / key ----------------
+def test_nothing_listens_until_the_viewer_turns_the_bridge_on(rig):
+    bridge, _ = rig()
+    assert not bridge.running and bridge.server is None and bridge.port == 0
+    assert not bridge.playing and bridge.active_connections == 0
+    bridge.start()
+    assert bridge.running and bridge.port > 0
+    bridge.stop()
+    assert not bridge.running
+    with pytest.raises(OSError):
+        socket.create_connection(('127.0.0.1', bridge.port or 1), timeout=0.5)
+
+
+def test_key_is_12_url_safe_chars_persisted_and_port_saved(rig):
+    store = Store()
+    bridge, _ = rig(store=store)
+    assert re.fullmatch(r'[A-Za-z0-9_\-]{12}', bridge.key)
+    assert store.values['tv_bridge_key'] == bridge.key
+    bridge.start()
+    assert store.values['tv_bridge_port'] == str(bridge.port)
+    again, _ = rig(store=store)
+    assert again.key == bridge.key  # survives restarts
+
+
+def test_busy_preferred_port_moves_to_a_free_one_and_is_saved(rig):
+    blocker = socket.socket()
+    blocker.bind(('0.0.0.0', 0))
+    blocker.listen(1)
+    busy = blocker.getsockname()[1]
+    try:
+        store = Store(tv_bridge_port=str(busy))
+        bridge, _ = rig(store=store)
+        bridge.start()
+        assert bridge.port != busy and store.values['tv_bridge_port'] == str(bridge.port)
+    finally:
+        blocker.close()
+
+
+def test_wrong_or_missing_key_gets_a_bare_404(rig):
+    bridge, _ = rig('tok')
+    bridge.start()
+    k = bridge.key
+    for path in ('/', '/tv', '/tv/', '/tv/wrong/start.json', '/tv/%s' % k[:-1], '/tv/%sX/start.json' % k, '/start.json', '/tv//start.json',
+                 '/tv/wrong/api/v1/movies', '/tv/wrong/media/abcdefghijkl', '/tv/wrong/lite/', '/%s/start.json' % k):
+        status, headers, body = call(bridge, 'GET', path)
+        assert status == 404 and body == b'', path
+    assert call(bridge, 'GET', '/tv/%s/start.json' % k)[0] == 200
+
+
+def test_reset_key_invalidates_the_old_url_and_forgets_media_ids(rig):
+    bridge, up = rig('tok')
+    bridge.start()
+    old = bridge.key
+    media_id = bridge.registry.register(NODE + '/stream/a?token=t')
+    assert call(bridge, 'GET', '/tv/%s/start.json' % old)[0] == 200
+    new = bridge.reset_key()
+    assert new != old and re.fullmatch(r'[A-Za-z0-9_\-]{12}', new)
+    assert call(bridge, 'GET', '/tv/%s/start.json' % old)[0] == 404
+    assert call(bridge, 'GET', '/tv/%s/start.json' % new)[0] == 200
+    assert bridge.registry.lookup(media_id) is None and len(bridge.registry) == 0
+    assert bridge._load('tv_bridge_key') == new
+
+
+# ---------------- MSX documents and packaged tv-lite ----------------
+def test_start_and_content_json_follow_the_request_host(rig):
+    bridge, _ = rig()
+    bridge.start()
+    k = bridge.key
+    status, headers, body = call(bridge, 'GET', '/tv/%s/start.json' % k, host='192.168.1.50:%d' % bridge.port)
+    start = json.loads(body)
+    assert status == 200 and headers['access-control-allow-origin'] == '*'
+    assert start == {'name': 'KINOSOTA', 'version': '1.0.0', 'parameter': 'content:http://192.168.1.50:%d/tv/%s/content.json' % (bridge.port, k)}
+    content = as_json(call(bridge, 'GET', '/tv/%s/content.json' % k, host='192.168.1.50:%d' % bridge.port))
+    buttons = content['pages'][0]['items']
+    assert buttons[0]['label'] == 'ВОЙТИ В KINOSOTA TV' and buttons[0]['focus'] is True
+    assert buttons[0]['action'] == '[settings:validate_links:0|link:http://192.168.1.50:%d/tv/%s/lite/]' % (bridge.port, k)
+    assert buttons[1]['action'].endswith('/lite/?debug=1]')
+    # A forged Host falls back to the real LAN address instead of being reflected.
+    forged = json.loads(call(bridge, 'GET', '/tv/%s/start.json' % k, host='evil.example/<x>')[2])
+    assert 'evil' not in forged['parameter']
+    assert call(bridge, 'OPTIONS', '/tv/%s/start.json' % k)[0] == 204
+
+
+def test_packaged_tv_lite_is_served_with_bridge_configuration(rig):
+    bridge, _ = rig()
+    bridge.start()
+    k = bridge.key
+    for name in ('', 'index.html', 'tv-lite.js', 'tv-lite.css', 'kinosota-icon.svg'):
+        status, headers, body = call(bridge, 'GET', '/tv/%s/lite/%s' % (k, name))
+        assert status == 200 and body, name
+    assert call(bridge, 'GET', '/tv/%s/lite' % k)[0] == 200
+    page = call(bridge, 'GET', '/tv/%s/lite/' % k)[2].decode('utf-8')
+    assert 'bridge-config.js' in page and 'href="tv-lite.css' in page and 'src="tv-lite.js' in page
+    assert '"/assets/' not in page and '"/brand/' not in page and 'favicon.ico' not in page  # nothing depends on the public site
+    assert call(bridge, 'GET', '/tv/%s/lite/tv-lite.js' % k)[2] == (ASSETS / 'tv-lite.js').read_bytes()
+    config = call(bridge, 'GET', '/tv/%s/lite/bridge-config.js' % k)[2].decode('utf-8')
+    assert config.startswith('window.KINOSOTA_TV_BRIDGE = ')
+    data = json.loads(config[len('window.KINOSOTA_TV_BRIDGE = '):].rstrip(';\n'))
+    assert data == {'basePath': '/tv/%s' % k, 'apiBase': '/tv/%s/api/v1' % k, 'authenticated': False}
+    bridge.api.token = 'tok'
+    assert '"authenticated": true' in call(bridge, 'GET', '/tv/%s/lite/bridge-config.js' % k)[2].decode('utf-8')
+    assert 'tok' not in call(bridge, 'GET', '/tv/%s/lite/bridge-config.js' % k)[2].decode('utf-8').replace('authenticated', '')
+    for name in ('../../app.py', '%2e%2e/app.py', 'secret.txt', 'tv-lite.js/../app.py', '..%2fapp.py'):
+        assert call(bridge, 'GET', '/tv/%s/lite/%s' % (k, name))[0] == 404, name
+
+
+def test_tv_lite_package_files_exist_and_are_declared_for_packaging():
+    for name in ('index.html', 'tv-lite.js', 'tv-lite.css', 'kinosota-icon.svg'):
+        assert (ASSETS / name).is_file()
+    assert (ASSETS / 'tv-lite.js').read_text(encoding='utf-8').count('\n') > 5000
+    assert '"assets/tv_lite/*"' in (Path(__file__).parents[1] / 'pyproject.toml').read_text(encoding='utf-8')
+
+
+def _strip_js_comments(source):
+    out, i, n, quote = [], 0, len(source), ''
+    while i < n:
+        c = source[i]
+        if quote:
+            out.append(c)
+            if c == '\\':
+                out.append(source[i + 1])
+                i += 1
+            elif c == quote:
+                quote = ''
+        elif c in '"\'':
+            quote = c
+            out.append(c)
+        elif source.startswith('/*', i):
+            i = source.index('*/', i + 2) + 1
+        elif source.startswith('//', i) and not source[max(0, i - 1)] in ':\\' and (i == 0 or source[i - 1] in ' \t\n;{}(),'):
+            while i < n and source[i] != '\n':
+                i += 1
+            continue
+        else:
+            out.append(c)
+        i += 1
+    return ''.join(out)
+
+
+def test_tv_lite_stays_strict_es5_and_bridge_aware():
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    code = _strip_js_comments(source)
+    for pattern, what in ((r'=>', 'arrow'), (r'\blet\s+[A-Za-z_$]', 'let'), (r'\bconst\s+[A-Za-z_$]', 'const'), (r'`', 'template'),
+                          (r'\bclass\s+[A-Za-z_$]+\s*[{]', 'class'), (r'\basync\s+function', 'async'), (r'\bawait\s', 'await'), (r'\.\.\.[A-Za-z_$]', 'spread')):
+        assert not re.search(pattern, code), what
+    assert 'KINOSOTA_TV_BRIDGE' in source and "if (BRIDGE) return BRIDGE.authenticated ? BRIDGE_TOKEN : null;" in source
+    assert "if (token && !BRIDGE) xhr.setRequestHeader('Authorization'" in source  # the fake marker never becomes a header
+    assert "API_BASE + '/poster/'" in source and 'isBridgeMediaUrl' in source
+    node = shutil.which('node')
+    if node:
+        result = subprocess.run([node, '-e', "new Function(require('fs').readFileSync(process.argv[1],'utf8'))", str(ASSETS / 'tv-lite.js')], capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+@pytest.mark.parametrize('authenticated', ['0', '1'])
+def test_tv_lite_boots_in_a_fake_tv_runtime_and_talks_only_to_the_bridge(authenticated):
+    """Run the real packaged script (Orsay-like UA, bridge config): every request goes under the bridge key, no Authorization."""
+    fixture = Path(__file__).parent / 'fixtures' / 'tv_lite_runtime.js'
+    result = subprocess.run([shutil.which('node'), str(fixture), str(ASSETS / 'tv-lite.js'), authenticated], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout.strip().splitlines()[-1])
+    assert report['bootError'] == '' and report['api'] is True
+    assert report['requests'], 'the portal must load its shelves through the bridge'
+    assert {r['url'].split('?')[0] for r in report['requests']} >= {'/tv/KEY/api/v1/movies/home'}
+    for r in report['requests']:
+        assert r['url'].startswith('/tv/KEY/api/v1/'), r
+        assert r['auth'] is None, r  # neither the fake bridge marker nor any bearer token
+    assert report['storageKeys'] == []  # no token is ever stored on the TV
+    # The intro config stays in this page only: the stale cache of a previous run is never read, nothing is written.
+    assert report['introAnswered'] is True and report['introReads'] == 0 and report['introWrites'] == 0
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_fake_tv_runtime_control_run_without_bridge_does_use_the_intro_cache():
+    """Guards the check above against passing vacuously: outside the bridge the same page reads and writes the cache."""
+    fixture = Path(__file__).parent / 'fixtures' / 'tv_lite_runtime.js'
+    result = subprocess.run([shutil.which('node'), str(fixture), str(ASSETS / 'tv-lite.js'), '0', 'nobridge'], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout.strip().splitlines()[-1])
+    assert report['bootError'] == '' and report['introAnswered'] is True
+    assert report['introReads'] >= 1 and report['introWrites'] >= 1
+
+
+# ---------------- API proxy ----------------
+def test_protected_api_answers_401_locally_without_a_token(rig):
+    bridge, up = rig('')
+    bridge.start()
+    k = bridge.key
+    for method, path in (('POST', 'playback/start'), ('POST', 'series_playback/start'), ('POST', 'torrents/playback-ticket'), ('GET', 'account/library/membership?keys=a'),
+                         ('GET', 'ads/plan/movie/1'), ('PUT', 'account/library/movie/5'), ('POST', 'torrents/sources/movie/1/rebuild')):
+        status, _, body = call(bridge, method, '/tv/%s/api/v1/%s' % (k, path), body={'x': 1} if method != 'GET' else None, headers={'Authorization': 'Bearer forged'})
+        assert status == 401 and 'detail' in json.loads(body), path
+    assert up.requests == []  # nothing, not even an empty Authorization header, went upstream
+
+
+def test_token_is_added_on_the_pc_and_never_taken_from_or_sent_to_the_tv(rig):
+    bridge, up = rig('SESSION-SECRET')
+    up.routes.append((lambda r: r.url.path == '/api/v1/account/library/membership', httpx.Response(200, json={'a': True, 'access_token': 'LEAK', 'nested': [{'refresh_token': 'LEAK2', 'ok': 1}]}, headers={'Set-Cookie': 's=1'})))
+    bridge.start()
+    k = bridge.key
+    status, headers, body = call(bridge, 'GET', '/tv/%s/api/v1/account/library/membership?keys=a' % k, headers={'Authorization': 'Bearer FROM-TV', 'Cookie': 'x=1'})
+    assert status == 200
+    sent = up.requests[-1]
+    assert sent.headers['authorization'] == 'Bearer SESSION-SECRET' and 'cookie' not in sent.headers
+    text = body.decode('utf-8')
+    assert 'SESSION-SECRET' not in text and 'LEAK' not in text and 'set-cookie' not in headers
+    assert json.loads(text) == {'a': True, 'nested': [{'ok': 1}]}
+
+
+def test_public_catalog_works_without_a_session_and_adds_no_authorization(rig):
+    bridge, up = rig('')
+    up.routes.append((lambda r: r.url.path == '/api/v1/movies/home', httpx.Response(200, json={'shelves': []})))
+    bridge.start()
+    assert call(bridge, 'GET', '/tv/%s/api/v1/movies/home' % bridge.key)[0] == 200
+    assert 'authorization' not in up.requests[-1].headers
+
+
+@pytest.mark.parametrize('path', ['playback/start', 'series_playback/start', 'torrents/playback-ticket'])
+def test_tv_flag_and_full_hd_ceiling_are_forced_on_playback_requests(rig, path):
+    bridge, up = rig('tok')
+    up.routes.append((lambda r: True, httpx.Response(200, json={'ok': True})))
+    bridge.start()
+    k = bridge.key
+    call(bridge, 'POST', '/tv/%s/api/v1/%s' % (k, path), body={'movie_id': 'm1'})
+    assert json.loads(up.requests[-1].content) == {'movie_id': 'm1', 'tv': True, 'max_width': 1920, 'max_height': 1080}
+    call(bridge, 'POST', '/tv/%s/api/v1/%s' % (k, path), body={'movie_id': 'm1', 'tv': False, 'max_width': 3840, 'max_height': 2160})
+    assert json.loads(up.requests[-1].content) == {'movie_id': 'm1', 'tv': True, 'max_width': 1920, 'max_height': 1080}
+    call(bridge, 'POST', '/tv/%s/api/v1/%s' % (k, path), body={'max_width': 1280, 'max_height': 720})
+    body = json.loads(up.requests[-1].content)
+    assert body['max_width'] == 1280 and body['max_height'] == 720 and body['tv'] is True
+    call(bridge, 'POST', '/tv/%s/api/v1/%s' % (k, path), body=b'not json')
+    assert json.loads(up.requests[-1].content) == {'tv': True, 'max_width': 1920, 'max_height': 1080}
+
+
+def test_movies_home_and_lists_never_get_the_frame_query_but_details_do(rig):
+    bridge, up = rig('tok')
+    up.routes.append((lambda r: True, httpx.Response(200, json={'ok': True})))
+    bridge.start()
+    k = bridge.key
+    call(bridge, 'GET', '/tv/%s/api/v1/movies/home' % k)
+    assert up.requests[-1].url.query == b''
+    call(bridge, 'GET', '/tv/%s/api/v1/movies/home?x=1' % k)
+    assert dict(up.requests[-1].url.params) == {'x': '1'}
+    call(bridge, 'GET', '/tv/%s/api/v1/movies/homes' % k)  # only the exact /movies/home is a shelf, not a title id
+    assert dict(up.requests[-1].url.params) == {'tv': '1', 'max_width': '1920', 'max_height': '1080'}
+    call(bridge, 'GET', '/tv/%s/api/v1/movies/3f2a' % k)
+    assert dict(up.requests[-1].url.params) == {'tv': '1', 'max_width': '1920', 'max_height': '1080'}
+
+
+def test_movie_detail_gets_tv_and_frame_query(rig):
+    bridge, up = rig('tok')
+    up.routes.append((lambda r: True, httpx.Response(200, json={'id': 'm1'})))
+    bridge.start()
+    call(bridge, 'GET', '/tv/%s/api/v1/movies/m1?lang=ru' % bridge.key)
+    query = dict(up.requests[-1].url.params)
+    assert query == {'lang': 'ru', 'tv': '1', 'max_width': '1920', 'max_height': '1080'}
+    call(bridge, 'GET', '/tv/%s/api/v1/movies?page=2' % bridge.key)
+    assert dict(up.requests[-1].url.params) == {'page': '2'}  # only the detail call is touched
+
+
+@pytest.mark.parametrize('path', ['auth/login', 'auth/logout', 'desktop/pairing/start', 'desktop/pairing/exchange', 'billing/qr', 'admin/users', 'desktop/playback/start',
+                                  'movies/../auth/login', 'movies/%2e%2e/auth/login', 'movies/./x', 'movies//x', '..', 'movies\\..\\x', 'http://evil.example/x', '//evil.example/x', 'moviesx', ''])
+def test_only_the_tv_portal_api_surface_is_reachable(rig, path):
+    bridge, up = rig('tok')
+    up.routes.append((lambda r: True, httpx.Response(200, json={'ok': True})))
+    bridge.start()
+    status = call(bridge, 'GET', '/tv/%s/api/v1/%s' % (bridge.key, path))[0]
+    assert status == 404
+    assert up.requests == []
+
+
+def test_json_urls_become_opaque_local_media_links_and_nothing_internal_leaks(rig):
+    bridge, up = rig('tok')
+    answer = {
+        'stream_url': NODE + '/stream/film?token=SIGNED', 'url': NODE + '/ads/a.mp4?token=AD', 'intro_url': NODE + '/intro/default/ab12.mp4?token=INTRO',
+        'poster': 'https://image.tmdb.org/t/p/w500/abc.jpg', 'backdrop': '/media/backdrops/w1280/b.webp', 'thumbnail': '/api/v1/poster/w185/x.jpg',
+        'sources': [{'url': NODE + '/stream/other?token=T2', 'label': '1080p'}], 'description': 'Visit https://example.org for details', 'year': 2024,
+        'plain_http': 'http://watch.scenrix.com/x.mp4', 'loop': 'https://127.0.0.1/secret', 'meta': 'http://169.254.169.254/latest/meta-data/',
+        'file': 'file:///etc/passwd', 'private': 'https://192.168.1.10/a', 'local': 'https://localhost/a', 'ten': 'https://10.0.0.5:8443/x', 'user': 'https://u:p@tg-node-1.scenrix.com/x',
+    }
+    up.routes.append((lambda r: True, httpx.Response(200, json=answer)))
+    bridge.start()
+    k = bridge.key
+    status, headers, body = call(bridge, 'GET', '/tv/%s/api/v1/movies/m1' % k)
+    text = body.decode('utf-8')
+    data = json.loads(text)
+    base = '/tv/%s/media/' % k
+    for field in ('stream_url', 'url', 'intro_url', 'poster', 'backdrop', 'thumbnail'):
+        assert data[field].startswith(base), field
+    assert data['sources'][0]['url'].startswith(base) and data['sources'][0]['label'] == '1080p'
+    assert data['description'] == 'Visit https://example.org for details' and data['year'] == 2024  # prose is not a URL
+    for field in ('plain_http', 'loop', 'meta', 'file', 'private', 'local', 'ten', 'user'):
+        assert data[field] == '', field
+    assert 'tg-node-1' not in text and 'SIGNED' not in text and 'tmdb.org' not in text and '127.0.0.1' not in text and '169.254' not in text
+    assert bridge.registry.lookup(data['stream_url'][len(base):]) == NODE + '/stream/film?token=SIGNED'
+    assert bridge.registry.lookup(data['backdrop'][len(base):]) == 'https://watch.scenrix.com/media/backdrops/w1280/b.webp'
+    assert len(bridge.registry) == 7  # the six distinct media urls + the second source; blanked ones never registered
+    again = as_json(call(bridge, 'GET', '/tv/%s/api/v1/movies/m1' % k))
+    assert again['stream_url'] == data['stream_url']  # stable ids, no registry flood
+
+
+def test_images_and_upstream_errors_pass_through(rig):
+    bridge, up = rig('tok')
+    up.routes.append((lambda r: 'poster' in r.url.path, httpx.Response(200, content=b'\xff\xd8img', headers={'content-type': 'image/jpeg'})))
+    up.routes.append((lambda r: True, httpx.Response(409, json={'detail': {'code': 'TV_MEDIA_UNSUPPORTED', 'alternative_source_id': 'abc'}})))
+    bridge.start()
+    k = bridge.key
+    status, headers, body = call(bridge, 'GET', '/tv/%s/api/v1/poster/w185/x.jpg' % k)
+    assert status == 200 and headers['content-type'] == 'image/jpeg' and body == b'\xff\xd8img'
+    status, _, body = call(bridge, 'POST', '/tv/%s/api/v1/playback/start' % k, body={'movie_id': 'x'})
+    assert status == 409 and json.loads(body)['detail']['alternative_source_id'] == 'abc'
+
+
+# ---------------- SSRF policy ----------------
+@pytest.mark.parametrize('url', [
+    'http://tg-node-1.scenrix.com/x', 'file:///etc/passwd', 'ftp://tg-node-1.scenrix.com/x', 'gopher://x.example.com/', 'https://127.0.0.1/x', 'https://127.1.2.3:8443/x',
+    'https://[::1]/x', 'https://localhost/x', 'https://foo.localhost/x', 'https://169.254.169.254/latest/meta-data', 'https://10.1.2.3/x', 'https://172.16.0.1/x',
+    'https://172.31.255.255/x', 'https://192.168.0.1/x', 'https://0.0.0.0/x', 'https://100.64.0.1/x', 'https://[fc00::1]/x', 'https://[fe80::1]/x', 'https://[::ffff:127.0.0.1]/x',
+    'https://router.local/x', 'https://printer.internal/x', 'https://intranet/x', 'https://user:pw@tg-node-1.scenrix.com/x', 'https://tg-node-1.scenrix.com/x y', 'https://tg-node-1.scenrix.com/x#frag',
+    '', 'https:///x', 'https://tg-node-1.scenrix.com:0/x', 'https://tg-node-1.scenrix.com:99999/x', 'javascript:alert(1)', 'https://tg-node-1.scenrix.com/' + 'a' * 5000,
+])
+def test_ssrf_filter_rejects_everything_but_public_https(url):
+    assert UpstreamPolicy(resolver=lambda host: PUBLIC).allowed(url) is False
+
+
+@pytest.mark.parametrize('url', ['https://tg-node-1.scenrix.com/stream/a?token=x', 'https://watch.scenrix.com/media/p.jpg', 'https://torrent-node-12.scenrix.com:8443/x', 'https://93.184.216.34/x', 'https://image.tmdb.org/t/p/w500/a.jpg'])
+def test_ssrf_filter_accepts_public_https(url):
+    assert UpstreamPolicy(resolver=lambda host: PUBLIC).allowed(url) is True
+
+
+def test_ssrf_filter_rejects_names_that_resolve_to_internal_addresses_and_caches():
+    calls = []
+    now = [0.0]
+
+    def resolver(host):
+        calls.append(host)
+        return ['10.0.0.9'] if host == 'evil.example.com' else (['93.184.216.34', '127.0.0.1'] if host == 'mixed.example.com' else PUBLIC)
+
+    policy = UpstreamPolicy(resolver=resolver, clock=lambda: now[0])
+    assert policy.allowed('https://evil.example.com/x') is False and policy.allowed('https://mixed.example.com/x') is False
+    assert policy.allowed('https://good.example.com/x') is True and policy.allowed('https://good.example.com/y') is True
+    assert calls.count('good.example.com') == 1  # cached
+    now[0] = 1000.0
+    assert policy.allowed('https://good.example.com/x') is True and calls.count('good.example.com') == 2
+
+
+def test_media_registry_is_a_bounded_lru_with_one_id_per_url():
+    registry = MediaRegistry(UpstreamPolicy(resolver=lambda host: PUBLIC), limit=3)
+    ids = [registry.register('https://a.example.com/%d' % i) for i in range(3)]
+    assert registry.register('https://a.example.com/0') == ids[0]  # same url, same id, refreshed
+    registry.register('https://a.example.com/3')
+    assert len(registry) == 3 and registry.lookup(ids[1]) is None and registry.lookup(ids[0]) == 'https://a.example.com/0'
+    assert registry.register('http://a.example.com/x') is None
+    assert bridge_module.MEDIA_REGISTRY_LIMIT == 2000
+
+
+# ---------------- media pipe ----------------
+FILM = bytes(range(256)) * 1024  # 256 KiB
+
+
+def film_upstream(up, seen=None):
+    def answer(request):
+        if seen is not None:
+            seen.append(request)
+        wanted = request.headers.get('range')
+        headers = {'content-type': 'video/mp4', 'accept-ranges': 'bytes', 'etag': '"abc"', 'set-cookie': 'n=1', 'x-internal': 'yes'}
+        if wanted:
+            m = re.fullmatch(r'bytes=(\d*)-(\d*)', wanted)
+            start = int(m.group(1) or 0)
+            end = int(m.group(2)) if m.group(2) else len(FILM) - 1
+            part = FILM[start:end + 1]
+            headers['content-range'] = 'bytes %d-%d/%d' % (start, start + len(part) - 1, len(FILM))
+            return httpx.Response(206, content=part, headers=headers)
+        return httpx.Response(200, content=FILM, headers=headers)
+    up.routes.append((lambda r: r.url.host == 'tg-node-1.scenrix.com', answer))
+
+
+def test_media_is_piped_with_range_and_exact_node_status_and_no_credentials(rig):
+    bridge, up = rig('SESSION-SECRET')
+    seen = []
+    film_upstream(up, seen)
+    bridge.start()
+    k = bridge.key
+    media_id = bridge.registry.register(NODE + '/stream/film?token=SIGNED')
+    path = '/tv/%s/media/%s' % (k, media_id)
+    status, headers, body = call(bridge, 'GET', path)
+    assert status == 200 and body == FILM and headers['content-type'] == 'video/mp4' and headers['accept-ranges'] == 'bytes' and headers['etag'] == '"abc"'
+    assert int(headers['content-length']) == len(FILM)
+    assert 'set-cookie' not in headers and 'x-internal' not in headers and headers['cache-control'] == 'no-store'
+    status, headers, body = call(bridge, 'GET', path, headers={'Range': 'bytes=1000-1999'})
+    assert status == 206 and body == FILM[1000:2000] and headers['content-range'] == 'bytes 1000-1999/%d' % len(FILM) and headers['accept-ranges'] == 'bytes'
+    status, headers, body = call(bridge, 'GET', path, headers={'Range': 'bytes=%d-' % (len(FILM) - 10)})
+    assert status == 206 and body == FILM[-10:]
+    upstream = seen[-1]
+    assert str(upstream.url) == NODE + '/stream/film?token=SIGNED'  # the signed ticket is the only credential
+    assert 'authorization' not in upstream.headers and 'cookie' not in upstream.headers and upstream.headers['accept-encoding'] == 'identity'
+    head = call(bridge, 'HEAD', path)
+    assert head[0] == 200 and head[2] == b'' and int(head[1]['content-length']) == len(FILM)
+
+
+def test_media_rejects_unknown_ids_bad_ranges_and_never_follows_redirects(rig):
+    bridge, up = rig('tok')
+    up.routes.append((lambda r: r.url.path == '/redir', httpx.Response(302, headers={'location': 'https://169.254.169.254/latest/meta-data'})))
+    film_upstream(up)
+    bridge.start()
+    k = bridge.key
+    assert call(bridge, 'GET', '/tv/%s/media/nope' % k)[0] == 404
+    assert call(bridge, 'GET', '/tv/%s/media/%s' % (k, 'A' * 12))[0] == 404
+    good = bridge.registry.register(NODE + '/stream/film')
+    for bad in ('bytes=abc', 'items=0-1', 'bytes=0-1,2-3,4-5,6-7,8-9,10-11,12-13'):
+        status = call(bridge, 'GET', '/tv/%s/media/%s' % (k, good), headers={'Range': bad})[0]
+        assert status == 416 or status == 400, bad
+    redirect = bridge.registry.register('https://tg-node-1.scenrix.com/redir')
+    before = len(up.requests)
+    assert call(bridge, 'GET', '/tv/%s/media/%s' % (k, redirect))[0] == 502
+    assert len(up.requests) == before + 1  # the Location was not requested
+    assert call(bridge, 'POST', '/tv/%s/media/%s' % (k, good), body=b'x')[0] == 404
+
+
+def test_posters_do_not_wake_the_sleep_lock_but_video_and_audio_do(rig):
+    bridge, up = rig('tok')
+    up.routes.append((lambda r: r.url.path == '/poster.jpg', httpx.Response(200, content=b'\xff\xd8img', headers={'content-type': 'image/jpeg'})))
+    up.routes.append((lambda r: r.url.path == '/poster.png', httpx.Response(200, content=b'png', headers={'content-type': 'IMAGE/PNG; x=1'})))
+    up.routes.append((lambda r: r.url.path == '/track.mp3', httpx.Response(200, content=b'abc', headers={'content-type': 'audio/mpeg'})))
+    film_upstream(up)
+    bridge.start()
+    k = bridge.key
+    for path in ('/poster.jpg', '/poster.png'):
+        media_id = bridge.registry.register('https://image.tmdb.org' + path)
+        assert call(bridge, 'GET', '/tv/%s/media/%s' % (k, media_id))[0] == 200
+        assert bridge.playing is False and bridge._playback_until == 0.0, path
+    audio = bridge.registry.register(NODE + '/track.mp3')
+    assert call(bridge, 'GET', '/tv/%s/media/%s' % (k, audio))[0] == 200
+    assert bridge.playing is True
+    bridge.end_playback()
+    assert bridge.playing is False
+    film = bridge.registry.register(NODE + '/stream/film')
+    assert call(bridge, 'GET', '/tv/%s/media/%s' % (k, film))[0] == 200
+    assert bridge.playing is True  # a real video transfer wakes the lock for the grace period
+    bridge.end_playback()
+    assert bridge.playing is False
+
+
+def test_an_open_picture_transfer_is_counted_but_never_counts_as_playing(rig):
+    bridge, _ = rig('tok')
+    bridge.start()
+
+    class Transfer:
+        def close(self): pass
+
+    picture, video = Transfer(), Transfer()
+    bridge._open_stream(picture, image=True)
+    assert bridge.active_connections == 1 and bridge.playing is False
+    bridge._open_stream(video)
+    assert bridge.active_connections == 2 and bridge.playing is True
+    bridge._close_stream(video)
+    assert bridge.playing is False
+    bridge._close_stream(picture)
+    assert bridge.active_connections == 0
+
+
+def test_media_pipe_never_writes_to_disk(rig, tmp_path, monkeypatch):
+    import builtins, tempfile
+    bridge, up = rig('tok')
+    film_upstream(up)
+    bridge.start()
+    media_id = bridge.registry.register(NODE + '/stream/film')
+    opened = []
+    real_open = builtins.open
+
+    def spy(file, mode='r', *args, **kwargs):
+        if any(flag in str(mode) for flag in 'wax+'):
+            opened.append((file, mode))
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, 'open', spy)
+    monkeypatch.setattr(tempfile, 'NamedTemporaryFile', lambda *a, **k: pytest.fail('temp file'))
+    monkeypatch.setattr(tempfile, 'TemporaryFile', lambda *a, **k: pytest.fail('temp file'))
+    before = set(os.listdir(tempfile.gettempdir()))
+    assert call(bridge, 'GET', '/tv/%s/media/%s' % (bridge.key, media_id))[2] == FILM
+    assert opened == []
+    assert set(os.listdir(tempfile.gettempdir())) <= before
+    source = Path(bridge_module.__file__).read_text(encoding='utf-8')
+    assert 'tempfile' not in source and "'wb'" not in source and '.write_bytes' not in source
+
+
+class Endless(httpx.SyncByteStream):
+    """A node that keeps sending until the bridge drops the transfer."""
+
+    def __init__(self):
+        self.closed = threading.Event()
+        self.sent = 0
+
+    def __iter__(self):
+        while not self.closed.is_set():
+            self.sent += 1
+            yield b'x' * 65536
+            time.sleep(0.002)
+
+    def close(self):
+        self.closed.set()
+
+
+def wait_for(predicate, seconds=5.0):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return predicate()
+
+
+def open_endless(bridge, up):
+    stream = Endless()
+    up.routes.append((lambda r: r.url.host == 'tg-node-1.scenrix.com', lambda r: httpx.Response(200, headers={'content-type': 'video/mp4', 'content-length': str(10 ** 12)}, stream=stream)))
+    media_id = bridge.registry.register(NODE + '/stream/endless')
+    conn = http.client.HTTPConnection('127.0.0.1', bridge.port, timeout=10)
+    conn.request('GET', '/tv/%s/media/%s' % (bridge.key, media_id))
+    reply = conn.getresponse()
+    assert reply.status == 200 and len(reply.read(65536)) == 65536
+    return stream, conn
+
+
+def test_tv_disconnect_cancels_the_node_transfer_and_counts_connections(rig):
+    bridge, up = rig('tok')
+    bridge.start()
+    stream, conn = open_endless(bridge, up)
+    assert wait_for(lambda: bridge.active_connections == 1) and bridge.playing
+    conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('hh' if os.name == 'nt' else 'ii', 1, 0))  # RST like a TV that powered off
+    conn.close()
+    assert wait_for(stream.closed.is_set), 'upstream response must be closed after the TV is gone'
+    assert wait_for(lambda: bridge.active_connections == 0)
+
+
+def test_stopping_the_bridge_cancels_running_transfers_and_releases_the_port(rig):
+    bridge, up = rig('tok')
+    bridge.start()
+    port = bridge.port
+    stream, conn = open_endless(bridge, up)
+    bridge.stop()
+    assert stream.closed.is_set() and bridge.active_connections == 0 and not bridge.playing
+    conn.close()
+    with pytest.raises(OSError):
+        socket.create_connection(('127.0.0.1', port), timeout=0.5)
+
+
+def test_sign_out_and_key_reset_cut_active_streams(rig):
+    bridge, up = rig('tok')
+    bridge.start()
+    stream, conn = open_endless(bridge, up)
+    bridge.api.token = ''
+    bridge.drop_streams()
+    assert wait_for(stream.closed.is_set)
+    conn.close()
+    bridge2, up2 = rig('tok')
+    bridge2.start()
+    stream2, conn2 = open_endless(bridge2, up2)
+    bridge2.reset_key()
+    assert wait_for(stream2.closed.is_set)
+    conn2.close()
+
+
+def test_playing_means_a_transfer_or_a_fresh_session_not_merely_a_running_bridge(rig):
+    now = [100.0]
+    bridge = TvBridge(FakeApi('tok'), Store(), transport=httpx.MockTransport(Upstream()), clock=lambda: now[0])
+    try:
+        assert bridge.playing is False
+        bridge.start()
+        assert bridge.playing is False  # idle bridge: the PC may sleep
+        bridge.touch_playback()
+        assert bridge.playing is True
+        now[0] += bridge_module.PLAYBACK_GRACE + 1
+        assert bridge.playing is False
+        bridge.touch_playback()
+        bridge.end_playback()
+        assert bridge.playing is False
+    finally:
+        bridge.stop()
+
+
+def test_playback_heartbeat_and_stop_through_the_api_drive_the_playing_flag(rig):
+    bridge, up = rig('tok')
+    up.routes.append((lambda r: True, httpx.Response(200, json={'session_id': 's1'})))
+    bridge.start()
+    k = bridge.key
+    call(bridge, 'POST', '/tv/%s/api/v1/playback/start' % k, body={'movie_id': 'm'})
+    assert bridge.playing
+    call(bridge, 'POST', '/tv/%s/api/v1/playback/stop' % k, body={'session_id': 's1'})
+    assert not bridge.playing
+
+
+def test_only_private_lan_clients_are_served(rig, monkeypatch):
+    bridge, _ = rig()
+    bridge.start()
+    import ipaddress
+    original = ipaddress.ip_address
+    assert call(bridge, 'GET', '/tv/%s/start.json' % bridge.key)[0] == 200
+    # A public peer address (port-forwarded bridge) gets nothing.
+    monkeypatch.setattr(bridge_module.ipaddress, 'ip_address', lambda value: original('8.8.8.8') if value == '127.0.0.1' else original(value))
+    assert call(bridge, 'GET', '/tv/%s/start.json' % bridge.key)[0] == 404
+
+
+# ---------------- LAN IP ----------------
+def test_lan_ip_prefers_the_outgoing_interface_without_sending_anything(monkeypatch):
+    events = []
+
+    class Probe:
+        def __init__(self, *args): events.append('socket')
+        def settimeout(self, value): pass
+        def connect(self, peer): events.append(('connect', peer))
+        def getsockname(self): return ('192.168.1.77', 40000)
+        def send(self, *a): events.append('send')
+        def sendto(self, *a): events.append('send')
+        def close(self): pass
+
+    monkeypatch.setattr(bridge_module.socket, 'socket', Probe)
+    assert get_lan_ip() == '192.168.1.77'
+    assert 'send' not in events and events[1][0] == 'connect' and events[1][1][0].startswith(('10.', '192.168.', '172.'))
+
+
+def test_lan_ip_falls_back_to_interfaces_and_then_loopback(monkeypatch):
+    class Broken:
+        def __init__(self, *args): pass
+        def settimeout(self, value): pass
+        def connect(self, peer): raise OSError('no route')
+        def close(self): pass
+
+    monkeypatch.setattr(bridge_module.socket, 'socket', Broken)
+    monkeypatch.setattr(bridge_module.socket, 'getaddrinfo', lambda *a, **k: [(2, 1, 6, '', ('127.0.0.1', 0)), (2, 1, 6, '', ('169.254.3.3', 0)), (2, 1, 6, '', ('10.0.0.8', 0))])
+    assert get_lan_ip() == '10.0.0.8'
+    monkeypatch.setattr(bridge_module.socket, 'getaddrinfo', lambda *a, **k: [(2, 1, 6, '', ('127.0.0.1', 0))])
+    assert get_lan_ip() == '127.0.0.1'
+    def boom(*a, **k): raise OSError('dns')
+    monkeypatch.setattr(bridge_module.socket, 'getaddrinfo', boom)
+    assert get_lan_ip() == '127.0.0.1'
+
+
+def test_probe_never_reports_loopback_or_link_local_as_lan(monkeypatch):
+    class Loop:
+        def __init__(self, *args): pass
+        def settimeout(self, value): pass
+        def connect(self, peer): pass
+        def getsockname(self): return ('169.254.1.1', 1)
+        def close(self): pass
+
+    monkeypatch.setattr(bridge_module.socket, 'socket', Loop)
+    monkeypatch.setattr(bridge_module.socket, 'getaddrinfo', lambda *a, **k: [(2, 1, 6, '', ('192.168.50.4', 0))])
+    assert get_lan_ip() == '192.168.50.4'
+
+
+def test_start_parameter_uses_lan_ip_port_and_key(rig, monkeypatch):
+    bridge, _ = rig()
+    monkeypatch.setattr(bridge_module, 'get_lan_ip', lambda: '192.168.7.7')
+    bridge.start()
+    assert bridge.start_parameter() == 'http://192.168.7.7:%d/tv/%s/start.json' % (bridge.port, bridge.key)
+
+
+# ---------------- sleep inhibitor ----------------
+class FakeProcess:
+    def __init__(self, argv):
+        self.argv = argv
+        self.terminated = False
+        self.stdin = type('In', (), {'closed': False, 'close': lambda s: setattr(s, 'closed', True)})()
+
+    def terminate(self): self.terminated = True
+    def wait(self, timeout=None): return 0
+    def kill(self): self.terminated = True
+
+
+def test_sleep_lock_windows_sets_and_resets_the_execution_state():
+    calls = []
+    lock = SleepInhibitor(platform='win32', execution_state=lambda flags: calls.append(flags) or 1)
+    lock.set_active(True)
+    lock.set_active(True)
+    assert calls == [ES_CONTINUOUS | ES_SYSTEM_REQUIRED] and lock.active
+    lock.set_active(False)
+    lock.release()
+    assert calls == [ES_CONTINUOUS | ES_SYSTEM_REQUIRED, ES_CONTINUOUS] and not lock.active
+
+
+def test_sleep_lock_macos_runs_caffeinate_on_our_pid_and_stops_it():
+    started = []
+    lock = SleepInhibitor(platform='darwin', popen=lambda argv, **kw: started.append(FakeProcess(argv)) or started[-1])
+    lock.acquire()
+    assert started[0].argv[:3] == ['caffeinate', '-i', '-w'] and started[0].argv[3] == str(os.getpid())
+    lock.release()
+    assert started[0].terminated and not lock.active
+
+
+def test_sleep_lock_linux_uses_systemd_inhibit_and_closes_stdin():
+    started = []
+    lock = SleepInhibitor(platform='linux', popen=lambda argv, **kw: started.append(FakeProcess(argv)) or started[-1])
+    lock.acquire()
+    assert started[0].argv[0] == 'systemd-inhibit' and '--what=idle:sleep' in started[0].argv and '--mode=block' in started[0].argv and started[0].argv[-1] == 'cat'
+    lock.release()
+    assert started[0].stdin.closed and started[0].terminated
+
+
+def test_sleep_lock_survives_a_missing_tool():
+    def missing(argv, **kw): raise FileNotFoundError(argv[0])
+    lock = SleepInhibitor(platform='linux', popen=missing)
+    lock.acquire()
+    assert lock.backend == 'none' and lock.process is None
+    lock.release()
+    assert not lock.active
+
+
+# ---------------- Window / section ----------------
+from PySide6.QtWidgets import QApplication
+from kinosota_player import app as app_module
+from kinosota_player.app import TV_PAGE, Window
+from kinosota_player.tv_section import LEGACY, MODERN
+from kinosota_player.api import ApiError
+
+
+class Vault:
+    backend = None
+    def load(self): return ''
+    def save(self, token): return False
+    def clear(self): pass
+
+
+class Engine:
+    def alive(self): return False
+    def stop(self): pass
+
+
+class StubApi:
+    origin = 'https://watch.scenrix.com'
+    token = ''
+    def close(self): pass
+
+
+class FakeInhibitor:
+    def __init__(self): self.active, self.history = False, []
+    def set_active(self, wanted):
+        self.active = bool(wanted)
+        self.history.append(self.active)
+    def release(self):
+        self.active = False
+        self.history.append(False)
+
+
+class FakeTray:
+    def __init__(self): self.messages, self.shown = [], True
+    def showMessage(self, title, text, *a): self.messages.append((title, text))
+    def hide(self): self.shown = False
+    def show(self): self.shown = True
+
+
+@pytest.fixture
+def window(monkeypatch):
+    qt = QApplication.instance() or QApplication([])
+    made = []
+
+    def make(token=''):
+        api = StubApi()
+        api.token = token
+        w = Window(api=api, engine=Engine(), vault=Vault(), restore=False)
+        w.tv_bridge.transport = httpx.MockTransport(Upstream())
+        w.sleep = FakeInhibitor()
+        made.append(w)
+        return w
+
+    yield make, qt
+    for w in made:
+        if not w.closed:
+            w._quitting = True
+            w.close()
+    qt.setQuitOnLastWindowClosed(True)
+    qt.processEvents()
+
+
+def test_tv_page_is_index_4_and_does_not_shift_existing_pages(window):
+    make, qt = window
+    w = make()
+    assert TV_PAGE == 4 and w.pages.count() == 5 and w.pages.widget(TV_PAGE) is w.tv
+    assert w.pages.widget(2) is w.torrents and w.pages.widget(3) is w.series
+    assert [n for n, _ in app_module.NAV][-1] == 'tv' and w.nav['tv'].text() == 'ТВ'
+    assert not w.tv_bridge.running and w.tv_bridge.server is None  # constructing the window opens no socket
+
+
+def test_tv_tab_opens_the_section_after_sign_in_only(window):
+    make, qt = window
+    w = make()
+    w.show_section('tv')
+    assert w.pages.currentIndex() == 0  # login screen: header sections are hidden
+    w.pages.setCurrentIndex(1)
+    w.show_section('tv')
+    assert w.pages.currentIndex() == TV_PAGE and w.nav['tv'].isChecked() and w.section == 'tv'
+    w.show_section('movies')
+    assert w.pages.currentIndex() == 1 and not w.nav['tv'].isChecked()
+    w.show_section('tv')
+    w.new_search()
+    assert w.pages.currentIndex() == 1  # header search from the TV page returns to the catalogue
+
+
+def test_tv_section_has_modern_and_legacy_tabs(window):
+    make, qt = window
+    w = make()
+    w.pages.setCurrentIndex(1)
+    w.show_section('tv')
+    assert w.tv.stack.currentIndex() == MODERN and w.tv.tab_buttons[MODERN].isChecked()
+    texts = ' '.join(label.text() for label in w.tv.modern_steps)
+    assert 'Media Station X' in texts and 'www.kinosota.devs.surf' in texts and 'PIN' in texts
+    w.tv.tab_buttons[LEGACY].click()
+    assert w.tv.stack.currentIndex() == LEGACY and w.tv.tab_buttons[LEGACY].isChecked() and not w.tv.tab_buttons[MODERN].isChecked()
+    w.tv.tab_buttons[MODERN].click()
+    assert w.tv.stack.currentIndex() == MODERN
+
+
+def test_toggle_starts_the_bridge_shows_status_start_parameter_and_copies_it(window, monkeypatch):
+    make, qt = window
+    w = make('tok')
+    ip = ['192.168.1.20']
+    w.tv.lan_ip = lambda: ip[0]
+    w.show()
+    w.pages.setCurrentIndex(1)
+    w.show_section('tv')
+    w.tv.tab_buttons[LEGACY].click()
+    assert w.tv.status.text() == 'Остановлен' and w.tv.start_field.text() == '' and not w.tv.copy_button.isEnabled() and w.tv.start_field.isReadOnly()
+    w.tv.toggle.click()
+    qt.processEvents()
+    assert w.tv_bridge.running and w.tv.status.text() == 'Запущен' and w.tv.copy_button.isEnabled()
+    assert w.tv.start_field.text() == 'http://192.168.1.20:%d/tv/%s/start.json' % (w.tv_bridge.port, w.tv_bridge.key)
+    w.tv.copy_button.click()
+    assert qt.clipboard().text() == w.tv.start_field.text()
+    w.tv.toggle.click()
+    assert not w.tv_bridge.running and w.tv.status.text() == 'Остановлен' and w.tv.start_field.text() == ''
+    w.close()
+
+
+def test_start_parameter_follows_a_changed_lan_ip(window):
+    make, qt = window
+    w = make()
+    ip = ['192.168.1.20']
+    w.tv.lan_ip = lambda: ip[0]
+    w.tv.toggle.setChecked(True)
+    assert '192.168.1.20' in w.tv.start_field.text() and w.tv.check_ip() is False
+    ip[0] = '10.1.2.3'
+    assert w.tv.check_ip() is True
+    assert '10.1.2.3:%d' % w.tv_bridge.port in w.tv.start_field.text() and '192.168.1.20' not in w.tv.start_field.text()
+    assert w.tv.ip_timer.isActive() and w.tv.ip_timer.interval() == 5000
+    w.tv.toggle.setChecked(False)
+    ip[0] = '172.16.0.4'
+    assert w.tv.check_ip() is False  # bridge off: nothing to refresh
+
+
+def test_reset_key_button_replaces_the_address(window):
+    make, qt = window
+    w = make()
+    w.tv.lan_ip = lambda: '192.168.1.20'
+    w.tv.toggle.setChecked(True)
+    old_url, old_key = w.tv.start_field.text(), w.tv_bridge.key
+    w.tv.reset_button.click()
+    assert w.tv_bridge.key != old_key and w.tv.start_field.text() != old_url and w.tv_bridge.key in w.tv.start_field.text()
+    assert call(w.tv_bridge, 'GET', '/tv/%s/start.json' % old_key)[0] == 404
+    assert call(w.tv_bridge, 'GET', '/tv/%s/start.json' % w.tv_bridge.key)[0] == 200
+
+
+def test_connection_counter_follows_open_transfers(window):
+    make, qt = window
+    w = make()
+    w.tv.toggle.setChecked(True)
+    assert w.tv.connections.text().endswith(' 0')
+
+    class Transfer:
+        def close(self): pass
+
+    first, second = Transfer(), Transfer()
+    w.tv_bridge._open_stream(first)
+    w.tv_bridge._open_stream(second)
+    w.sync_tv()
+    w.pages.setCurrentIndex(TV_PAGE)
+    w.sync_tv()
+    assert w.tv.connections.text() == 'Активных подключений: 2'
+    w.tv_bridge._close_stream(first)
+    w.sync_tv()
+    assert w.tv.connections.text().endswith(' 1')
+
+
+def test_interface_language_switches_the_tv_section_and_tab(window):
+    make, qt = window
+    w = make()
+    w.set_language('en')
+    assert w.nav['tv'].text() == 'TV' and w.tv.toggle.text() == 'Turn on the TV bridge' and w.tv.status.text() == 'Stopped'
+    assert w.tv.reset_button.text() == 'Reset key' and w.tv.copy_button.text() == 'Copy'
+    assert 'Modern TVs' in w.tv.tab_buttons[MODERN].text() and 'Older TVs' in w.tv.tab_buttons[LEGACY].text()
+    w.set_language('ru')
+    assert w.nav['tv'].text() == 'ТВ' and w.tv.toggle.text() == 'Включить ТВ-мост'
+
+
+def test_header_still_fits_a_760px_window_with_the_extra_tab(window):
+    make, qt = window
+    w = make()
+    w.resize(760, 640)
+    w.pages.setCurrentIndex(1)
+    w.show()
+    qt.processEvents()
+    assert w.nav['tv'].isVisibleTo(w) and w.nav_compact is True
+    assert w.header.minimumSizeHint().width() <= w.width()
+
+
+def test_closing_the_window_with_the_bridge_on_hides_it_to_the_tray(window, monkeypatch):
+    make, qt = window
+    w = make('tok')
+    tray = FakeTray()
+    monkeypatch.setattr(Window, 'tray_available', lambda self: True)
+    monkeypatch.setattr(Window, 'ensure_tray', lambda self: setattr(self, 'tray', tray) or tray)
+    w.show()
+    w.tv.toggle.setChecked(True)
+    qt.processEvents()
+    w.close()
+    qt.processEvents()
+    assert not w.closed and w.isHidden() and w._in_tray and w.tv_bridge.running
+    assert tray.messages and tray.messages[0][0] == 'KINOSOTA Player'
+    assert not qt.quitOnLastWindowClosed()
+    w.show_from_tray()
+    qt.processEvents()
+    assert w.isVisible() and not w._in_tray and qt.quitOnLastWindowClosed()
+    w.close()  # hides again, the bridge keeps running
+    assert w.isHidden() and len(tray.messages) == 1  # the tray hint is shown once
+    w.stop_tv_bridge()
+    assert not w.tv_bridge.running and not tray.shown and w.isVisible()  # stopping from the tray brings the window back
+    w.close()
+    qt.processEvents()
+    assert w.closed
+
+
+def test_closing_with_the_bridge_off_or_without_a_tray_quits_normally(window, monkeypatch):
+    make, qt = window
+    w = make()
+    monkeypatch.setattr(Window, 'tray_available', lambda self: True)
+    w.show()
+    w.close()
+    assert w.closed and not w.tv_bridge.running  # bridge off: normal shutdown
+    w2 = make()
+    monkeypatch.setattr(Window, 'tray_available', lambda self: False)
+    w2.tv.toggle.setChecked(True)
+    w2.close()
+    assert w2.closed and not w2.tv_bridge.running  # no tray: the bridge cannot outlive the window
+
+
+def test_quit_from_the_tray_menu_and_update_restart_really_exit(window, monkeypatch):
+    make, qt = window
+    monkeypatch.setattr(Window, 'tray_available', lambda self: True)
+    monkeypatch.setattr(Window, 'ensure_tray', lambda self: FakeTray())
+    w = make()
+    w.tv.toggle.setChecked(True)
+    quits = []
+    monkeypatch.setattr(QApplication.instance(), 'quit', lambda: quits.append(True))
+    w.quit_app()
+    assert w.closed and not w.tv_bridge.running and quits == [True]
+    w2 = make()
+    w2.tv.toggle.setChecked(True)
+    w2._update_quitting = True
+    w2.close()
+    assert w2.closed and not w2.tv_bridge.running
+
+
+def test_real_tray_menu_has_open_status_stop_and_quit(window, monkeypatch):
+    make, qt = window
+    monkeypatch.setattr(Window, 'tray_available', lambda self: True)
+    w = make()
+    tray = w.ensure_tray()
+    assert tray is w.tray and w.ensure_tray() is tray
+    labels = [a.text() for a in w.tray_menu.actions() if a.text()]
+    assert labels[0] == 'Открыть KINOSOTA Player' and labels[1].startswith('ТВ-мост: остановлен') and 'Остановить ТВ-мост' in labels and 'Выйти из приложения' in labels
+    assert not w.tray_status.isEnabled()
+    w.tv.toggle.setChecked(True)
+    w.update_tray_status()
+    assert w.tray_status.text().startswith('ТВ-мост: запущен') and w.tray_status.text().endswith(': 0')
+    w.set_language('en')
+    assert w.tray_open.text() == 'Open KINOSOTA Player' and w.tray_quit.text() == 'Quit' and w.tray_stop.text() == 'Stop the TV bridge'
+    w.tray_stop.trigger()
+    assert not w.tv_bridge.running
+    w.tray.hide()
+
+
+def test_sleep_lock_only_while_a_tv_really_plays(window):
+    make, qt = window
+    w = make('tok')
+    w.sync_tv()
+    assert not w.sleep.active  # bridge off
+    w.tv.toggle.setChecked(True)
+    w.sync_tv()
+    assert not w.sleep.active  # bridge on and idle: the PC may still sleep
+
+    class Transfer:
+        def close(self): pass
+
+    transfer = Transfer()
+    w.tv_bridge._open_stream(transfer)
+    w.sync_tv()
+    assert w.sleep.active
+    w.tv_bridge._close_stream(transfer)
+    w.tv_bridge.end_playback()
+    w.sync_tv()
+    assert not w.sleep.active
+    w.tv_bridge.touch_playback()
+    w.sync_tv()
+    assert w.sleep.active
+    w.tv.toggle.setChecked(False)  # stopping the bridge releases the lock at once
+    assert not w.sleep.active
+    w.tv_bridge.touch_playback()
+    w.sync_tv()
+    assert not w.sleep.active
+
+
+def test_closing_the_window_releases_the_sleep_lock_and_stops_the_bridge(window):
+    make, qt = window
+    w = make()
+    w.tv.toggle.setChecked(True)
+    w.tv_bridge.touch_playback()
+    w.sync_tv()
+    assert w.sleep.active
+    w.close()
+    assert w.closed and not w.sleep.active and not w.tv_bridge.running
+
+
+def test_signing_out_cuts_tv_streams_and_flags_the_bridge_unauthenticated(window):
+    make, qt = window
+    w = make('tok')
+    w.tv.toggle.setChecked(True)
+    closed = []
+
+    class Transfer:
+        def close(self): closed.append(True)
+
+    w.tv_bridge._open_stream(Transfer())
+    assert w.tv_bridge.authenticated
+    w.api.token = ''
+    w.show_error(ApiError(401))
+    assert closed == [True] and w.tv_bridge.active_connections == 0 and not w.tv_bridge.authenticated
+    config = call(w.tv_bridge, 'GET', '/tv/%s/lite/bridge-config.js' % w.tv_bridge.key)[2].decode('utf-8')
+    assert '"authenticated": false' in config
+    assert call(w.tv_bridge, 'POST', '/tv/%s/api/v1/playback/start' % w.tv_bridge.key, body={'movie_id': 'x'})[0] == 401
+
+
+def test_a_busy_port_range_reports_an_error_instead_of_crashing(window, monkeypatch):
+    make, qt = window
+    w = make()
+
+    def refuse(self):
+        raise OSError('busy')
+
+    monkeypatch.setattr(TvBridge, 'start', refuse)
+    w.tv.toggle.setChecked(True)
+    assert not w.tv.toggle.isChecked() and not w.tv_bridge.running and w.tv.message.text()
+
+
+def test_preferences_store_only_bridge_keys(tmp_path):
+    from PySide6.QtCore import QSettings
+    from kinosota_player.preferences import Preferences
+    prefs = Preferences(QSettings(str(tmp_path / 'p.ini'), QSettings.Format.IniFormat))
+    prefs.set_value('tv_bridge_key', 'abc')
+    assert prefs.get_value('tv_bridge_key') == 'abc'
+    with pytest.raises(ValueError):
+        prefs.set_value('remember_session', 'x')
+    with pytest.raises(ValueError):
+        prefs.get_value('interface_language')

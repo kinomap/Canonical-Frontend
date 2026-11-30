@@ -5,6 +5,7 @@ from .engine import child_environment, native_loader
 from pathlib import Path
 from PySide6.QtCore import Qt, QEvent, QObject, QRunnable, QThreadPool, Signal, Slot, QTimer, QSize
 from PySide6.QtGui import QIcon, QPixmap, QFontDatabase, QKeySequence, QShortcut
+from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 from .theme import CinemaBackdrop, GlassFrame, PREMIUM_STYLE, icon
 from .hidpi import configure_high_dpi
 from .series import SeriesPage, episode_label
@@ -21,7 +22,7 @@ from .preferences import Preferences,translate,movie_title
 from .settings import SettingsDrawer, UpdateLockOverlay
 from .updater import Updater
 from .torrents import TorrentPage, audio_args, media_title_args
-from .deeplink import parse_launch, parse_mode
+from .deeplink import parse_launch, parse_mode, SHOW_COMMAND
 from .direct import BUFFERING, DirectLaunchSplash, DirectPlayer, geometry_text, launch_args, stream_of
 from . import cinema as cinema_module
 from .cinema import CinemaEngine, CinemaRecovery, create_surface, retire_surface
@@ -30,14 +31,18 @@ from .ads import fetch_preroll, report as report_ad
 from .browser import open_url
 from .intro_source import target_for
 from .suggest import SuggestPopup
+from .tv_bridge import TvBridge
+from .tv_section import TvSection
+from .power import SleepInhibitor
 log=logging.getLogger('kinosota.app')
 ASSET=Path(__file__).parent/'assets'/'drone.png'
 STYLE=PREMIUM_STYLE
 # Header sections. «Кинотека» is the personal library; the others are one filtered catalogue.
-NAV=(('home','Главная'),('library','Кинотека'),('movies','Фильмы'),('series','Сериалы'),('torrents','Торренты'))
+NAV=(('home','Главная'),('library','Кинотека'),('movies','Фильмы'),('series','Сериалы'),('torrents','Торренты'),('tv','ТВ'))
 # 0.2.3: «Сериалы» lists KINOSOTA Telegram series and torrent series together; the source filter narrows it.
 SECTIONS={'home':('movie','all'),'movies':('movie','site'),'series':('tv','all'),'torrents':('movie','tmdb')}
 SERIES_PAGE=3
+TV_PAGE=4  # 0.3.0: «ТВ» (modern TVs / LAN bridge for legacy TVs); pages 0..3 keep their indices.
 SOURCE_SECTION={'all':'home','site':'movies','tmdb':'torrents'}
 
 class Signals(QObject):
@@ -132,6 +137,7 @@ class Window(QMainWindow):
         self.pair_timer=QTimer(self);self.pair_timer.setInterval(5000);self.pair_timer.timeout.connect(self.poll_pair)
         self.lease_timer=QTimer(self);self.lease_timer.timeout.connect(self.beat)
         self.process_timer=QTimer(self);self.process_timer.setInterval(1000);self.process_timer.timeout.connect(self.check_process);self.process_timer.start()
+        self.tv_timer=QTimer(self);self.tv_timer.setInterval(1000);self.tv_timer.timeout.connect(self.sync_tv);self.tv_timer.start()
         self.start_timer=QTimer(self);self.start_timer.setSingleShot(True);self.start_timer.setInterval(3000);self.start_timer.timeout.connect(self.slow_start)
         self.remember.setChecked(self.preferences.get_remember_session() and bool(self.vault.backend))
         if restore:
@@ -159,8 +165,12 @@ class Window(QMainWindow):
         # 0.2.3: KINOSOTA Telegram series: season / episode page (index 3), episodes start in mpv.
         self.series=SeriesPage(self.api,lambda *job:self.work(*job),self.show_error,self.language,self.title_language)
         self.series.playRequested.connect(self.play_episode);self.series.backdropChanged.connect(self.show_series_art);self.pages.addWidget(self.series)
+        # 0.3.0: «ТВ» page (index 4): the local LAN HTTP bridge (off until the viewer turns it on), tray and sleep lock.
+        self.tv_bridge=TvBridge(self.api,self.preferences);self.sleep=SleepInhibitor();self._quitting=False;self.tray=None;self._tray_told=False;self._in_tray=False
+        self.tv=TvSection(self.tv_bridge,self.language);self.tv.bridgeToggled.connect(self.on_tv_bridge_toggled);self.pages.addWidget(self.tv)
     def page_changed(self,index):
         if index!=2:self.torrents.poll.stop()  # Detail progress polling only while it is on screen.
+        if index==TV_PAGE and hasattr(self,'tv'):self.tv.refresh()
         if index==2:self.torrents.render_backdrop()
         elif index==SERIES_PAGE:self.series.render_backdrop()
         else:self.backdrop.set_art(None)
@@ -178,6 +188,8 @@ class Window(QMainWindow):
     def show_section(self,name,reload=True):
         """Header tab: «Кинотека» is the personal list; the others preset kind and source of «Главная»."""
         if self.pages.currentIndex()==0:self.update_nav();return
+        if name=='tv':
+            self.section='tv';self.pages.setCurrentIndex(TV_PAGE);self.update_nav();return
         if name=='library':
             self.section='library';self.pages.setCurrentIndex(2);self.torrents.show_library();self.update_nav();return
         kind,source=SECTIONS.get(name,SECTIONS['home']);before=(self.filters.kind,self.filters.state()['source'])
@@ -248,7 +260,7 @@ class Window(QMainWindow):
         for widget,text in [(self.avatar,'Мой аккаунт' if self.account.get('username') else 'Настройки'),(self.view_buttons['grid'],'Сетка'),(self.view_buttons['list'],'Список')]:widget.setToolTip(translate(text,self.language));widget.setAccessibleName(translate(text,self.language))
         if self.account.get('username'):self.avatar.setToolTip(self.account['username'])
         self.filters.retranslate(self.language);self.results.language=self.language;self.show_found();self.render_pager()
-        self.message.setText(self.message.raw);self.drawer.retranslate(self.language);self.torrents.retranslate(self.language);self.series.retranslate(self.language)
+        self.message.setText(self.message.raw);self.drawer.retranslate(self.language);self.torrents.retranslate(self.language);self.series.retranslate(self.language);self.tv.retranslate(self.language);self.retranslate_tray()
         if hasattr(self,'update_lock') and hasattr(self,'updater'):self.update_lock.retranslate(self.language,self.updater.text(self.language))
         self.refresh_titles();self.adapt_layout()
     def set_language(self,language):
@@ -316,7 +328,7 @@ class Window(QMainWindow):
         self.pair_timer.stop();self.pair=None;self.pair_label.clear();self.section=self.catalog_section;self.pages.setCurrentIndex(1);self.backdrop.set_catalog(True)
         self.account=dict(account);self.drawer.update_account(self.account);self.set_avatar(account.get('username',''));self.message.setText('Вход выполнен. Выберите фильм.')
         if self.remember.isChecked() and not self.vault.save(self.api.token):self.message.setText('Вход выполнен. Защищённое хранилище недоступно: сессия останется только в памяти.')
-        self.update_nav();self.new_search()
+        self.update_nav();self.tv.session_changed();self.new_search()
         if not self.genres:self.load_genres()
         if self.pending_launch:self.redeem_launch()
         self.updater.signed_in=True;QTimer.singleShot(1500,lambda:self.updater.check(quiet=True))  # Quiet: errors stay unspoken.
@@ -358,7 +370,7 @@ class Window(QMainWindow):
         if not self.search.text().strip():self.suggest.dismiss()
     def new_search(self):
         self.search_timer.stop();self.search_generation+=1;self.query=self.search.text().strip();self.page=1
-        if self.pages.currentIndex() in (2,SERIES_PAGE):self.show_section(self.catalog_section,reload=False)  # Header search always searches the catalogue.
+        if self.pages.currentIndex() in (2,SERIES_PAGE,TV_PAGE):self.show_section(self.catalog_section,reload=False)  # Header search always searches the catalogue.
         self.load_results()
     def change_page(self,delta):
         self.go_page(self.page+delta)
@@ -710,13 +722,13 @@ class Window(QMainWindow):
         if isinstance(error,ApiError):
             self.message.setText(str(error))
             if error.status==401:
-                self.epoch+=1;self.search_timer.stop();self.search_generation+=1;self.search_running=False;self.search_queued=False;self.pair_timer.stop();self.pair=None;self.pending_poll=False;self.login_button.setEnabled(True);self.drawer.dismiss();self.account={};self.drawer.update_account({});self.results.posters.clear();self.results.clear();self.password.clear();self.otp.clear();self.vault.clear();self.stop();self.torrents.reset();self.series.reset();self.clear_catalog();self.pages.setCurrentIndex(0);self.backdrop.set_catalog(False);self.message.setText('Срок действия сессии истек. Пожалуйста, войдите снова.');self.identity.setFocus()
+                self.epoch+=1;self.search_timer.stop();self.search_generation+=1;self.search_running=False;self.search_queued=False;self.pair_timer.stop();self.pair=None;self.pending_poll=False;self.login_button.setEnabled(True);self.drawer.dismiss();self.account={};self.drawer.update_account({});self.results.posters.clear();self.results.clear();self.password.clear();self.otp.clear();self.vault.clear();self.stop();self.tv.session_changed();self.torrents.reset();self.series.reset();self.clear_catalog();self.pages.setCurrentIndex(0);self.backdrop.set_catalog(False);self.message.setText('Срок действия сессии истек. Пожалуйста, войдите снова.');self.identity.setFocus()
         elif isinstance(error,RuntimeError) and str(error) and str(error)!='Cancelled':self.message.setText(str(error))
         else:self.message.setText('Не удалось выполнить действие. Проверьте установку mpv и соединение.')
     def logout(self):
         self.drawer.dismiss();self.account={};self.drawer.update_account({});self.updater.signed_in=False;self.updater.cancel()
         self.search_timer.stop();self.search_generation+=1;self.search_running=False;self.search_queued=False;self.results.posters.clear();self.epoch+=1;self.busy=False;self.pending_beat=False;self.pending_poll=False;self.login_button.setEnabled(True)
-        self.stop();self.pair_timer.stop();self.vault.clear();self.pending_launch='';self.torrents.reset();self.series.reset();self.clear_catalog();self.pages.setCurrentIndex(0);self.backdrop.set_catalog(False);self.results.clear()
+        self.stop();self.tv.session_changed();self.pair_timer.stop();self.vault.clear();self.pending_launch='';self.torrents.reset();self.series.reset();self.clear_catalog();self.pages.setCurrentIndex(0);self.backdrop.set_catalog(False);self.results.clear()
         self.work(self.api.logout,lambda _:self.message.setText('Вы вышли из аккаунта. Сайт также может запросить повторный вход.'))
     def clear_catalog(self):
         """Signed out: forget this account's pages, totals and bookmarks; keep the viewer's filters."""
@@ -938,9 +950,53 @@ class Window(QMainWindow):
         section='series' if meta['kind']=='tv' else 'torrents'
         self.show_torrents(section);self.torrents.back_caption=dict(NAV).get(section);self.torrents.open_title(meta,prefs);self.torrents.return_to=lambda:self.show_section(section)
         self.play_torrent({'kind':meta['kind'],'tmdb_id':meta['tmdb_id'],**prefs,'title':movie_title(meta,self.title_language)},force=True)
+    # ---- 0.3.0: TV bridge in the tray, sleep lock only while a TV plays ----
+    def tray_available(self):return QSystemTrayIcon.isSystemTrayAvailable()
+    def ensure_tray(self):
+        if self.tray is not None or not self.tray_available():return self.tray
+        tray=QSystemTrayIcon(QIcon(str(ASSET)),self);menu=QMenu()
+        self.tray_open=menu.addAction('');self.tray_status=menu.addAction('');self.tray_status.setEnabled(False);self.tray_stop=menu.addAction('');menu.addSeparator();self.tray_quit=menu.addAction('')
+        self.tray_open.triggered.connect(lambda _=False:self.show_from_tray());self.tray_stop.triggered.connect(lambda _=False:self.stop_tv_bridge());self.tray_quit.triggered.connect(lambda _=False:self.quit_app())
+        tray.setContextMenu(menu);self.tray_menu=menu;self.tray=tray
+        tray.activated.connect(lambda reason:self.show_from_tray() if reason in (QSystemTrayIcon.ActivationReason.Trigger,QSystemTrayIcon.ActivationReason.DoubleClick) else None)
+        self.retranslate_tray();tray.setToolTip('KINOSOTA Player');tray.show();return tray
+    def retranslate_tray(self):
+        if self.tray is None or not hasattr(self,'tray_status'):return
+        self.tray_open.setText(translate('Открыть KINOSOTA Player',self.language));self.tray_stop.setText(translate('Остановить ТВ-мост',self.language));self.tray_quit.setText(translate('Выйти из приложения',self.language))
+        self.update_tray_status()
+    def update_tray_status(self):
+        if self.tray is None or not hasattr(self,'tray_status'):return
+        if self.tv_bridge.running:self.tray_status.setText('%s · %s: %d'%(translate('ТВ-мост: запущен',self.language),translate('подключений',self.language),self.tv_bridge.active_connections))
+        else:self.tray_status.setText(translate('ТВ-мост: остановлен',self.language))
+    def hide_tray(self):
+        if self.tray is not None:self.tray.hide()
+    def on_tv_bridge_toggled(self,running):
+        if running:self.ensure_tray();self.update_tray_status()
+        else:
+            self.sleep.release();self.hide_tray()
+            if self._in_tray and not self.closed:self.show_from_tray()
+    def stop_tv_bridge(self):
+        self.tv_bridge.stop();self.tv.refresh();self.on_tv_bridge_toggled(False)
+    def sync_tv(self):
+        """Once a second: the PC may sleep unless a TV is really playing; keep the TV page and the tray fresh."""
+        if self.closed:return
+        self.sleep.set_active(self.tv_bridge.playing)
+        if self.pages.currentIndex()==TV_PAGE:self.tv.refresh()
+        self.update_tray_status()
+    def hide_to_tray(self):
+        QApplication.instance().setQuitOnLastWindowClosed(False);self._in_tray=True;self.hide();tray=self.ensure_tray()
+        if tray is not None and not self._tray_told:
+            self._tray_told=True;tray.showMessage('KINOSOTA Player',translate('ТВ-мост продолжает работать в трее.',self.language))
+    def show_from_tray(self):
+        QApplication.instance().setQuitOnLastWindowClosed(True);self._in_tray=False;self.showNormal();self.raise_();self.activateWindow()
+    def quit_app(self):
+        self._quitting=True;self.close();QApplication.instance().quit()
     def closeEvent(self,event):
         if self.updater.state=='installing' and not self._update_quitting:
             event.ignore();self.update_lock.raise_();return
+        if not self._quitting and not self._update_quitting and self.tv_bridge.running and self.tray_available():
+            event.ignore();self.hide_to_tray();return  # The TV bridge (and a film playing on the TV) outlive the window.
+        self.tv_timer.stop();self.tv_bridge.stop();self.sleep.release();self.hide_tray()
         if hasattr(self,'update_lock'):self.update_lock.hide_lock()
         if not self.remember.isChecked():self.vault.clear()
         if hasattr(self,'splash'):self.splash.dismiss()
@@ -985,6 +1041,9 @@ def run(app,instance,link):
         window=Window(restore=True);release_on_update(window);window.show();window.launch_opened(meta)
 
     def receive_link(value):
+        if value==SHOW_COMMAND:
+            if window is not None:window.show_from_tray()
+            return
         if window is not None:
             window.open_link(value);return
         if not parse_launch(value):
@@ -1069,6 +1128,7 @@ def main():
     from .deeplink import Instance, find_link, forward
     link=find_link(sys.argv)
     if link and forward(link):return 0
+    if not link and forward(SHOW_COMMAND):return 0  # 0.3.0: a second launch raises the running (maybe tray-hidden) window.
     instance=Instance(app)
     if not instance.listen():log.warning('Another KINOSOTA Player owns the single-instance socket; links stay with it')
     app.aboutToQuit.connect(instance.close)  # 0.2.4: free the socket at quit, before the process is reaped.

@@ -111,3 +111,46 @@ removes the package. A container test is not a claim of full VM/device coverage.
 Pending release gates: native Windows/macOS builds/icon verification/signatures, clean Linux
 VM installation and uninstall tests, full site + player staging end-to-end test,
 operator-reviewed catalogue reconciliation, and production deployment.
+
+## «ТВ» section and the local LAN TV bridge (0.3.0)
+
+Old Smart TVs (Samsung Orsay, LG NetCast) cannot talk TLS 1.2/1.3 and are no longer served by the public
+showcase (`/tv/lite` is gone from watch.scenrix.com). They play through this app instead:
+
+```text
+Media Node (TLS 1.2/1.3, RSA-2048) -> KINOSOTA Player on the PC (signed-in session, httpx stream)
+  -> plain HTTP in the home LAN -> Media Station X -> packaged tv-lite on the TV
+```
+
+* Code: `kinosota_player/tv_bridge.py` (server, key, URL rewriting, SSRF filter, Range pipe),
+  `tv_section.py` (the «ТВ» page, page index 4), `power.py` (sleep lock), tray logic in `app.py`,
+  packaged portal in `kinosota_player/assets/tv_lite/` (strict ES5, bridge-aware).
+* The bridge listens only after the viewer turns on «Enable TV bridge» (not restored at launch). Every URL is
+  `/tv/<key>/...`; a wrong key is a bare 404. «Reset key» invalidates the address and cuts running transfers.
+* The TV never sees the account token or a Media Node URL: API answers are rewritten to
+  `/tv/<key>/media/<opaque id>`; only public `https://` URLs are ever fetched; the node's 200/206 and
+  `Range` are passed through in 64 KiB chunks, nothing is written to disk, and the node transfer is
+  closed as soon as the TV disconnects or the bridge stops.
+* While the bridge is on, closing the window hides the app to the system tray (menu: open, status,
+  stop bridge, quit). The PC is kept awake only while a TV transfer or a fresh playback session exists.
+* Tests: `tests/test_tv_bridge.py` (needs no network; the node fixture `tests/fixtures/tv_lite_runtime.js` runs
+  the real tv-lite in a fake TV runtime when `node` is installed).
+
+### Manual acceptance checklist on a real Samsung Orsay TV (2012–2014)
+
+1. PC and TV are on the same home Wi-Fi/LAN. Start KINOSOTA Player, sign in.
+2. Open «ТВ» → tab «Older TVs» → turn on «Enable TV bridge». Status is «Running», the Start Parameter
+   `http://<LAN IP>:<port>/tv/<key>/start.json` is shown; «Copy» puts it on the clipboard.
+3. TV: Media Station X → Settings → Start Parameter → enter the address → open «ENTER KINOSOTA TV».
+   The TV opens the packaged portal **without a second PIN** (the PC session is used).
+4. Home shelves, search and the voice-over / source choice load; posters are visible.
+5. Start a film: pre-roll ad → KINOSOTA intro → film. In the player «Active connections» becomes ≥ 1.
+6. Seek forward/backward on the TV (Range requests) - playback resumes without restarting the portal.
+7. Close the player window with the bridge on: it hides to the tray, the film on the TV keeps playing; tray
+   menu shows the bridge status; «Open» brings the window back (also a second launch of the app does).
+8. While the film plays the PC does not go to sleep; stop the film (or press Back to the portal):
+   within about two minutes the sleep lock is released (idle bridge never blocks sleep).
+9. Change the network (Wi-Fi → cable) or wait for a new DHCP address: within 5 s the Start Parameter updates.
+10. Press «Reset key»: the old address stops working (404) and a running film stops; enter the new address.
+11. Sign out in the player: the TV portal answers «Sign in to KINOSOTA Player on the PC».
+12. Turn the bridge off (switch or tray): the TV loses the connection, the app window returns, no port stays open.

@@ -27,10 +27,14 @@ window.addEventListener('vite:preloadError', (event) => {
 // /tv portal: on-screen diagnostics console (?debug=1, Info, 3x Red/Blue, auto-open on fatal playback errors).
 if (window.location.pathname === '/tv' || window.location.pathname.startsWith('/tv/')) installTvDebugConsole()
 
-const app = createApp(App)
-app.use(router)
-app.mount('#app')
-installPasswordVisibility()
+// frontend/index.html flags TVs that cannot run this bundle (Orsay / NetCast / no ES modules or Proxy / Chrome < 64):
+// they keep the static "use the KINOSOTA Player TV bridge" notice and never mount the SPA.
+if (!(window as unknown as { __KINOSOTA_TV_LEGACY__?: boolean }).__KINOSOTA_TV_LEGACY__) {
+  const app = createApp(App)
+  app.use(router)
+  app.mount('#app')
+  installPasswordVisibility()
+}
 
 // Bounded first-touch attribution, no raw URL/referrer/query persistence.
 try {

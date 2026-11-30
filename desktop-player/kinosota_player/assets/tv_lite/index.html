@@ -5,13 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="robots" content="noindex">
 <title>KINOSOTA TV</title>
-<link rel="icon" type="image/x-icon" href="/favicon.ico">
+<link rel="icon" type="image/svg+xml" href="kinosota-icon.svg">
 <!--
-  KINOSOTA Lite TV Portal v2 (TV_MULTI_EPOCH_PORTAL_SPEC.md §4).
+  KINOSOTA Lite TV Portal v2, packaged in KINOSOTA Player and served by its local LAN TV bridge.
   Lampa-grade Smart TV interface for 2012–2017 Smart TVs (Samsung Orsay WebKit 537, LG Netcast/webOS, Android boxes).
   Strict ES5, hardware accelerated CSS without backdrop-filter, XHR with Promise polyfill.
 -->
-<link rel="stylesheet" href="/assets/tv-lite.css?v=15">
+<link rel="stylesheet" href="tv-lite.css?v=15">
 </head>
 <body>
 <!-- Samsung Orsay (2012-2014) core Infolink objects declared statically and off-screen (Lampa core/orsay.js parity).
@@ -27,7 +27,7 @@
     <!-- Left Navigation Sidebar (Lampa style) -->
     <div id="lite-sidebar" class="lite-sidebar">
         <div class="lite-logo">
-            <img class="lite-logo-icon" src="/brand/kinosota-icon.svg" width="34" height="34" alt="">
+            <img class="lite-logo-icon" src="kinosota-icon.svg" width="34" height="34" alt="">
             <span class="wordmark lite-logo-text"><span class="wordmark-highlight">KINO</span><span class="wordmark-honey">SOTA</span></span>
         </div>
         <div class="lite-menu" id="lite-menu">
@@ -246,6 +246,7 @@
 
     <div id="lite-toast" class="lite-toast is-hidden"></div>
 </div>
-<script src="/assets/tv-lite.js?v=15"></script>
+<script src="bridge-config.js"></script>
+<script src="tv-lite.js?v=15"></script>
 </body>
 </html>

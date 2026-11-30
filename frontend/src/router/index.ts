@@ -66,6 +66,10 @@ const router = createRouter({
       component: RegisterView
     },
     { path: '/player', name: 'desktop-player', component: () => import('@/views/DesktopPlayerView.vue') },
+    // The legacy /tv/lite portal is gone from the public edge: old bookmarks land on /tv
+    // (TVs that cannot run /tv get the KINOSOTA Player TV-bridge notice from index.html).
+    { path: '/tv/lite', redirect: '/tv' },
+    { path: '/tv/lite/:pathMatch(.*)*', redirect: '/tv' },
     // KINOSOTA TV layer (Media Station X / Smart TV browsers): own lazy chunk, no site header/footer.
     { path: '/tv', name: 'tv-home', component: () => import('@/views/tv/TvHomeView.vue'), meta: { tvLayer: true } },
     // TV sign-in by QR code / short code (device flow): no typing with the remote.

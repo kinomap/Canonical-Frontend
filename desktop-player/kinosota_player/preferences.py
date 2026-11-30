@@ -178,6 +178,13 @@ class Preferences:
         if key not in ('interface_language','title_language') or value not in ('ru','en'):
             raise ValueError('Unsupported preference')
         self.settings.setValue(key,value);self.settings.sync()
+    def get_value(self,key,default=''):
+        if not str(key).startswith('tv_bridge_'):raise ValueError('Unsupported preference')
+        value=self.settings.value(key,default)
+        return default if value is None else value
+    def set_value(self,key,value):
+        if not str(key).startswith('tv_bridge_'):raise ValueError('Unsupported preference')
+        self.settings.setValue(key,str(value));self.settings.sync()
     def get_remember_session(self):
         val=self.settings.value('remember_session','true')
         return str(val).lower() not in ('false','0','no')
@@ -240,4 +247,28 @@ TEXT.update({
  'Обновление KINOSOTA Player':'KINOSOTA Player update',
  'Не закрывайте приложение':'Do not close the application',
  'Идёт установка обновления и перезапуск. Управление временно заблокировано до завершения процесса.':'Installing the update and restarting. Controls are locked until the process finishes.',
+})
+
+# 0.3.0 (unreleased): «ТВ» section and the local LAN TV bridge for legacy Smart TVs.
+TEXT.update({
+ 'ТВ':'TV','Смотреть на телевизоре':'Watch on your TV',
+ 'Современные ТВ (Tizen, webOS, Android TV)':'Modern TVs (Tizen, webOS, Android TV)',
+ 'Старые ТВ (Samsung Orsay и аналоги — через ПК-мост)':'Older TVs (Samsung Orsay and similar, via the PC bridge)',
+ 'Подключение напрямую, без компьютера: телевизор берёт видео прямо с медиасервера.':'Direct connection, no computer needed: the TV takes video straight from the media server.',
+ 'Установите на телевизор приложение Media Station X (Tizen, webOS, Android TV).':'Install Media Station X on your TV (Tizen, webOS, Android TV).',
+ 'Откройте Media Station X → Настройки → Start Parameter и введите: www.kinosota.devs.surf':'Open Media Station X → Settings → Start Parameter and enter: www.kinosota.devs.surf',
+ 'Запустите KINOSOTA на экране телевизора и войдите по PIN-коду. Компьютер для этого не нужен.':'Start KINOSOTA on the TV screen and sign in with the PIN code. No computer is needed.',
+ 'Компьютер и телевизор должны быть в одной домашней сети Wi-Fi / LAN.':'The computer and the TV must be on the same home Wi-Fi / LAN network.',
+ 'Включите «ТВ-мост» и скопируйте адрес ниже. Приложение должно оставаться запущенным: при закрытии окна оно сворачивается в трей, пока мост включён.':'Turn on the TV bridge and copy the address below. The app must stay running: closing the window minimises it to the tray while the bridge is on.',
+ 'На телевизоре откройте Media Station X → Настройки → Start Parameter, введите этот адрес и войдите в KINOSOTA TV. Повторный PIN-код не нужен: используется ваш вход в плеере.':'On the TV open Media Station X → Settings → Start Parameter, enter this address and open KINOSOTA TV. No second PIN is needed: your sign-in in the player is used.',
+ 'Включить ТВ-мост':'Turn on the TV bridge','Запущен':'Running','Остановлен':'Stopped',
+ 'Активных подключений:':'Active connections:','Start Parameter для Media Station X':'Start Parameter for Media Station X',
+ 'Включите ТВ-мост, чтобы получить адрес':'Turn on the TV bridge to get the address',
+ 'Media Station X → Настройки → Start Parameter. Адрес содержит личный ключ: не публикуйте его.':'Media Station X → Settings → Start Parameter. The address contains your personal key: do not share it.',
+ 'Сбросить ключ':'Reset key','Адрес скопирован.':'Address copied.',
+ 'Ключ сброшен: старый адрес больше не работает. Введите новый на телевизоре.':'Key reset: the old address no longer works. Enter the new one on the TV.',
+ 'Не удалось запустить ТВ-мост: порт недоступен.':'Could not start the TV bridge: the port is unavailable.',
+ 'Открыть KINOSOTA Player':'Open KINOSOTA Player','Остановить ТВ-мост':'Stop the TV bridge','Выйти из приложения':'Quit',
+ 'ТВ-мост продолжает работать в трее.':'The TV bridge keeps running in the tray.',
+ 'ТВ-мост: запущен':'TV bridge: running','ТВ-мост: остановлен':'TV bridge: stopped','подключений':'connections',
 })
