@@ -81,6 +81,8 @@ const streamError = ref('')
 const streamLoading = ref(false)
 /** From «Смотреть в браузере» until the video really plays; cleared on an error or stop. */
 const launching = ref(false)
+/** The intro clip is over and the film's frames are still not there: the only text the launch screen ever shows (as VideoPlayer). */
+const waitingFilm = ref(false)
 /** A fresh intro for every start: it restarts from its first frame with full sound. */
 const introKey = ref(0)
 const root = ref<HTMLElement | null>(null)
@@ -176,6 +178,7 @@ async function startPlayback(force = false) {
   introOn = introEnabledFor(introConfig.value, 'browser_torrents')
   refusedReady = false
   launching.value = true
+  waitingFilm.value = false
   introKey.value++
   introStart = introClock.now()
   clearTimeout(introHold); introHold = undefined
@@ -239,6 +242,7 @@ function stopPlayback() {
   clearTimeout(filmLimit)
   filmWarm = false
   refusedReady = false
+  waitingFilm.value = false
   introGone.value = false
   adsRequested.value = false
   soundLocked.value = false
@@ -337,12 +341,15 @@ function handoff() {
   if (introOn) {
     // Never before the minimum, nor before the film's frames are ready; a film not ready at the mark: the clip plays to its end.
     if (!introGate?.open(filmReady(), clipEnded)) {
+      // A status only once the clip has played out and the film is still not there; never over a moving intro.
+      waitingFilm.value = clipEnded && introRemaining(introStart) <= 0
       if (filmWarm && !adsRequested.value) v?.pause() // The ready film holds, paused and muted, under the intro.
       const wait = introRemaining(introStart)
       if (wait > 0 && !introHold) introHold = setTimeout(() => { introHold = undefined; handoff() }, wait)
       return
     }
   } else if (!filmReady() && !(!adsRequested.value && adsRef.value?.preroll === 'ready')) return
+  waitingFilm.value = false
   if (adsSettled.value || (!adsRequested.value && adsRef.value?.preroll === 'none')) {
     // No pre-roll: Intro (>= 5 s, and on for as long as the film needs) → film, as soon as it has frames.
     if (v && filmWarm) {
@@ -416,6 +423,7 @@ function onIntroStarted(result: string) { if (result === 'blocked') onIntroClip(
 // Zero-Gap: the intro stays over the ad until the ad picture really moves (`playing`), then dissolves over it.
 function dropIntro() {
   clearTimeout(adReveal)
+  waitingFilm.value = false
   if (launching.value && adsRequested.value) introGone.value = true
 }
 watch(() => !!(adsRef.value?.playing || adsRef.value?.blocked), (on) => { if (on) dropIntro() })
@@ -507,12 +515,9 @@ defineExpose({ startPlayback, playInBrowser })
           @playing="onProgress"
           @timeupdate="onTime"
         />
-        <div class="launch-overlay" :class="{ 'is-hidden': !launching || introGone, 'is-handoff': adsRequested }" role="status" aria-live="polite" :aria-hidden="launching && !introGone ? undefined : 'true'" data-testid="launch-overlay">
+        <div class="launch-overlay" :class="{ 'is-hidden': !launching || introGone }" :style="{ transitionDuration: DISSOLVE_MS + 'ms' }" role="status" aria-live="polite" :aria-hidden="launching && !introGone ? undefined : 'true'" data-testid="launch-overlay">
           <CinemaIntro :key="introKey" :active="launching && !introGone" :fade-ms="DISSOLVE_MS" target="browser_torrents" class="launch-intro" @started="onIntroStarted" @finished="onIntroClip" />
-          <div class="launch-caption">
-            <p class="launch-title">Запуск воспроизведения…</p>
-            <p class="launch-hint">{{ streamUrl ? 'Загружаем первые секунды видео…' : 'Подготовка потока…' }}</p>
-          </div>
+          <div v-if="waitingFilm && !introGone" class="launch-wait" data-testid="launch-wait"><span class="launch-wait__dot"></span>Загружаем фильм…</div>
         </div>
         <button v-if="soundLocked && !issue && !launching" type="button" class="sound-btn" @click="enableSound">Включить звук</button>
         <AdPlaybackContainer v-if="tmdbId" :key="adKey" ref="adsRef" :main="video" :source="streamUrl || ''" :requested="adsRequested || (!launching && !!streamUrl)" :covered="launching && !introGone" host-starts surface="torrent_browser" :torrent-kind="kind" :tmdb-id="tmdbId" :season="adSeason" :episode="adEpisode" @settled="onAdsSettled" />
@@ -553,15 +558,15 @@ defineExpose({ startPlayback, playInBrowser })
 .torrent-player :deep(.compatibility:not(.is-overlay)){border:0;border-radius:0}
 .torrent-video{width:100%;height:100%;object-fit:contain;display:block}
 /* The intro over the film: an opacity cross-dissolve (with a slight fade-shadow) once the film's first frame is decoded. */
-.launch-overlay{position:absolute;inset:0;z-index:2;isolation:isolate;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;box-sizing:border-box;background:#1d2e39;color:#fff;text-align:center;opacity:1;visibility:visible;filter:none;transition:opacity .9s cubic-bezier(.45,0,.55,1),filter .9s ease,visibility 0s linear 0s}
-.launch-overlay.is-hidden{opacity:0;visibility:hidden;pointer-events:none;filter:brightness(.82);transition:opacity .9s cubic-bezier(.45,0,.55,1),filter .9s ease,visibility 0s linear .9s}
-/* Intro → Pre-roll: the intro stays above the ad container while the ad loads, then dissolves away over it. */
-.launch-overlay.is-handoff{z-index:31}
-.launch-caption{position:relative;z-index:1;width:100%;box-sizing:border-box;padding:56px 24px 20px;background:linear-gradient(to bottom,rgba(7,11,14,0),rgba(7,11,14,.82))}
-.launch-title{margin:0;font-size:16px;line-height:24px;font-weight:600;text-shadow:0 1px 8px rgba(0,0,0,.6)}
-.launch-hint{margin:2px 0 0;font-size:13px;line-height:18px;color:#cfd8dc}
-@media (prefers-reduced-motion:reduce){.launch-overlay,.launch-overlay.is-hidden{transition:none}}
-.stop-btn{z-index:3;position:absolute;top:12px;right:12px;background:rgba(0,0,0,.7);color:#fff;border:1px solid rgba(255,255,255,.3);border-radius:8px;padding:6px 12px;min-height:36px;cursor:pointer;font-size:13px}
+.launch-overlay{position:absolute;inset:0;z-index:31;isolation:isolate;container-type:inline-size;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;box-sizing:border-box;color:#fff;text-align:center;opacity:1;transition:opacity .9s ease}
+.launch-overlay.is-hidden{opacity:0;pointer-events:none}
+.launch-wait{position:relative;z-index:3;display:flex;align-items:center;justify-content:center;gap:10px;box-sizing:border-box;max-width:calc(100% - 16px);margin:0 0 12%;padding:8px 16px;border-radius:999px;background:rgba(7,11,14,.72);font-size:14px;line-height:1.3;pointer-events:none}
+@container (max-width:420px){.launch-wait{gap:6px;padding:5px 10px;font-size:12px}}
+@container (max-width:240px){.launch-wait{padding:4px 8px;font-size:10px}}
+.launch-wait__dot{width:12px;height:12px;border-radius:50%;border:2px solid rgba(255,255,255,.35);border-top-color:#fff;animation:launch-wait-spin .9s linear infinite}
+@keyframes launch-wait-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.launch-overlay,.launch-overlay.is-hidden{transition:none}.launch-wait__dot{animation:none}}
+.stop-btn{z-index:32;position:absolute;top:12px;right:12px;background:rgba(0,0,0,.7);color:#fff;border:1px solid rgba(255,255,255,.3);border-radius:8px;padding:6px 12px;min-height:36px;cursor:pointer;font-size:13px}
 .sound-btn{z-index:3;position:absolute;top:12px;left:12px;background:rgba(0,0,0,.7);color:#fff;border:1px solid rgba(255,255,255,.3);border-radius:8px;padding:6px 12px;min-height:36px;cursor:pointer;font-size:13px}
 .stop-btn:focus-visible,.sound-btn:focus-visible{outline:2px solid #fff;outline-offset:2px}
 .voice-banner{display:flex;align-items:center;justify-content:space-between;gap:12px 16px;flex-wrap:wrap;padding:12px 16px;border-top:1px solid #313131;background:#10141c;color:#e8ecf4}

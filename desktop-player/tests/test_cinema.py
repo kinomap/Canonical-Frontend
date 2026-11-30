@@ -469,7 +469,13 @@ def test_the_splash_plays_the_intro_hides_text_and_becomes_the_film_window():
     splash.set_status('Буферизация видео…')
     assert not splash.status_label.isVisible()
     splash._long_wait()
-    assert splash.status_label.isVisible()  # The intro ended long ago: say what happens.
+    assert not splash.status_label.isVisible()  # The intro clip still plays: never the buffering line over it.
+    surface.presented_at = time.monotonic() - cinema.MIN_INTRO_MS / 1000 - 1  # The intro has played out...
+    surface.intro_frame_at = surface.presented_at
+    surface._decide_intro_gate()
+    surface.handles['intro'].props['eof-reached'] = True
+    splash._refresh_chrome()
+    assert splash.status_label.isVisible()  # ...and the film is still not there: say what happens.
     surface.load_film(URL)
     splash.fade_out()  # A caller's early «first frame» does not drop the intro under a warming film.
     assert splash.isVisible() and not splash.fading()

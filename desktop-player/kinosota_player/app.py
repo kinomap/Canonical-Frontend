@@ -457,6 +457,9 @@ class Window(QMainWindow):
     def selection(self,item,previous=None):
         self.play_button.setEnabled(bool(item) and not self.busy)
         self.selected_title.setText(movie_title(item.data(Qt.ItemDataRole.UserRole),self.title_language) if item else translate('Выберите фильм',self.language))
+    def _warm_in_surface(self,attempt):
+        check=getattr(self.engine,'warm_in_surface',None)
+        return bool(callable(check) and check(attempt))
     def _present_playback_splash(self,status_text):
         self.splash.set_status(status_text)
         if not self.splash.isVisible() or self.splash.fading() or (self.cinema is not None and self.cinema.phase=='idle'):
@@ -760,7 +763,8 @@ class Window(QMainWindow):
             ticket=self.api.torrent_ticket(choice['kind'],choice['tmdb_id'],choice.get('source_id'),choice.get('season'),choice.get('episode'))
             if cancelled():raise RuntimeError('Cancelled')
             # 0.1.8: wake the stream first: a cold torrent may need up to a minute for its first bytes.
-            if hasattr(self.api,'warm_stream'):self.api.warm_stream(ticket['stream_url'],cancelled)
+            # 0.2.9: not under the cinema surface on the first attempt: libmpv opens the stream at once (warm_in_surface).
+            if hasattr(self.api,'warm_stream') and not self._warm_in_surface(attempt):self.api.warm_stream(ticket['stream_url'],cancelled)
             if cancelled():raise RuntimeError('Cancelled')
             return ticket['stream_url'],ticket
         def start():
@@ -844,7 +848,7 @@ class Window(QMainWindow):
         def cancelled():return self.closed or epoch!=self.epoch or generation!=self.play_generation
         film_args=launch_args(meta)
         def resolve():
-            if hasattr(self.api,'warm_stream'):self.api.warm_stream(url,cancelled)
+            if hasattr(self.api,'warm_stream') and not self._warm_in_surface(attempt):self.api.warm_stream(url,cancelled)
             if cancelled():raise RuntimeError('Cancelled')
             return url
         def start():

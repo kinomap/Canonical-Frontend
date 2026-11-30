@@ -41,7 +41,12 @@ CLOSE_FADE_MS = 220   # ✕ over the film fades in on pointer movement and out C
 # The bottom share of the film window that belongs to mpv's OSC bar (0.35 bottombar: 56 of 720 virtual px, plus
 # margin): a press there is a seek / button press, never the start of a window move.
 OSC_BAND = 0.12
-LONG_WAIT_MS = 15000   # The intro has ended and the film is still buffering: say so.
+# 0.2.9: the buffering line is said only once the intro AND the Pre-roll are over and the film is still not
+# showing, after this short grace (a film that dissolves in at once never flashes it). Never over a playing clip.
+LONG_WAIT_MS = 1200
+WAIT_POLL_MS = 200
+# The splash is laid out for a 1280x720 window; fonts, padding, margins and radius follow the smaller side.
+BASE_W, BASE_H = 1280.0, 720.0
 # Delay between mpv reporting its first frame (IPC) and the splash fade-out (external mpv window only).
 FIRST_FRAME_FADE_DELAY_MS = 0
 
@@ -229,6 +234,8 @@ class DirectLaunchSplash(QWidget):
         self.error = False
         self.film_mode = False
         self.long_wait = False
+        self._clips_done_at = None
+        self._scale_key = None
         self.target_screen = None
         self.cinema = None
         self.backdrop = None
@@ -301,9 +308,8 @@ class DirectLaunchSplash(QWidget):
         self.fade_animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
         self.fade_animation.finished.connect(self._fade_finished)
         self.long_wait_timer = QTimer(self)
-        self.long_wait_timer.setSingleShot(True)
-        self.long_wait_timer.setInterval(LONG_WAIT_MS)
-        self.long_wait_timer.timeout.connect(self._long_wait)
+        self.long_wait_timer.setInterval(WAIT_POLL_MS)  # Polls the prestart: see _wait_tick.
+        self.long_wait_timer.timeout.connect(self._wait_tick)
         self._install_backdrop(cinema)
         self._update_texts()
 
@@ -407,6 +413,7 @@ class DirectLaunchSplash(QWidget):
             self.cinema.present()
             if not self.film_mode and not self.long_wait_timer.isActive():
                 self.long_wait = False
+                self._clips_done_at = None
                 self.long_wait_timer.start()
         self._refresh_chrome()
 
@@ -466,6 +473,28 @@ class DirectLaunchSplash(QWidget):
             self._fade_close(0.0)
         self._refresh_chrome()
 
+    def _clips_active(self):
+        """The intro clip or a Pre-roll still owns the screen (never the film's buffering text over it)."""
+        check = getattr(self.cinema, 'prestart_clip_active', None)
+        return bool(callable(check) and check())
+
+    def _wait_tick(self):
+        """The text starts counting only when the last prestart clip has ended and the film is still not on screen."""
+        if self.film_mode or self.cinema is None:
+            self.long_wait_timer.stop()
+            return
+        if self._clips_active():
+            self._clips_done_at = None
+            if self.long_wait:
+                self.long_wait = False
+                self._refresh_chrome()
+            return
+        now = time.monotonic()
+        if self._clips_done_at is None:
+            self._clips_done_at = now
+        if not self.long_wait and (now - self._clips_done_at) * 1000 >= LONG_WAIT_MS:
+            self._long_wait()
+
     def _long_wait(self):
         self.long_wait = True
         self._refresh_chrome()
@@ -474,12 +503,13 @@ class DirectLaunchSplash(QWidget):
         """Over the intro only □ / ✕ stay; over the film ✕ follows the pointer; the status shows on errors or a long wait."""
         cinema = self.cinema is not None
         self.brand_label.setVisible(not cinema)
-        show_status = not self.film_mode and (not cinema or self.error or self.long_wait)
+        show_status = not self.film_mode and (not cinema or self.error or (self.long_wait and not self._clips_active()))
         self.status_label.setVisible(show_status)
         self.hint_label.setVisible(show_status)
         self.status_label.setProperty('cinema', 'true' if cinema else 'false')
         self.status_label.style().unpolish(self.status_label)
         self.status_label.style().polish(self.status_label)
+        self._apply_scale()
         self.resize_button.setVisible(not self.film_mode)
         tip = 'Закрыть плеер' if self.film_mode else 'Отменить запуск'
         self.close_button.setToolTip(tip)
@@ -564,13 +594,37 @@ class DirectLaunchSplash(QWidget):
         if self.backdrop is not None:
             self.backdrop.setGeometry(self.rect())
             self.backdrop.lower()
-        height = max(1, self.height())
-        for label, size in ((self.status_label, height / 30), (self.hint_label, height / 60),
-                            (self.brand_label, height / 55)):
+        self._apply_scale()
+
+    def _scale(self):
+        return max(0.2, min(self.width() / BASE_W, self.height() / BASE_H, 1.5))
+
+    def _apply_scale(self):
+        """0.2.9: text, plate, margins and radius follow the window on both axes; the plate never outgrows it."""
+        scale = self._scale()
+        left, top, right, bottom = (max(4, round(v * scale)) for v in (24, 18, 18, 24))
+        status_px = int(min(max(24 * scale, 7), 30))
+        hint_px = int(min(max(12 * scale, 6), 18))
+        brand_px = int(min(max(13 * scale, 7), 18))
+        pad_y, pad_x, radius = max(2, round(10 * scale)), max(4, round(18 * scale)), max(3, round(12 * scale))
+        spacing = max(2, round(12 * scale))
+        available = max(1, self.width() - left - right)
+        cinema = self.cinema is not None
+        key = (left, top, right, bottom, status_px, hint_px, brand_px, pad_y, pad_x, radius, spacing, available, cinema)
+        if key == self._scale_key:
+            return
+        self._scale_key = key
+        layout = self.layout()
+        layout.setContentsMargins(left, top, right, bottom)
+        layout.setSpacing(spacing)
+        for label, size in ((self.status_label, status_px), (self.hint_label, hint_px), (self.brand_label, brand_px)):
             font = label.font()
-            font.setPixelSize(int(min(max(size, 12), 30 if label is self.status_label else 18)))
+            font.setPixelSize(size)
             label.setFont(font)
-        self.status_label.setMaximumWidth(max(240, int(self.width() * 0.8)))
+        self.status_label.setStyleSheet(
+            f'background: rgba(7, 11, 14, 0.62); border-radius: {radius}px; padding: {pad_y}px {pad_x}px;' if cinema else '')
+        self.status_label.setMaximumWidth(max(1, int(available * 0.9)))
+        self.hint_label.setMaximumWidth(available)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -1143,7 +1197,8 @@ class DirectPlayer(QObject):
                         close = getattr(ad_api, 'close', None)
                         if callable(close):
                             close()
-            if hasattr(api, 'warm_stream'):
+            check = getattr(self.engine, 'warm_in_surface', None)
+            if hasattr(api, 'warm_stream') and not (callable(check) and check(attempt)):
                 api.warm_stream(url, lambda: generation != self.generation)
             if generation != self.generation:
                 return False

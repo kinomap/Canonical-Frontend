@@ -199,8 +199,15 @@ describe('player proportions, launch screen and closing the codec notice',()=>{
   expect(video).not.toContain('max-height')
   expect(rule('.launch-overlay')).toContain('transition:opacity .9s')
   expect(rule('.launch-overlay.is-hidden')).toContain('opacity:0')
+  // The same cross-dissolve as the Telegram player: opacity only, one constant layer, no filter, no z-index jump.
+  expect(rule('.launch-overlay')).not.toContain('filter')
+  expect(rule('.launch-overlay.is-hidden')).not.toContain('filter')
+  expect(playerSource).not.toContain('.launch-overlay.is-handoff')
+  expect(playerSource).not.toContain('launch-caption')
+  // Keep ✕ Закрыть плеер clickable above .launch-overlay (z-index:31) during intro.
+  expect(Number(rule('.stop-btn').match(/z-index:(\d+)/)?.[1])).toBeGreaterThan(Number(rule('.launch-overlay').match(/z-index:(\d+)/)?.[1]))
  })
- it('shows «Запуск воспроизведения…» in the same box until the stream plays, then fades it out',async()=>{
+ it('shows the intro (and no caption) in the same box until the stream plays, then fades it out',async()=>{
   let issue!:(value:unknown)=>void
   api.playbackTicket.mockReturnValue(new Promise(resolve=>{issue=resolve}))
   const w=mount(Player,{...options,props:{access:true,accessError:false,kind:'movie',tmdbId:21,ready:true,poster:'/poster.jpg'}})
@@ -209,7 +216,8 @@ describe('player proportions, launch screen and closing the codec notice',()=>{
   expect(w.get('[data-testid="torrent-video-wrap"]').attributes('aria-busy')).toBe('true')
   expect(w.find('video.torrent-video').exists()).toBe(false)
   expect(overlay().classes()).not.toContain('is-hidden');expect(overlay().attributes('role')).toBe('status')
-  expect(overlay().text()).toContain('Запуск воспроизведения…');expect(overlay().text()).toContain('Подготовка потока…')
+  // No permanent caption over the intro (the Telegram player shows none either).
+  expect(overlay().text()).toBe('');expect(w.text()).not.toContain('Запуск воспроизведения');expect(w.text()).not.toContain('Подготовка потока')
   // The KINOSOTA intro replaces the spinner: first-frame poster at once, WebM and MP4 sources, no reels.
   expect(overlay().find('.launch-spinner').exists()).toBe(false);expect(overlay().find('svg').exists()).toBe(false)
   const intro=overlay().get('[data-testid="cinema-intro"] video')
@@ -217,7 +225,7 @@ describe('player proportions, launch screen and closing the codec notice',()=>{
   expect(intro.findAll('source').map(s=>s.attributes('src'))).toEqual([nodeIntroUrl('default','v1.webm'),nodeIntroUrl('default','v1.mp4')])
   issue(ticket('https://media.example/stream/21.mp4'));await flushPromises()
   expect(w.get('video.torrent-video').attributes('src')).toBe('https://media.example/stream/21.mp4')
-  expect(overlay().classes()).not.toContain('is-hidden');expect(overlay().text()).toContain('Загружаем первые секунды видео…')
+  expect(overlay().classes()).not.toContain('is-hidden');expect(overlay().text()).toBe('');expect(w.text()).not.toContain('Загружаем первые секунды')
   const el=w.get('video.torrent-video'),film=el.element as HTMLVideoElement
   let paused=true,time=0,width=0
   const play=vi.fn(()=>Promise.resolve())

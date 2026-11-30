@@ -76,7 +76,8 @@ describe('Web Torrent pre-roll: Intro → Pre-roll → film',()=>{
   const ad=w.get('.ad-playback-container')
   expect(ad.classes()).toContain('visible')
   // Zero-Gap: the intro stays above the ad container until the ad picture really moves...
-  expect(overlay(w).classes()).toContain('is-handoff')
+  // (one constant layer above the ad: no z-index jump, no brightness filter, as the Telegram player's .vp-intro)
+  expect(overlay(w).classes()).not.toContain('is-handoff')
   expect(overlay(w).classes()).not.toContain('is-hidden')
   // ...and never shows «Загрузка рекламы…» under it.
   expect(w.text()).not.toContain('Загрузка рекламы')
@@ -287,6 +288,41 @@ describe('Web Torrent pre-roll: Intro → Pre-roll → film',()=>{
    expect(overlay(w).classes()).toContain('is-hidden')
    expect(film.muted).toBe(false)
   }finally{vi.unstubAllGlobals()}
+ })
+
+
+ it('has no caption over the playing intro; «Загружаем фильм…» appears only once the clip is over and the film still has no frames, and goes at the hand-over',async()=>{
+  vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']})
+  vi.mocked(introClock.now).mockImplementation(()=>Date.now())
+  request.mockImplementation(plan([]))
+  const w=await start();await flushPromises()
+  const wait=()=>w.find('[data-testid="launch-wait"]')
+  expect(wait().exists()).toBe(false);expect(overlay(w).text()).toBe('')
+  await vi.advanceTimersByTimeAsync(MIN_INTRO_MS+1000);await flushPromises()
+  expect(wait().exists()).toBe(false) // the clip still moves: nothing is written over it
+  await w.get('.cinema-intro video').trigger('ended');await flushPromises()
+  expect(wait().exists()).toBe(true);expect(wait().text()).toContain('Загружаем фильм')
+  expect(overlay(w).classes()).not.toContain('is-hidden') // a held frame, never a black screen
+  await frames(w);await vi.advanceTimersByTimeAsync(100);await flushPromises()
+  expect(wait().exists()).toBe(false)
+  expect(overlay(w).classes()).toContain('is-hidden') // the same opacity cross-dissolve as the Telegram player
+  expect(overlay(w).attributes('style')).toContain('transition-duration: 900ms')
+ })
+
+ it('an intro handed over to a pre-roll never shows a caption, neither before nor during the ad',async()=>{
+  vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']})
+  vi.mocked(introClock.now).mockImplementation(()=>Date.now())
+  request.mockImplementation(plan([{id:'pre',kind:'pre',at_sec:0}]))
+  const w=await start();await flushPromises()
+  const ad=w.get('.ad-playback-container'),media=ad.get('video')
+  await media.trigger('canplay')
+  await frames(w)
+  await vi.advanceTimersByTimeAsync(MIN_INTRO_MS);await flushPromises()
+  expect(ad.classes()).toContain('visible')
+  expect(w.find('[data-testid="launch-wait"]').exists()).toBe(false)
+  expect(w.text()).not.toContain('Запуск воспроизведения')
+  await media.trigger('playing');await flushPromises()
+  expect(overlay(w).classes()).toContain('is-hidden');expect(w.find('[data-testid="launch-wait"]').exists()).toBe(false)
  })
 
  it('an ad service that never answers lets the film go on after 5 s',async()=>{
