@@ -81,6 +81,16 @@ export function pausedFilmReady(media: HTMLMediaElement | null | undefined, susp
 export type FilmBytes = 'ready' | 'failed' | 'timeout'
 export const FILM_PROBE_RANGE = 'bytes=0-65535'
 export const FILM_PROBE_TIMEOUT_MS = 12_000
+/** A cold torrent / a warming node answers these while its first bytes are on their way: not dead, ask again. */
+export const TRANSIENT_FILM_STATUSES: ReadonlySet<number> = new Set([502, 503, 408, 425, 429])
+export const FILM_PROBE_RETRY_MS = 1500
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+        const timer = setTimeout(done, ms)
+        function done() { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve() }
+        signal?.addEventListener('abort', done, { once: true })
+    })
+}
 /**
  * The film's first bytes, asked straight of its Media Node with one Range request (never via this site):
  * for Smart TVs, whose single hardware decoder cannot buffer the film under the playing intro, and for
@@ -97,7 +107,14 @@ export async function probeFilmBytes(url: string, options: { signal?: AbortSigna
     options.signal?.addEventListener('abort', forward, { once: true })
     try {
         const response = await fetcher(url, { headers: { Range: FILM_PROBE_RANGE }, credentials: 'omit', cache: 'no-store', signal: controller?.signal })
-        if (response.status !== 200 && response.status !== 206) return 'failed'
+        if (response.status !== 200 && response.status !== 206) {
+            if (!TRANSIENT_FILM_STATUSES.has(response.status)) return 'failed'
+            // 503 / 502 / 408 / 425 / 429: the stream is warming up. Wait a moment, then the caller asks again
+            // (until FILM_WAIT_LIMIT_MS) exactly as after a timeout; never a final 'failed' for a cold torrent.
+            void response.body?.cancel?.()?.catch?.(() => { })
+            await pause(FILM_PROBE_RETRY_MS, options.signal)
+            return 'timeout'
+        }
         const reader = response.body?.getReader?.()
         if (!reader) return 'ready'
         const first = await reader.read()
@@ -259,6 +276,7 @@ export function loadIntroConfig(options: { force?: boolean; fetcher?: typeof fet
             const config = sanitizeIntroConfig(await response.json())
             if (!config) throw new Error('intro config rejected')
             introConfig.value = config
+            rememberIntroHint(config)
             try { storage()?.setItem(INTRO_CACHE_KEY, JSON.stringify({ at: Date.now(), config })) } catch { /* private mode */ }
             return config
         } catch {
@@ -281,10 +299,34 @@ export function introSources(config: IntroConfig): IntroSource[] {
     return sources
 }
 
+/**
+ * What a Smart TV may paint at once (the intro's still / poster) before the fresh answer arrives: the last known
+ * non-secret metadata of the intro, kept across launches (sessionStorage is empty on every TV app start).
+ * Only images, never the clip; the fresh loadIntroConfig() always decides whether the intro plays at all.
+ */
+export const INTRO_HINT_KEY = 'kinosota.tv-intro-hint.v1'
+function persistent(): Storage | null {
+    try { return typeof localStorage === 'undefined' ? null : localStorage } catch { return null }
+}
+export function rememberIntroHint(config: IntroConfig): void {
+    if (!config.still_url && !config.poster_url) return
+    try { persistent()?.setItem(INTRO_HINT_KEY, JSON.stringify({ version: config.version, still_url: config.still_url, poster_url: config.poster_url })) } catch { /* private mode */ }
+}
+export function introPosterHint(): string {
+    const live = introConfig.value
+    if (live.poster_url || live.still_url) return live.poster_url || live.still_url
+    try {
+        const raw = persistent()?.getItem(INTRO_HINT_KEY)
+        const parsed = raw ? JSON.parse(raw) as { poster_url?: unknown; still_url?: unknown } : null
+        return safeIntroUrl(parsed?.poster_url) ?? safeIntroUrl(parsed?.still_url) ?? ''
+    } catch { return '' }
+}
+
 /** Test helper: forget the cached answer. */
 export function resetIntroConfigForTests() {
     inflight = null
     try { storage()?.removeItem(INTRO_CACHE_KEY) } catch { /* ignore */ }
+    try { persistent()?.removeItem(INTRO_HINT_KEY) } catch { /* ignore */ }
     introConfig.value = { ...NO_INTRO }
 }
 

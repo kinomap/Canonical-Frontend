@@ -23,7 +23,7 @@ export const TIZEN_MEDIA_KEYS = ['MediaPlay', 'MediaPause', 'MediaPlayPause', 'M
  */
 const TV_HTTP_HOSTS = new Set(['watch.scenrix.com', 'www.watch.scenrix.com'])
 /** Media Nodes (tg-node-N, torrent-node-N, node-N) serve HTTPS only (port 80 is closed): never downgraded. */
-const MEDIA_NODE_HOST = /^(?:(?:tg|torrent)-)?node-\d{1,3}\./i
+const MEDIA_NODE_HOST = /^(?:(?:tg|torrent)-)?node(?:-\d{1,3})?\./i
 
 export interface NativeTrackOption {
   index: number
@@ -39,6 +39,9 @@ export interface NativePlayerCallbacks {
   onTracksChanged: (audioTracks: NativeTrackOption[], subtitleTracks: NativeTrackOption[]) => void
   onEnded: () => void
   onError: () => void
+  /** Optional: the picture was started / paused (by the remote or by the engine itself). */
+  onPlay?: () => void
+  onPause?: () => void
 }
 
 export interface NativePlayerController {
@@ -103,6 +106,9 @@ export interface PlayerAdapter {
   setAudio: (listIndex: number) => void
   setSubtitle: (listIndex: number) => void
   stop: () => void
+  getCurrentTime: () => number
+  getDuration: () => number
+  isPaused: () => boolean
 }
 
 export function normalizeTvMediaUrl(url: string): string {
@@ -290,7 +296,7 @@ export function createTizenAvplayController(
     },
     pause() {
       if (destroyed || !prepared) return
-      try { avplay.pause() } catch { /* ignored */ }
+      try { avplay.pause(); callbacks.onPause?.() } catch { /* ignored */ }
     },
     seekTo(seconds: number) {
       if (destroyed || !prepared) return
@@ -417,5 +423,151 @@ export function createTizenAvplayAdapter(callbacks: NativePlayerCallbacks): Play
       current?.destroy()
       current = null
     },
+    getCurrentTime: () => current?.getCurrentTime() ?? 0,
+    getDuration: () => current?.getDuration() ?? 0,
+    isPaused: () => current?.isPaused() ?? true,
+  }
+}
+
+export interface Html5AdapterOptions {
+  /** The browser refused a start with sound: the clip plays muted and the viewer is told to press OK. */
+  onSoundBlocked?: (blocked: boolean) => void
+}
+
+/**
+ * PlayerAdapter over ONE <video> element for Smart TVs without AVPlay (webOS, Android TV / Google TV, Fire TV, Bravia,
+ * VIDAA, HbbTV, any TV browser). The intro, the pre-roll, the mid / post-roll and the film are played in turn on that
+ * single element: before each next clip it is stopped and released (src removed + load()) and the TV gets
+ * DECODER_RELEASE_MS to free its hardware decoder. There is never a second <video> (no background warm-up of the
+ * ad), no crossorigin and no AudioContext on a TV <video>.
+ */
+export function createHtml5TvAdapter(
+  getVideo: () => HTMLVideoElement | null,
+  callbacks: NativePlayerCallbacks,
+  options: Html5AdapterOptions = {},
+): PlayerAdapter {
+  let element: HTMLVideoElement | null = null
+  let unbind: (() => void) | null = null
+  let token = 0
+  let hadClip = false
+  let opened = false
+
+  const duration = () => { const value = element?.duration ?? 0; return Number.isFinite(value) && value > 0 ? value : 0 }
+  const time = () => Math.max(0, element?.currentTime || 0)
+  const label = (track: { label?: string; language?: string }, index: number, fallback: string) =>
+    track.label?.trim() || (track.language ? track.language.toUpperCase() : '') || `${fallback} ${index + 1}`
+
+  function tracks(): { audio: NativeTrackOption[]; text: NativeTrackOption[] } {
+    const audio: NativeTrackOption[] = []
+    const list = (element as unknown as { audioTracks?: { length: number; [i: number]: { enabled: boolean; label?: string; language?: string } } } | null)?.audioTracks
+    if (list) for (let i = 0; i < list.length; i++) audio.push({ index: i, label: label(list[i], i, 'Дорожка'), active: list[i].enabled })
+    const text: NativeTrackOption[] = [{ index: -1, label: 'Выкл', active: true }]
+    const subs = element?.textTracks
+    if (subs) {
+      for (let i = 0; i < subs.length; i++) {
+        const track = subs[i]
+        if (track.kind !== 'subtitles' && track.kind !== 'captions') continue
+        const showing = track.mode === 'showing'
+        if (showing) text[0].active = false
+        text.push({ index: i, label: label(track, i, 'Субтитры'), active: showing })
+      }
+    }
+    return { audio, text }
+  }
+
+  function bind(video: HTMLVideoElement): () => void {
+    const hooks: Array<[string, () => void]> = [
+      ['play', () => callbacks.onPlay?.()],
+      ['pause', () => callbacks.onPause?.()],
+      ['playing', () => callbacks.onPlaying()],
+      ['waiting', () => callbacks.onWaiting()],
+      ['canplay', () => callbacks.onCanPlay()],
+      ['timeupdate', () => callbacks.onTimeUpdate(time(), duration())],
+      ['durationchange', () => callbacks.onTimeUpdate(time(), duration())],
+      ['loadedmetadata', () => { const found = tracks(); callbacks.onTracksChanged(found.audio, found.text) }],
+      ['ended', () => callbacks.onEnded()],
+      ['error', () => { if (opened && video.getAttribute('src')) callbacks.onError() }],
+    ]
+    hooks.forEach(([name, fn]) => video.addEventListener(name, fn))
+    return () => hooks.forEach(([name, fn]) => video.removeEventListener(name, fn))
+  }
+
+  function start(): void {
+    const video = element
+    if (!video) return
+    let started: Promise<void> | undefined
+    try { started = video.play() as Promise<void> | undefined } catch { return }
+    started?.catch?.((error: { name?: string }) => {
+      if (error?.name !== 'NotAllowedError') return
+      // A TV browser that refuses a start with sound: play muted and say so (OK brings the sound in).
+      video.muted = true
+      options.onSoundBlocked?.(true)
+      try { (video.play() as Promise<void> | undefined)?.catch?.(() => callbacks.onPause?.()) } catch { callbacks.onPause?.() }
+    })
+  }
+
+  return {
+    engine: 'HTML5',
+    open(url: string) {
+      const video = getVideo()
+      if (!video) return false
+      if (element !== video) { unbind?.(); element = video; unbind = bind(video) }
+      const mine = ++token
+      const begin = () => {
+        if (mine !== token || element !== video) return
+        opened = true
+        video.muted = false
+        options.onSoundBlocked?.(false)
+        video.setAttribute('src', toAbsoluteMediaUrl(url))
+        start()
+      }
+      if (hadClip) {
+        // stop() -> release the element -> let the TV free its hardware decoder, then the next clip.
+        opened = false
+        releaseVideoElement(video)
+        void waitDecoderRelease(DECODER_RELEASE_MS).then(begin)
+      } else {
+        begin()
+      }
+      hadClip = true
+      return true
+    },
+    play() { start() },
+    pause() { try { element?.pause() } catch { /* detached */ } },
+    resume() { start() },
+    seek(seconds: number) { if (element) { try { element.currentTime = Math.max(0, seconds) } catch { /* not seekable yet */ } } },
+    getTracks: tracks,
+    setAudio(listIndex: number) {
+      const list = (element as unknown as { audioTracks?: { length: number; [i: number]: { enabled: boolean } } } | null)?.audioTracks
+      if (!list || listIndex < 0 || listIndex >= list.length) return
+      for (let i = 0; i < list.length; i++) list[i].enabled = i === listIndex
+      const found = tracks()
+      callbacks.onTracksChanged(found.audio, found.text)
+    },
+    setSubtitle(listIndex: number) {
+      const subs = element?.textTracks
+      if (!subs) return
+      let n = 0
+      for (let i = 0; i < subs.length; i++) {
+        const track = subs[i]
+        if (track.kind !== 'subtitles' && track.kind !== 'captions') continue
+        n++
+        track.mode = n === listIndex ? 'showing' : 'disabled'
+      }
+      const found = tracks()
+      callbacks.onTracksChanged(found.audio, found.text)
+    },
+    stop() {
+      token++
+      opened = false
+      hadClip = false
+      releaseVideoElement(element)
+      unbind?.()
+      unbind = null
+      element = null
+    },
+    getCurrentTime: time,
+    getDuration: duration,
+    isPaused: () => element?.paused ?? true,
   }
 }

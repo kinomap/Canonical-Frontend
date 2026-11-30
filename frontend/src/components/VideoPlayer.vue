@@ -5,7 +5,7 @@ import {createHistoryWriter} from '@/api/watchHistory'
 import AdPlaybackContainer from './AdPlaybackContainer.vue'
 import CinemaIntro from './CinemaIntro.vue'
 import { missingPicture, soundWatcher } from '@/lib/browserCodecs'
-import { DISSOLVE_MS, FILM_PROBE_TIMEOUT_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, pausedFilmReady, prefersReducedMotion, probeFilmBytes, type IntroGate } from '@/lib/cinemaIntro'
+import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, pausedFilmReady, prefersReducedMotion, probeFilmBytes, type IntroGate } from '@/lib/cinemaIntro'
 import { computed, ref, onMounted, onBeforeUnmount, watch } from 'vue'
 
 const props = withDefaults(defineProps<{
@@ -78,8 +78,8 @@ async function probeFilm(src: string, decision: number) {
   const control = probeAbort = typeof AbortController === 'function' ? new AbortController() : null
   filmBytesReady = false; filmProbeFailed = false
   if (typeof fetch !== 'function') return
-  const attempts = Math.ceil(FILM_WAIT_LIMIT_MS / FILM_PROBE_TIMEOUT_MS)
-  for (let attempt = 0; attempt < attempts; attempt++) {
+  const deadline = Date.now() + FILM_WAIT_LIMIT_MS
+  while (Date.now() < deadline) {
     const result = await probeFilmBytes(src, { signal: control?.signal })
     if (decision !== introDecision || control?.signal.aborted) return
     if (result === 'ready') { filmBytesReady = true; if (introPlaying.value) introHandoff(); return }
