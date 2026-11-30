@@ -12,7 +12,7 @@ ZERO MEDIA ON VPS1/VPS2 stays intact: media bytes travel Media Node -> user's PC
 * streams in 64 KiB chunks, forwards ``Range`` and the node's 200/206, writes nothing to disk and drops the
   upstream response the moment the TV disconnects or the bridge stops.
 """
-import ipaddress, json, re, secrets, socket, threading, time
+import ipaddress, json, re, secrets, socket, sys, threading, time
 from http.cookiejar import DefaultCookiePolicy
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -177,8 +177,16 @@ class MediaRegistry:
 
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = sys.platform != 'win32'
     request_queue_size = 32
+
+    def server_bind(self):
+        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
 
 
 class TvBridge:
