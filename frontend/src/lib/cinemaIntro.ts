@@ -31,7 +31,7 @@ export function introRemaining(startedAt: number, now = introClock.now()): numbe
 }
 
 /**
- * The one intro rule of every web / TV player (Desktop Player: cinema.py, tv-lite.js: evaluateIntroHandoff):
+ * The one intro rule of every web / TV player (Desktop Player: cinema.py, desktop-player tv_lite/tv-lite.js: evaluateIntroHandoff):
  * - the intro never gives way before MIN_INTRO_MS, nor while the main video's bytes are not ready to show;
  * - main video ready at the MIN_INTRO_MS mark: the intro may give way from then on;
  * - not ready at the mark: the minimum no longer applies — the intro plays on to its natural end (resting on

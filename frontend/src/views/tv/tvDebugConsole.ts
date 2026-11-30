@@ -1,5 +1,5 @@
 /**
- * On-screen diagnostics console for the /tv portal (the ES5 twin lives in public/assets/tv-lite.js).
+ * On-screen diagnostics console for the /tv portal (the ES5 twin lives in desktop-player/kinosota_player/assets/tv_lite/tv-lite.js).
  * TVs give no way to read console output, so the overlay mirrors console.*, window.onerror and the
  * player factory steps. It opens with ?debug=1, the Info key (457) or 3x Red (403) / 3x Blue (406)
  * within 1.5 s, and by itself when playback fails fatally on a TV.

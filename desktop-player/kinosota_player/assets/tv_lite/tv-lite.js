@@ -1,5 +1,5 @@
 /*
- * KINOSOTA Lite TV Portal v2 (/tv/lite) — TV_MULTI_EPOCH_PORTAL_SPEC.md §4.
+ * KINOSOTA Lite TV Portal v2 (packaged inside KINOSOTA Player, served by the local LAN TV bridge) — TV_MULTI_EPOCH_PORTAL_SPEC.md §4.
  * Lampa-grade Smart TV interface for 2012–2017 Smart TVs (Samsung Orsay WebKit 537, LG Netcast/webOS, Android boxes).
  * Strict ES5 / vanilla JS: no let/const, arrow functions, classes, template strings, or ES modules.
  * Network uses XMLHttpRequest with a LitePromise polyfill.
@@ -7,7 +7,12 @@
 (function (window, document) {
     'use strict';
 
-    var API_BASE = '/api/v1';
+    /* Local LAN TV bridge (KINOSOTA Player): bridge-config.js sets window.KINOSOTA_TV_BRIDGE =
+       { basePath: '/tv/<key>', apiBase: '/tv/<key>/api/v1', authenticated: true|false }.
+       The account token never reaches this page: the bridge adds it on the PC, media goes through /media/<id>. */
+    var BRIDGE = (window.KINOSOTA_TV_BRIDGE && typeof window.KINOSOTA_TV_BRIDGE === 'object') ? window.KINOSOTA_TV_BRIDGE : null;
+    var BRIDGE_TOKEN = 'bridge-session';
+    var API_BASE = BRIDGE ? String(BRIDGE.apiBase) : '/api/v1';
     var LAUNCHER_URL = 'http://www.kinosota.devs.surf/';
     var TOKEN_KEY = 'tg_stream_access_token';
     var SHELF_LIMIT = 20;
@@ -228,7 +233,7 @@
 
     var diagSentCount = 0;
     function reportTvDiag(tag, msg) {
-        if (!IS_TV || diagSentCount >= 220) return;
+        if (BRIDGE || !IS_TV || diagSentCount >= 220) return;
         try {
             var loc = window.location;
             if (!loc || (loc.protocol !== 'http:' && loc.protocol !== 'https:')) return;
@@ -372,6 +377,7 @@
     }
 
     function readToken() {
+        if (BRIDGE) return BRIDGE.authenticated ? BRIDGE_TOKEN : null;
         var token = null;
         try { token = window.localStorage.getItem(TOKEN_KEY); } catch (e) { return null; }
         if (!token) return null;
@@ -399,7 +405,7 @@
             xhr.setRequestHeader('Accept', 'application/json');
             if (body !== undefined) xhr.setRequestHeader('Content-Type', 'application/json');
             var token = readToken();
-            if (token) xhr.setRequestHeader('Authorization', 'Bearer ' + token);
+            if (token && !BRIDGE) xhr.setRequestHeader('Authorization', 'Bearer ' + token);
             xhr.onreadystatechange = function () {
                 if (xhr.readyState !== 4 || finished) return;
                 finished = true;
@@ -773,7 +779,7 @@
         if (!url || typeof url !== 'string') return '';
         var m = url.match(TMDB_RE);
         if (!m) return url.indexOf('image.tmdb.org') !== -1 ? '' : url;
-        return '/api/v1/poster/' + (POSTER_SIZES[size] ? size : 'w185') + '/' + m[1];
+        return API_BASE + '/poster/' + (POSTER_SIZES[size] ? size : 'w185') + '/' + m[1];
     }
 
     function ratingOf(value) {
@@ -2816,6 +2822,7 @@
 
     function failText(error) {
         var status = error && error.status;
+        if (BRIDGE && status === 401) return 'Войдите в аккаунт в KINOSOTA Player на ПК и повторите.';
         if (status === 401 || status === 403) return 'Для просмотра нужен вход в аккаунт KINOSOTA.';
         if (tvMediaDetail(error)) return 'Этот файл не поддерживается телевизором. Выберите другой источник.';
         if (status === 404 || status === 409 || status === 425) return 'Видео ещё готовится. Попробуйте чуть позже.';
@@ -4188,8 +4195,13 @@
     }
 
     /* Only a Media Node intro URL is played: https, a host other than this portal, the node route and its token. */
+    function isBridgeMediaUrl(url) {
+        return !!BRIDGE && typeof url === 'string' && url.indexOf(String(BRIDGE.basePath) + '/media/') === 0;
+    }
+
     function safeIntroUrl(url) {
         if (!url || typeof url !== 'string') return '';
+        if (BRIDGE) return isBridgeMediaUrl(url) ? url : '';
         var m = url.match(NODE_INTRO_URL);
         if (!m) return '';
         var loc = window.location;
@@ -4983,6 +4995,7 @@
     }
 
     function openAuthModal(onSuccessPlayCard) {
+        if (BRIDGE) { toast('Вход выполняется в KINOSOTA Player на ПК'); return; }
         state.mode = 'auth';
         state.authFocus = 'cancel';
         state.pendingPlayCard = onSuccessPlayCard || null;
@@ -5121,6 +5134,7 @@
         setTimeout(function () {
             exiting = false;
             if (window.location.href !== startUrl) return;
+            if (BRIDGE) return;
             try { window.location.replace(LAUNCHER_URL); } catch (e3) { window.location.href = LAUNCHER_URL; }
         }, EXIT_FALLBACK_MS);
     }
@@ -5563,7 +5577,7 @@
     function boot() {
         if (window.KinosotaLite && window.KinosotaLite.destroy) window.KinosotaLite.destroy();
         var match = (window.location.search || '').match(/[?&]token=([^&]+)/);
-        if (match && match[1]) {
+        if (match && match[1] && !BRIDGE) {
             try { window.localStorage.setItem(TOKEN_KEY, decodeURIComponent(match[1])); } catch (e) {}
         }
         renderAuthMenuLabel();

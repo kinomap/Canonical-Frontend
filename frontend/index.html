@@ -9,46 +9,102 @@
     <meta name="description" content="KINOSOTA — фильмы, сериалы и новые истории. Найдите кино по жанру и рейтингу." />
     <title>KINOSOTA — фильмы и сериалы</title>
     <script>
-      // Dual-Engine safety net (TV_MULTI_EPOCH_PORTAL_SPEC §2): legacy TVs (Orsay, Netcast,
-      // webOS 1-4, Tizen 2-4, no ES modules / Proxy / CSS inset) automatically go to /tv/lite
-      // without bothering the user. ?engine=nextgen keeps the full portal for this session.
+        // KINOSOTA-TV-DETECTOR-BEGIN (strict ES5; keep identical in Launcher/index.html and Canonical-Frontend/frontend/index.html)
+        function chromeMajorVersion(ua) {
+            var m = ua.match(/(?:chrome|crios|chromium)\/(\d+)/);
+            if (!m) m = ua.match(/\b(\d{2,3})\.\d+\.\d+\.\d+(?:\.\d+)?\/[\d.]+\s+tv\b/);
+            return m && m[1] ? parseInt(m[1], 10) : 0;
+        }
+
+        /**
+         * Returns true when the TV cannot run the modern /tv SPA (Vite target chrome64):
+         * Samsung Orsay, LG NetCast, no ES modules / Proxy, or Chrome < 64.
+         * Tizen / webOS / Android TV with Chromium 64+ are NOT rejected (CSS inset is down-levelled by the build).
+         */
+        function isUnsupportedLegacyTv() {
+            var ua = String((window.navigator && window.navigator.userAgent) || '').toLowerCase();
+            var appVer = String((window.navigator && window.navigator.appVersion) || '').toLowerCase();
+            var isTizen = ua.indexOf('tizen') !== -1;
+            var isWebOs = ua.indexOf('webos') !== -1 || ua.indexOf('web0s') !== -1;
+            var chromeMajor = chromeMajorVersion(ua);
+
+            var isOrsay = ua.indexOf('maple') !== -1 || appVer.indexOf('maple') !== -1 ||
+                ua.indexOf('smarthub') !== -1 ||
+                typeof window.curWidget !== 'undefined' || typeof window.Common !== 'undefined' ||
+                ((ua.indexOf('samsung') !== -1 || ua.indexOf('smarttv') !== -1) && !isTizen && !isWebOs && chromeMajor === 0);
+            if (isOrsay) return true;
+            if (ua.indexOf('netcast') !== -1) return true;
+
+            var supportsModules = false;
+            try { supportsModules = 'noModule' in document.createElement('script'); } catch (e) { }
+            if (!supportsModules) return true;
+            if (typeof window.Proxy !== 'function') return true;
+            if (chromeMajor > 0 && chromeMajor < 64) return true;
+            return false;
+        }
+        // KINOSOTA-TV-DETECTOR-END
+
+        var LEGACY_TV_TEXT = 'Ваш телевизор устарел для прямого запуска. Используйте режим «ТВ-мост» через десктопный KINOSOTA Player.';
+        var LEGACY_TV_BACK = '← Назад';
+
+        function leaveLegacyTvScreen() {
+          try { if (window.TVXInteractionPlugin && window.TVXInteractionPlugin.executeAction) { window.TVXInteractionPlugin.executeAction('back'); return; } } catch (e1) {}
+          try { if (window.history.length > 1) { window.history.back(); return; } } catch (e2) {}
+          try { window.location.replace('http://www.kinosota.devs.surf/'); return; } catch (e3) {}
+          window.location.href = 'http://www.kinosota.devs.surf/';
+        }
+
+        /** ES5 notice for TVs that cannot run the SPA: readable at 960x540 on WebKit 537. */
+        function showLegacyTvScreen() {
+          function render() {
+            var body = document.body;
+            if (!body || document.getElementById('legacy-tv-screen')) return;
+            var box = document.createElement('div');
+            box.id = 'legacy-tv-screen';
+            box.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483647;background:#060d16;color:#e2e8f0;text-align:center;padding:60px 50px;font-family:Arial,sans-serif;font-size:26px;line-height:1.4;';
+            var brand = document.createElement('div');
+            brand.style.cssText = 'font-size:44px;font-weight:bold;letter-spacing:6px;color:#00d2ff;margin-bottom:30px;';
+            brand.appendChild(document.createTextNode('KINOSOTA'));
+            var text = document.createElement('div');
+            text.id = 'legacy-tv-text';
+            text.style.cssText = 'max-width:820px;margin:0 auto 40px auto;';
+            text.appendChild(document.createTextNode(LEGACY_TV_TEXT));
+            var back = document.createElement('a');
+            back.id = 'legacy-tv-back';
+            back.href = '#';
+            back.tabIndex = 1;
+            back.style.cssText = 'display:inline-block;padding:8px 26px;border:2px solid #00d2ff;border-radius:8px;background:#1c385e;color:#fff;font-weight:bold;text-decoration:none;';
+            back.appendChild(document.createTextNode(LEGACY_TV_BACK));
+            back.onclick = function () { leaveLegacyTvScreen(); return false; };
+            box.appendChild(brand);
+            box.appendChild(text);
+            box.appendChild(back);
+            body.appendChild(box);
+            try { back.focus(); } catch (e) {}
+          }
+          if (document.body) render();
+          else if (document.addEventListener) document.addEventListener('DOMContentLoaded', render, false);
+          if (window.addEventListener) {
+            window.addEventListener('keydown', function (e) {
+              var c = e.keyCode || e.which || 0;
+              var k = String(e.key || '').toLowerCase();
+              var isEnter = c === 13 || c === 29443 || c === 195 || c === 23 || c === 66 || k === 'enter';
+              var isBack = c === 27 || c === 8 || c === 10009 || c === 461 || c === 196 || c === 145 || c === 88 || c === 45 || c === 4 || k === 'escape' || k === 'backspace' || k === 'goback' || k === 'back' || k === 'return' || k === 'exit';
+              if (isEnter || isBack) {
+                if (e.preventDefault) e.preventDefault();
+                leaveLegacyTvScreen();
+              }
+            }, false);
+          }
+        }
+
       (function() {
         try {
           var path = window.location.pathname || '';
-          if (path.indexOf('/tv') !== 0 || path.indexOf('/tv/lite') === 0) return;
-          if ((window.location.search || '').indexOf('engine=nextgen') !== -1) {
-            try { window.sessionStorage.setItem('kinosota:tv-engine', 'nextgen'); } catch (e) {}
-            return;
-          }
-          try { if (window.sessionStorage.getItem('kinosota:tv-engine') === 'nextgen') return; } catch (e) {}
-          var ua = (navigator.userAgent || '').toLowerCase();
-          var appVer = (navigator.appVersion || '').toLowerCase();
-          var isWebOs = ua.indexOf('webos') !== -1 || ua.indexOf('web0s') !== -1;
-          var isTizen = ua.indexOf('tizen') !== -1;
-          var isTvUa = isWebOs || isTizen || ua.indexOf('maple') !== -1 || appVer.indexOf('maple') !== -1 ||
-                       ua.indexOf('smarthub') !== -1 || ua.indexOf('netcast') !== -1 ||
-                       ua.indexOf('smarttv') !== -1 || ua.indexOf('smart-tv') !== -1 || ua.indexOf('hbbtv') !== -1 ||
-                       ua.indexOf('aft') !== -1 || ua.indexOf('bravia') !== -1 || ua.indexOf('philips') !== -1 ||
-                       ua.indexOf('android tv') !== -1 || ua.indexOf('googletv') !== -1 ||
-                       typeof window.curWidget !== 'undefined' || typeof window.Common !== 'undefined';
-          var legacyOrsay = ua.indexOf('maple') !== -1 || appVer.indexOf('maple') !== -1 ||
-                            ua.indexOf('smarthub') !== -1 ||
-                            typeof window.curWidget !== 'undefined' || typeof window.Common !== 'undefined' ||
-                            (ua.indexOf('smarttv') !== -1 && !isTizen && !isWebOs) ||
-                            (ua.indexOf('samsung') !== -1 && !isTizen &&
-                             (ua.indexOf('2011') !== -1 || ua.indexOf('2012') !== -1 || ua.indexOf('2013') !== -1 || ua.indexOf('2014') !== -1 || ua.indexOf('2015') !== -1));
-          var legacyTvOs = ua.indexOf('netcast') !== -1 || /web0?s\/[1-4]\./.test(ua) || /tizen[\s/]+[1-4]\./.test(ua);
-          var chromeMatch = ua.match(/(?:chrome|crios|chromium)\/(\d+)/) || ua.match(/\b(\d{2,3})\.\d+\.\d+\.\d+\/[\d.]+\s+tv\b/);
-          var chromeMajor = chromeMatch && chromeMatch[1] ? parseInt(chromeMatch[1], 10) : 0;
-          var modules = 'noModule' in document.createElement('script');
-          var hasProxy = typeof window.Proxy === 'function';
-          var hasInset = !!(window.CSS && window.CSS.supports && window.CSS.supports('inset', '0px'));
-          if (legacyOrsay || legacyTvOs || !modules || !hasProxy ||
-              (chromeMajor && chromeMajor < 64) ||
-              (isTvUa && ((chromeMajor && chromeMajor < 87) || !hasInset))) {
-            window.location.replace('/tv/lite');
-            return;
-          }
+          if (path.indexOf('/tv') !== 0) return;
+          // Only /tv* is checked. Legacy TVs (Orsay / NetCast / no ES modules or Proxy / Chrome < 64) never load the SPA.
+          // Tizen / webOS / Android TV with Chromium 64+ pass (the build targets chrome64 and down-levels CSS inset).
+          if (isUnsupportedLegacyTv()) { window.__KINOSOTA_TV_LEGACY__ = true; showLegacyTvScreen(); return; }
           // Tizen: webapis.js is a parser-blocking <script> in <head>, so webapis.avplay exists before the
           // app bundle runs (TvPlayerView still awaits loadTizenWebApis() before falling back to <video>).
           if (isTizen && !window.webapis) {

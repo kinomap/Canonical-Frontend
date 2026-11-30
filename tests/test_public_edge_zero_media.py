@@ -4,7 +4,8 @@ Films, series, torrents, ad creatives and the prestart intro (default and admin 
 client -> https://<node>/... with a signed token. This edge only serves the SPA, UI artwork and the
 allowlisted JSON /api/ (plus posters/backdrops under /media/). The former v15 intro edge cache
 (`intro_cache`, `slice`) and the Smart TV relays (/tv-stream/, /tv-ad/) are gone for good; every
-media path answers 404 on both servers (:80 for Orsay/NetCast and :443).
+media path answers 404 on both servers (:80 and :443). The legacy /tv/lite portal is no longer served here:
+it lives inside the Desktop Player (LAN TV bridge).
 """
 import re
 import unittest
@@ -74,7 +75,7 @@ class PublicEdgeZeroMedia(unittest.TestCase):
 
     def test_both_servers_deny_every_media_path(self):
         found = servers(self.config)
-        self.assertEqual(len(found), 2)  # :80 (Orsay/NetCast) and :443
+        self.assertEqual(len(found), 2)  # :80 and :443
         for server in found:
             with self.subTest(server=server[:40]):
                 for deny in DENIES:
@@ -118,6 +119,21 @@ class PublicEdgeZeroMedia(unittest.TestCase):
         for artwork in ('v1', 'v3', 'v4'):
             with self.subTest(artwork=artwork):
                 self.assertTrue(any((PUBLIC / 'cinema' / artwork).glob('*.webp')))
+
+    def test_tv_lite_is_gone_from_the_public_edge(self):
+        self.assertFalse((PUBLIC / 'tv').exists())
+        self.assertEqual(list(PUBLIC.rglob('tv-lite*')), [])
+        for conf in ROOT.glob('nginx*'):
+            with self.subTest(conf=conf.name):
+                text = conf.read_text()
+                for forbidden in ('tv/lite', 'tv-lite'):
+                    self.assertNotIn(forbidden, text)
+
+    def test_tv_lite_is_packaged_inside_the_desktop_player(self):
+        packaged = ROOT / 'desktop-player' / 'kinosota_player' / 'assets' / 'tv_lite'
+        for name in ('index.html', 'tv-lite.js', 'tv-lite.css', 'kinosota-icon.svg'):
+            with self.subTest(name=name):
+                self.assertTrue((packaged / name).is_file())
 
 
 if __name__ == '__main__':

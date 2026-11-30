@@ -2,7 +2,6 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import tvClientSource from '../lib/tvClient.ts?raw'
 import apiClientSource from '../api/client.ts?raw'
-import tvLiteSource from '../../public/assets/tv-lite.js?raw'
 import tvViewSource from '../views/tv/TvPlayerView.vue?raw'
 import tvNativeSource from '../views/tv/tvNativePlayer.ts?raw'
 import tvAdsSource from '../views/tv/tvAds.ts?raw'
@@ -98,13 +97,6 @@ describe('Media Node host (https stays https)', () => {
     expect(normalizeTvMediaUrl('https://watch.scenrix.com/a')).toBe('http://watch.scenrix.com/a')
     expect(toAbsoluteMediaUrl('https://tg-node.scenrix.com/ads/a?token=t')).toBe('https://tg-node.scenrix.com/ads/a?token=t')
     vi.restoreAllMocks()
-  })
-
-  it('tv-lite.js matches the same hosts', () => {
-    const line = tvLiteSource.split('\n').find((row: string) => row.includes('var MEDIA_NODE_HOST'))!
-    const pattern = new RegExp(line.slice(line.indexOf('/^') + 1, line.lastIndexOf('/')), 'i')
-    for (const host of ['tg-node.scenrix.com', 'torrent-node.scenrix.com', 'tg-node-1.scenrix.com', 'node-4.scenrix.com']) expect(pattern.test(host)).toBe(true)
-    expect(pattern.test('watch.scenrix.com')).toBe(false)
   })
 })
 

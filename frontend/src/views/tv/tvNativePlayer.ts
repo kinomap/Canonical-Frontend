@@ -4,8 +4,8 @@
  * tracks directly in hardware, while LG webOS / modern browsers use <video>.
  *
  * The same PlayerAdapter contract (open / play / pause / resume / seek / getTracks /
- * setAudio / setSubtitle / stop) is implemented by the ES5 factory of /tv/lite
- * (public/assets/tv-lite.js: Orsay SEF -> Orsay AVPlay -> Orsay Player -> Tizen AVPlay -> <video>).
+ * setAudio / setSubtitle / stop) is implemented by the ES5 factory of the TV bridge portal
+ * (desktop-player/kinosota_player/assets/tv_lite/tv-lite.js: Orsay SEF -> Orsay AVPlay -> Orsay Player -> Tizen AVPlay -> <video>).
  */
 
 /** Samsung Tizen AVPlay takes display coordinates in a fixed 1920x1080 grid, even on UHD panels. */
@@ -94,7 +94,7 @@ type TizenWindow = Window & {
   webapis?: { avplay?: TizenAvplayApi }
 }
 
-/** Common contract of the TV player factory (Tizen AVPlay here, Orsay drivers and <video> in /tv/lite). */
+/** Common contract of the TV player factory (Tizen AVPlay here, Orsay drivers and <video> in the TV bridge portal). */
 export interface PlayerAdapter {
   readonly engine: string
   open: (url: string) => boolean
