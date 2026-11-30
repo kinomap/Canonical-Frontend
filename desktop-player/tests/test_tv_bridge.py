@@ -107,6 +107,8 @@ def test_key_is_12_url_safe_chars_persisted_and_port_saved(rig):
 
 def test_busy_preferred_port_moves_to_a_free_one_and_is_saved(rig):
     blocker = socket.socket()
+    if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+        blocker.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
     blocker.bind(('0.0.0.0', 0))
     blocker.listen(1)
     busy = blocker.getsockname()[1]
@@ -516,11 +518,13 @@ def test_posters_do_not_wake_the_sleep_lock_but_video_and_audio_do(rig):
     audio = bridge.registry.register(NODE + '/track.mp3')
     assert call(bridge, 'GET', '/tv/%s/media/%s' % (k, audio))[0] == 200
     assert bridge.playing is True
+    assert wait_for(lambda: bridge.active_connections == 0)
     bridge.end_playback()
     assert bridge.playing is False
     film = bridge.registry.register(NODE + '/stream/film')
     assert call(bridge, 'GET', '/tv/%s/media/%s' % (k, film))[0] == 200
     assert bridge.playing is True  # a real video transfer wakes the lock for the grace period
+    assert wait_for(lambda: bridge.active_connections == 0)
     bridge.end_playback()
     assert bridge.playing is False
 
@@ -558,12 +562,20 @@ def test_media_pipe_never_writes_to_disk(rig, tmp_path, monkeypatch):
         return real_open(file, mode, *args, **kwargs)
 
     monkeypatch.setattr(builtins, 'open', spy)
+    real_os_open = os.open
+    write_mask = getattr(os, 'O_WRONLY', 1) | getattr(os, 'O_RDWR', 2) | getattr(os, 'O_CREAT', 0) | getattr(os, 'O_APPEND', 0)
+
+    def spy_os(file, flags, *args, **kwargs):
+        if flags & write_mask:
+            opened.append((file, flags))
+        return real_os_open(file, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'open', spy_os)
+    monkeypatch.setattr(tempfile, 'mkstemp', lambda *a, **k: pytest.fail('temp file'))
     monkeypatch.setattr(tempfile, 'NamedTemporaryFile', lambda *a, **k: pytest.fail('temp file'))
     monkeypatch.setattr(tempfile, 'TemporaryFile', lambda *a, **k: pytest.fail('temp file'))
-    before = set(os.listdir(tempfile.gettempdir()))
     assert call(bridge, 'GET', '/tv/%s/media/%s' % (bridge.key, media_id))[2] == FILM
     assert opened == []
-    assert set(os.listdir(tempfile.gettempdir())) <= before
     source = Path(bridge_module.__file__).read_text(encoding='utf-8')
     assert 'tempfile' not in source and "'wb'" not in source and '.write_bytes' not in source
 
