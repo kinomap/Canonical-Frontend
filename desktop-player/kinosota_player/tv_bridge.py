@@ -206,6 +206,7 @@ class TvBridge:
         self._lock = threading.RLock()
         self._streams = set()
         self._images = set()  # open transfers that are pictures: cancellable and counted, but never "playing"
+        self._stream_sockets = {}
         self._requests = 0
         self._playback_until = 0.0
         self._http = None
@@ -287,7 +288,7 @@ class TvBridge:
             self._http = httpx.Client(transport=self.transport, **kwargs)
             self._http.cookies.jar.set_policy(DefaultCookiePolicy(allowed_domains=[]))  # no cookie jar: nothing is replayed between TV requests
             self._save('tv_bridge_port', self.port)
-            self.thread = threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.2}, name='kinosota-tv-bridge', daemon=True)
+            self.thread = threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.05}, name='kinosota-tv-bridge', daemon=True)
             self.thread.start()
             return self.port
 
@@ -307,27 +308,36 @@ class TvBridge:
         self.registry.clear()
 
     # ----- activity -----
-    def _open_stream(self, response, image=False):
+    def _open_stream(self, response, image=False, sock=None):
         with self._lock:
             self._streams.add(response)
             if image:
                 self._images.add(response)
+            if sock is not None:
+                self._stream_sockets[response] = sock
 
-    def _close_stream(self, response):
+    def _close_stream(self, response, abort=False):
         with self._lock:
             self._streams.discard(response)
             self._images.discard(response)
+            sock = self._stream_sockets.pop(response, None)
         try:
             response.close()
         except Exception:
             pass
+        if abort and sock is not None:
+            # Wake up a handler thread blocked in a full LAN socket send buffer so server_close() never hangs.
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def drop_streams(self):
         """Cancel every running media transfer (sign-out, key reset, stop)."""
         with self._lock:
             streams = list(self._streams)
         for response in streams:
-            self._close_stream(response)
+            self._close_stream(response, abort=True)
 
     def touch_playback(self):
         with self._lock:
@@ -648,7 +658,7 @@ def _make_handler(bridge):
             except httpx.HTTPError:
                 return self._send(502, b'', 'text/plain; charset=utf-8')
             is_image = response.headers.get('content-type', '').lower().startswith('image/')
-            bridge._open_stream(response, image=is_image)
+            bridge._open_stream(response, image=is_image, sock=self.connection)
             try:
                 status = response.status_code
                 if 300 <= status < 400:
@@ -670,8 +680,8 @@ def _make_handler(bridge):
                 for chunk in _body_chunks(response):
                     self.wfile.write(chunk)
                     self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
-                self.close_connection = True  # the TV went away: the finally below cancels the node transfer
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+                self.close_connection = True  # the TV went away or drop_streams() aborted the socket
             except (httpx.HTTPError, httpx.StreamError):
                 self.close_connection = True
             finally:

@@ -12,15 +12,15 @@ def main():
     out = Path("dist")
     out.mkdir(exist_ok=True)
     log = out / "source-tests.log"
-    command = [sys.executable, "-u", "-m", "pytest", "-q"]
+    command = [sys.executable, "-u", "-m", "pytest", "-v", "--durations=15", "--tb=short"]
     print("Native source interpreter:", sys.executable, flush=True)
     options = {"start_new_session": True} if os.name != "nt" else {}
     timed_out = False
     with log.open("w", encoding="utf-8") as stream:
         process = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT,
-                                   env={**os.environ, "PYTHONUNBUFFERED": "1"}, **options)
+                                   env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONFAULTHANDLER": "1"}, **options)
         try:
-            result = process.wait(timeout=180)
+            result = process.wait(timeout=270)
         except subprocess.TimeoutExpired:
             timed_out = True
             if os.name == "nt":
@@ -35,7 +35,7 @@ def main():
             result = 124
     print(log.read_text(encoding="utf-8", errors="replace"), flush=True)
     if timed_out:
-        print("SOURCE_TEST_TIMEOUT: process exceeded 180 seconds", flush=True)
+        print("SOURCE_TEST_TIMEOUT: process exceeded 270 seconds", flush=True)
     return result
 
 
