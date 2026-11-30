@@ -94,6 +94,17 @@ def test_nothing_listens_until_the_viewer_turns_the_bridge_on(rig):
         socket.create_connection(('127.0.0.1', bridge.port or 1), timeout=0.5)
 
 
+def test_bridge_bind_never_calls_reverse_dns_getfqdn(rig, monkeypatch):
+    def fail(*args, **kwargs):
+        raise AssertionError('reverse DNS must not run during server_bind')
+
+    monkeypatch.setattr(socket, 'getfqdn', fail)
+    bridge, _ = rig()
+    bridge.start()
+    assert bridge.server.server_port == bridge.port
+    assert bridge.server.server_name == '0.0.0.0'
+
+
 def test_key_is_12_url_safe_chars_persisted_and_port_saved(rig):
     store = Store()
     bridge, _ = rig(store=store)

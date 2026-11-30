@@ -12,7 +12,7 @@ ZERO MEDIA ON VPS1/VPS2 stays intact: media bytes travel Media Node -> user's PC
 * streams in 64 KiB chunks, forwards ``Range`` and the node's 200/206, writes nothing to disk and drops the
   upstream response the moment the TV disconnects or the bridge stops.
 """
-import ipaddress, json, re, secrets, socket, sys, threading, time
+import ipaddress, json, re, secrets, socket, socketserver, sys, threading, time
 from http.cookiejar import DefaultCookiePolicy
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -204,7 +204,11 @@ class _Server(ThreadingHTTPServer):
                 self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             except OSError:
                 pass
-        super().server_bind()
+        # Skip HTTPServer.server_bind()'s socket.getfqdn('0.0.0.0'): on macOS reverse DNS blocks 30-60s per bind.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host or '127.0.0.1'
+        self.server_port = port
 
 
 class TvBridge:
