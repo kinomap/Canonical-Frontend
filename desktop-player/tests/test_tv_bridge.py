@@ -2104,3 +2104,145 @@ def test_cached_intro_is_served_from_this_pc_with_range(rig, tmp_path):
     assert bridge.localize_intro(parsed, {'video_url': 'x'}) == {'video_url': 'x'}
     parsed['version'] = '../x'
     assert bridge.localize_intro(parsed, {'video_url': 'x'}) == {'video_url': 'x'}
+
+
+# ---------------- tv-lite: seamless Orsay prestart pipeline (0.3.5) ----------------
+def _slice(source, start, end):
+    return source[source.index(start):source.index(end)]
+
+
+def _run_pipeline(tmp_path, body):
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    parts = '\n'.join([
+        _slice(source, 'var MIN_INTRO_MS = 5000;', 'var FILM_PREPROBE_MAX_WAIT_MS'),
+        _slice(source, 'function bridgeMediaId(', 'function bridgeWarmStart('),
+        _slice(source, 'function probeBusy()', 'function warmMedia('),
+        _slice(source, 'function bufferNotice(', 'function showBar()'),
+        _slice(source, 'function evaluateIntroHandoff(', 'function advanceFromCommercial('),
+    ])
+    script = tmp_path / 'pipeline.js'
+    script.write_text('''"use strict";
+var clock = 0;
+var RealDate = Date;
+Date = function () { return { getTime: function () { return clock; } }; };
+var timers = [];
+setTimeout = function (fn, ms) { timers.push({ fn: fn, at: clock + ms }); return timers.length; };
+clearTimeout = function () {};
+function advance(to) { clock = to; var due = timers.filter(function (t) { return t.at <= clock; }); timers = timers.filter(function (t) { return t.at > clock; }); due.forEach(function (t) { t.fn(); }); }
+var log = [], veil = false, messages = [];
+var BRIDGE = { basePath: '/tv/k' }, FILM_WAIT_LIMIT_MS = 120000, VEIL_FADE_MS = 400, AD_PREPARE_WAIT_MS = 2500, AD_WARM_WAIT_MS = 3000, FILM_PROBE_RETRY_MS = 1000;
+var IS_TV = true, IS_ORSAY = true, IS_TIZEN = false;
+var player = { loadId: 1, phase: 'intro', introDone: false, handoffStarted: false, streamError: null, introShownAt: 0, introVideoAt: 0, introClipEnded: false, introFullClip: undefined, filmBytesReady: false, probeTimedOut: false, probeXhr: null, probeTimer: null, probeBridge: null, streamDone: true, stream: { url: '/tv/k/media/abcdefgh12' }, adPrepPromise: null, adPrepared: null, adWarmDone: true, firstFrame: false, ready: true, duration: 10, currentTime: 0, preFaded: false, bridgeWarmOff: false, handoffTimer: null };
+var reports = [];
+function reportTvDiag(tag, msg) { reports.push(tag); }
+function $(id) { return id === 'lite-transition-veil' ? {} : null; }
+function veilIsOn() { return veil; }
+function setVeil(on, dissolve, instant) { veil = !!on; log.push('veil:' + (on ? 'on' : 'off') + (instant ? ':instant' : '')); }
+function playerMessage(text) { messages.push(text); }
+function holdNotice() { log.push('hold'); }
+function probeStreamFirstBytes() {}
+function coverStage(id, next) { log.push('cover'); player.coverNext = next; }
+function detachVideo() { log.push('detach'); }
+function showIntroPoster() { log.push('poster'); return true; }
+function readIntroCache() { return { still_url: 'x' }; }
+function clearAdTimers() {}
+function onPlaybackEnded() { log.push('ended'); }
+var out = {};
+''' + parts + '\n' + body, encoding='utf-8')
+    result = subprocess.run([shutil.which('node'), str(script)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_intro_minimum_is_counted_from_the_clip_first_frame_not_the_click(tmp_path):
+    out = _run_pipeline(tmp_path, '''
+player.introShownAt = 1; clock = 0;
+player.filmBytesReady = true;            // the film is ready long before: only the 5 s of the clip can hold the hand-over
+clock = 3000; player.introVideoAt = 3000; // the clip needed 3 s to start (old code would have cut it at 5 s from the click)
+evaluateIntroHandoff(1);
+out.at7 = (clock = 7000, evaluateIntroHandoff(1), player.handoffStarted);
+out.at7999 = (clock = 7999, evaluateIntroHandoff(1), player.handoffStarted);
+out.at8000 = (clock = 8000, evaluateIntroHandoff(1), player.handoffStarted);
+out.covered = log.indexOf('cover') >= 0;
+out.reports = reports.indexOf('handoff') >= 0;
+console.log(JSON.stringify(out));
+''')
+    assert out['at7'] is False and out['at7999'] is False and out['at8000'] is True and out['covered'] is True and out['reports'] is True
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_intro_plays_the_whole_clip_when_the_film_is_not_buffered_at_the_five_second_mark(tmp_path):
+    out = _run_pipeline(tmp_path, '''
+clock = 1000; player.introShownAt = 1; player.introVideoAt = 1000;
+player.filmBytesReady = false;           // the bridge holds less than 2-3 MB at the mark
+clock = 6000; evaluateIntroHandoff(1);
+out.full = player.introFullClip; out.startedAtMark = player.handoffStarted;
+player.filmBytesReady = true;            // ready later: still no cut, the latch was set once
+clock = 7000; evaluateIntroHandoff(1);
+out.afterReady = player.handoffStarted;
+player.introClipEnded = true; clock = 7100; evaluateIntroHandoff(1);
+out.afterEnd = player.handoffStarted;
+console.log(JSON.stringify(out));
+''')
+    assert out['full'] is True and out['startedAtMark'] is False and out['afterReady'] is False and out['afterEnd'] is True
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_intro_that_never_starts_does_not_hang_the_launch(tmp_path):
+    out = _run_pipeline(tmp_path, '''
+player.introShownAt = 1; player.filmBytesReady = true;
+clock = 5500; evaluateIntroHandoff(1); out.waiting = player.handoffStarted;   // no frame yet, inside the fail-safe
+clock = 6100; evaluateIntroHandoff(1); out.failsafe = player.handoffStarted;    // counted from the poster
+console.log(JSON.stringify(out));
+''')
+    assert out['waiting'] is False and out['failsafe'] is True
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_veil_rises_before_the_decoder_stops_and_buffering_text_stays_quiet(tmp_path):
+    out = _run_pipeline(tmp_path, '''
+// clip end without a pre-fade: the veil goes up first, the decoder is released 400 ms later
+player.introVideoAt = 100; clock = 10000;
+onIntroClipEnded('ended');
+out.beforeTimer = log.slice();
+advance(10400);
+out.afterTimer = log.slice();
+// pre-EOS fade: 550 ms before the end, while the clip still plays
+log = []; veil = false; player.preFaded = false; player.duration = 8; player.currentTime = 7.0; preEosFade(); out.early = log.slice();
+player.currentTime = 7.5; preEosFade(); out.pre = log.slice();
+// the engine's end-of-clip with the veil already up: no wait
+log = []; var stopped = false; player.phase = 'ad'; endAfterFade(function () { stopped = true; }); out.instantStop = stopped;
+// no text over the veil before the first frame
+player.phase = 'film'; player.firstFrame = false; bufferNotice('Буферизация…'); out.silent = messages.length;
+player.firstFrame = true; bufferNotice('Буферизация…'); out.spoken = messages.length;
+player.phase = 'intro'; bufferNotice('x'); out.introQuiet = messages.length;
+// RENDERING_START (7) is the frame; a clock tick only after 600 ms of playback
+out.tick100 = clockFrameOk(100); player.ev7 = true; out.tickAfter7 = clockFrameOk(100); player.ev7 = false; out.tick700 = clockFrameOk(700);
+out.id = bridgeMediaId('http://192.168.1.5:18470/tv/k/media/abcdefgh12?x=1') + '|' + bridgeMediaId('https://node/stream/x');
+console.log(JSON.stringify(out));
+''')
+    assert out['beforeTimer'][0] == 'veil:on' and 'detach' not in out['beforeTimer']          # fade first
+    assert out['afterTimer'].index('veil:on') < out['afterTimer'].index('detach')               # then the decoder goes
+    assert out['early'] == [] and out['pre'] == ['veil:on']
+    assert out['instantStop'] is True
+    assert out['silent'] == 0 and out['spoken'] == 1 and out['introQuiet'] == 1
+    assert out['tick100'] is False and out['tickAfter7'] is True and out['tick700'] is True
+    assert out['id'] == 'abcdefgh12|'
+
+
+def test_tv_lite_stays_strict_es5_and_the_tv_no_longer_warms_media_itself_on_the_bridge():
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    code = re.sub(r'/\*.*?\*/', '', source, flags=re.S)
+    code = re.sub(r'(?m)^\s*//.*$', '', code)
+    code = re.sub(r"'(?:\\.|[^'\\\n])*'", "''", code)
+    code = re.sub(r'"(?:\\.|[^"\\\n])*"', '""', code)
+    assert not re.search(r'=>|`|\b(?:let|const)\s+[A-Za-z_$\[{]|\bclass\s+[A-Za-z_$]', code)
+    html = (ASSETS / 'index.html').read_text(encoding='utf-8')
+    assert '=>' not in re.sub(r'<!--.*?-->', '', html, flags=re.S).split('<script')[-1]
+    warm = _slice(source, 'function warmMedia(', 'function cancelWarmups(')
+    assert warm.index('bridgeMediaId(rawUrl)') < warm.index('new window.XMLHttpRequest')   # bridge first, XHR only as the fallback
+    probe = _slice(source, 'function probeStreamFirstBytes(', 'function holdNotice(')
+    assert probe.index('probeViaBridge') < probe.index('new window.XMLHttpRequest')
+    assert 'bridgeWarmClear()' in _slice(source, 'function closePlayer(', 'function ') or 'bridgeWarmClear()' in source
+    assert "'/bridge/warm'" in source and "'/bridge/diag'" in source and 'if (BRIDGE) { bridgeDiagPush(tag, msg); return; }' in source

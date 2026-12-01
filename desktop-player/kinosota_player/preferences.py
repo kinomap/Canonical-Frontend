@@ -292,6 +292,7 @@ TEXT.update({
 })
 
 # 0.3.3: two-phase TV pairing (no ghost TVs), reconnect without a code, honest firewall check, first-run guidance.
+# 0.3.5: Orsay seamless prestart: PC-bridge RAM pre-fetch, intro >= 5 s from its first frame, fade before the decoder stops, no buffering text before the first frame.
 # 0.3.4: tv-lite (Samsung Orsay): ad and film warm-up, rewind cursor, season/episode pickers with next-episode, real file size on the catalogue card.
 # 0.3.2: cross-platform firewall diagnostics, OS rules and clear viewer guidance.
 TEXT.update({
