@@ -318,6 +318,7 @@ class TvSection(QWidget):
             pin = str((data or {}).get('pin') or '')
             if len(pin) == 6 and pin.isdigit():
                 self.pin = pin
+                self.bridge.set_pin(pin)
                 self.pin_expires = self.clock() + max(1, int((data or {}).get('expires_in') or 600))
                 self.pin_timer.start()
             self.render_pin()
@@ -343,6 +344,11 @@ class TvSection(QWidget):
         if not self.pin:
             self.pin_timer.stop()
             return
+        if self.bridge.pin_consumed and self.bridge.running:  # a TV used the code at the bridge: never reuse it
+            self.pin = ''
+            self.register(new_pin=True)
+            self.render_pin()
+            return
         if self.remaining() <= 0 and self.bridge.running:
             self.pin = ''
             self.register(new_pin=True)
@@ -350,6 +356,7 @@ class TvSection(QWidget):
 
     def _forget_pin(self):
         self.pin = ''
+        self.bridge.set_pin('')
         self.pin_expires = 0.0
         self.pin_timer.stop()
 

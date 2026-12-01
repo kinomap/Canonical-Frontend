@@ -2832,7 +2832,9 @@
         var tvCode = tvErrorCode(error);
         if (tvCode === 'TV_DEVICE_LIMIT_REACHED') return 'К аккаунту уже привязано 2 телевизора. Отвяжите один в Профиле или в KINOSOTA Player.';
         if (tvCode === 'TV_DEVICE_REVOKED') { forgetTvToken(); return 'Этот телевизор отвязан от аккаунта. Подключите его заново по коду из KINOSOTA Player.'; }
-        if (tvCode === 'TV_PAIRING_REQUIRED') return 'Телевизор не привязан к аккаунту. Нажмите OK, чтобы привязать.';
+        if (tvCode === 'TV_PIN_INVALID') return 'Неверный код. Посмотрите код в окне KINOSOTA Player на компьютере.';
+        if (tvCode === 'TV_PIN_RATE_LIMITED') return 'Слишком много попыток. Подождите минуту.';
+        if (tvCode === 'TV_PAIRING_REQUIRED') return 'Телевизор не привязан к аккаунту. Введите код из окна KINOSOTA Player.';
         if (tvCode === 'CONCURRENT_STREAM_LIMIT') return 'Превышен лимит одновременных просмотров на аккаунте. Остановите другой просмотр.';
         if (BRIDGE && status === 401) return 'Войдите в аккаунт в KINOSOTA Player на ПК и повторите.';
         if (status === 401 || status === 403) return 'Для просмотра нужен вход в аккаунт KINOSOTA.';
@@ -5643,11 +5645,22 @@
 
     var pairOverlay = null;
     var pairBusy = false;
+    var pairPin = '';
+    var ORSAY_PIN_KEYS = { 101: '1', 98: '2', 6: '3', 9: '5', 10: '6', 12: '7', 14: '9', 17: '0' };
 
     function setPairStatus(text) {
         var node = document.getElementById('lite-pair-status');
         if (node) node.innerHTML = '';
         if (node && text) node.appendChild(document.createTextNode(text));
+    }
+
+    function renderPairPin() {
+        var node = document.getElementById('lite-pair-pin');
+        if (!node) return;
+        var out = [];
+        for (var i = 0; i < 6; i++) out.push(i < pairPin.length ? pairPin.charAt(i) : '_');
+        node.innerHTML = '';
+        node.appendChild(document.createTextNode(out.join(' ')));
     }
 
     function closePairOverlay() {
@@ -5656,57 +5669,87 @@
         try { pairOverlay.parentNode.removeChild(pairOverlay); } catch (e) {}
         pairOverlay = null;
         pairBusy = false;
+        pairPin = '';
     }
 
     function pairNow() {
         if (pairBusy) return;
+        if (pairPin.length !== 6) { setPairStatus('Введите 6 цифр из окна KINOSOTA Player'); return; }
         pairBusy = true;
-        setPairStatus('Привязываем…');
+        setPairStatus('Проверяем код…');
         var ua = String((window.navigator && window.navigator.userAgent) || '').toLowerCase();
         var name = (ua.indexOf('maple') !== -1 || ua.indexOf('smarthub') !== -1) ? 'Samsung Orsay TV' : 'Smart TV';
-        request('POST', '/desktop/tv-bridge/local-pair', { device_id: tvDeviceId(), device_name: name }).then(function (data) {
+        request('POST', '/desktop/tv-bridge/local-pair', { pin: pairPin, device_id: tvDeviceId(), device_name: name }).then(function (data) {
             pairBusy = false;
             if (data && typeof data.tv_token === 'string') {
                 storeTvToken(data.tv_token);
                 closePairOverlay();
                 toast('Телевизор привязан к аккаунту');
             } else {
-                setPairStatus('Не удалось привязать телевизор. Нажмите OK, чтобы повторить.');
+                pairPin = '';
+                renderPairPin();
+                setPairStatus('Не удалось привязать телевизор. Введите код ещё раз.');
             }
         }, function (error) {
             pairBusy = false;
+            pairPin = '';
+            renderPairPin();
             setPairStatus(failText(error));
         });
     }
 
+    function pairDigit(e) {
+        var key = e.key;
+        if (key && key.length === 1 && key >= '0' && key <= '9') return key;
+        var code = e.keyCode || e.which || 0;
+        var ua = String((window.navigator && window.navigator.userAgent) || '').toLowerCase();
+        var orsay = ua.indexOf('maple') !== -1 || ua.indexOf('smarthub') !== -1;
+        if (orsay && ORSAY_PIN_KEYS.hasOwnProperty(code)) return ORSAY_PIN_KEYS[code];
+        if (code >= 48 && code <= 57) return String(code - 48);
+        if (code >= 96 && code <= 105) return String(code - 96);
+        return '';
+    }
+
     function onPairKey(e) {
         var code = e.keyCode || e.which || 0;
-        if (code === 13 || code === 29443 || code === 195 || code === 23 || code === 66) pairNow();
-        else if (code === 27 || code === 8 || code === 10009 || code === 461 || code === 196 || code === 145 || code === 88 || code === 45 || code === 4) closePairOverlay();
+        var digit = pairDigit(e);
+        if (digit) {
+            if (!pairBusy && pairPin.length < 6) { pairPin += digit; renderPairPin(); setPairStatus(''); }
+        } else if (code === 8 || e.key === 'Backspace') {
+            if (!pairBusy) { pairPin = pairPin.slice(0, -1); renderPairPin(); setPairStatus(''); }
+        } else if (code === 13 || code === 29443 || code === 195 || code === 23 || code === 66) pairNow();
+        else if (code === 27 || code === 10009 || code === 461 || code === 196 || code === 145 || code === 88 || code === 45 || code === 4) closePairOverlay();
         if (e.preventDefault) e.preventDefault();
         if (e.stopPropagation) e.stopPropagation();
     }
 
-    /* A TV that opened the bridge by IP:port has no token yet: one confirmation binds exactly this TV (2 TVs per account). */
+    /* A TV that opened the bridge by IP:port has no token: it must type the 6-digit code shown in the KINOSOTA Player window
+       (the code is checked by the bridge on the PC). Nobody on the home network can bind a TV with a single OK. */
     function showPairOverlay() {
         if (!BRIDGE || pairOverlay || !document.body) return;
         var box = document.createElement('div');
         box.id = 'lite-pair-overlay';
-        box.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;z-index:99999;background:#060d16;color:#e2e8f0;text-align:center;padding:110px 90px;font-size:30px;line-height:1.4;font-family:Arial,sans-serif;';
+        box.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;z-index:99999;background:#060d16;color:#e2e8f0;text-align:center;padding:90px 80px;font-size:30px;line-height:1.4;font-family:Arial,sans-serif;';
         var title = document.createElement('div');
-        title.style.cssText = 'font-size:44px;font-weight:bold;color:#00d2ff;margin-bottom:30px;';
+        title.style.cssText = 'font-size:44px;font-weight:bold;color:#00d2ff;margin-bottom:24px;';
         title.appendChild(document.createTextNode('KINOSOTA'));
         var text = document.createElement('div');
         text.id = 'lite-pair-text';
-        text.appendChild(document.createTextNode('Привязать этот телевизор к вашему аккаунту? В аккаунте может быть не более 2 телевизоров. Нажмите OK.'));
+        text.appendChild(document.createTextNode('Введите 6-значный код из окна KINOSOTA Player на компьютере (раздел «ТВ») и нажмите OK.'));
+        var pin = document.createElement('div');
+        pin.id = 'lite-pair-pin';
+        pin.style.cssText = 'font-size:64px;letter-spacing:10px;font-weight:bold;margin:30px 0;';
         var status = document.createElement('div');
         status.id = 'lite-pair-status';
-        status.style.cssText = 'margin-top:30px;min-height:40px;color:#94a3b8;';
+        status.style.cssText = 'min-height:40px;color:#94a3b8;';
         box.appendChild(title);
         box.appendChild(text);
+        box.appendChild(pin);
         box.appendChild(status);
         document.body.appendChild(box);
         pairOverlay = box;
+        pairPin = '';
+        renderPairPin();
         document.addEventListener('keydown', onPairKey, true);
     }
 

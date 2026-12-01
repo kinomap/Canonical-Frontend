@@ -1449,14 +1449,16 @@ def test_local_pair_is_post_only_needs_the_player_session_and_sends_a_clean_body
     bridge.start()
     k = bridge.key
     url = '/tv/%s/api/v1/desktop/tv-bridge/local-pair' % k
-    assert call(bridge, 'POST', url, body={'device_id': 'orsay-device-0001'})[0] == 401 and up.requests == []
+    assert call(bridge, 'POST', url, body={'device_id': 'orsay-device-0001', 'pin': '123456'})[0] == 401 and up.requests == []
     bridge.api.token = 'tok'
+    bridge.set_pin('123456')
     assert call(bridge, 'GET', url)[0] == 404 and call(bridge, 'PUT', url, body={})[0] == 404
-    reply = call(bridge, 'POST', url, body={'device_id': 'orsay-device-0001', 'device_name': 'Samsung Orsay TV', 'evil': 'x', 'bridge_id': 'forged-bridge-id'})
+    reply = call(bridge, 'POST', url, body={'pin': '123456', 'device_id': 'orsay-device-0001', 'device_name': 'Samsung Orsay TV', 'evil': 'x', 'bridge_id': 'forged-bridge-id'})
     assert reply[0] == 200 and json.loads(reply[2])['tv_token'] == TV_TOKEN
     sent = up.requests[-1]
     assert str(sent.url) == 'https://watch.scenrix.com/api/v1/desktop/tv-bridge/local-pair' and sent.headers['authorization'] == 'Bearer tok'
     assert json.loads(sent.content) == {'device_id': 'orsay-device-0001', 'device_name': 'Samsung Orsay TV', 'bridge_id': bridge.bridge_id}
+    assert bridge.pin_consumed and call(bridge, 'POST', url, body={'pin': '123456', 'device_id': 'orsay-device-0002'})[0] == 403  # the code is single-use
     for forbidden in ('desktop/tv-bridge/session', 'desktop/pairing/start', 'desktop/tv-bridge', 'desktop/playback/start'):
         assert call(bridge, 'POST', '/tv/%s/api/v1/%s' % (k, forbidden), body={})[0] == 404, forbidden
 
@@ -1466,7 +1468,8 @@ def test_server_limit_answers_reach_the_tv_unchanged(rig):
     detail = {'code': 'TV_DEVICE_LIMIT_REACHED', 'limit': 2, 'active_count': 2, 'message': 'limit'}
     up.routes.append((lambda r: True, httpx.Response(409, json={'detail': detail})))
     bridge.start()
-    reply = call(bridge, 'POST', '/tv/%s/api/v1/desktop/tv-bridge/local-pair' % bridge.key, body={'device_id': 'orsay-device-0003'})
+    bridge.set_pin('246810')
+    reply = call(bridge, 'POST', '/tv/%s/api/v1/desktop/tv-bridge/local-pair' % bridge.key, body={'pin': '246810', 'device_id': 'orsay-device-0003'})
     assert reply[0] == 409 and json.loads(reply[2])['detail'] == detail
     up.routes.insert(0, (lambda r: True, httpx.Response(409, json={'detail': {'code': 'CONCURRENT_STREAM_LIMIT', 'message': 'm'}})))
     reply = call(bridge, 'POST', '/tv/%s/api/v1/playback/start' % bridge.key, headers=TV, body={'movie_id': 'm'})
@@ -1501,7 +1504,8 @@ def test_tv_lite_ignores_a_malformed_fragment_and_reuses_the_stored_token():
 @pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
 def test_tv_lite_asks_to_bind_a_tv_that_opened_the_bridge_by_ip_and_port():
     report = run_fixture('1', 'bridge', '', 'none', 'pair')
-    assert report['pairOverlay'] is True  # one confirmation screen, shown by itself
+    assert report['pairOverlay'] is True  # the code screen is shown by itself
+    assert report['sentBeforeCode'] == 0 and report['localPair']['pin'] == '482917'  # OK alone binds nothing
     assert {k: report['localPair'][k] for k in ('url', 'method', 'auth', 'tvToken')} == {'url': '/tv/KEY/api/v1/desktop/tv-bridge/local-pair', 'method': 'POST', 'auth': None, 'tvToken': None}
     assert re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', report['localPair']['deviceId']) and report['localPair']['deviceName'] == 'Samsung Orsay TV'
     assert report['tvTokenStored'] == TV_TOKEN and report['pairOverlayAfter'] is False
@@ -1520,3 +1524,36 @@ def test_tv_lite_explains_slot_and_stream_limit_errors_in_russian(code, status, 
     assert needle in report['failText'], report['failText']
     if code == 'TV_DEVICE_REVOKED':
         assert report['tvTokenStored'] == ''  # a revoked TV forgets its token and asks to be linked again
+
+
+def test_local_pair_without_the_right_code_is_refused_locally_and_throttled(rig):
+    """The IP:port entry must never bind a TV to the PC owner's account by a single OK on an unknown TV."""
+    bridge, up = rig('tok')
+    up.routes.append((lambda r: True, httpx.Response(200, json={'ok': True, 'tv_token': TV_TOKEN})))
+    bridge.start()
+    url = '/tv/%s/api/v1/desktop/tv-bridge/local-pair' % bridge.key
+    body = {'device_id': 'orsay-device-0001'}
+    for pin in (None, 'abc', '12345', 123456, '000000'):
+        reply = call(bridge, 'POST', url, body=dict(body, **({} if pin is None else {'pin': pin})))
+        assert reply[0] == 403 and json.loads(reply[2])['detail']['code'] == 'TV_PIN_INVALID', pin
+    assert up.requests == []  # nothing reached the server
+    bridge.set_pin('482917')
+    assert call(bridge, 'POST', url, body=dict(body, pin='482917'))[0] == 429  # guessing is throttled before the code is compared
+    assert up.requests == [] and not bridge.pin_consumed
+    bridge._pin_fails = []
+    ok = call(bridge, 'POST', url, body=dict(body, pin='482917'))
+    assert ok[0] == 200 and bridge.pin_consumed and len(up.requests) == 1
+    assert b'482917' not in up.requests[0].content  # the code never leaves the PC
+
+
+def test_a_used_code_is_replaced_in_the_player_window(window):
+    make, qt = window
+    w = make('tok')
+    w.tv.toggle.setChecked(True)
+    assert w.tv.pin == '482917' and w.tv_bridge._pin == '482917'
+    w.api.pin = '555111'
+    assert w.tv_bridge.check_local_pin('192.168.0.50', '482917') == 'ok'
+    w.tv.tick()
+    assert w.tv.pin == '555111' and w.tv_bridge._pin == '555111' and not w.tv_bridge.pin_consumed
+    w.tv.toggle.setChecked(False)
+    assert w.tv_bridge._pin == ''

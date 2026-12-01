@@ -19,12 +19,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import httpx
+import hmac
 from . import __version__
 
 DEFAULT_PORT = 18470
 # One short host for every TV (Media Station X adds /msx/start.json itself); the Launcher there serves the code screen.
 MSX_START_PARAMETER = 'www.kinosota.devs.surf'
 PIN_REFRESH_MARGIN = 5
+PIN_FAIL_LIMIT = 5      # wrong codes per LAN client per window
+PIN_FAIL_TOTAL = 20     # wrong codes from everybody per window
+PIN_FAIL_WINDOW = 60.0
 PORT_SCAN = 20
 CHUNK = 64 * 1024
 MEDIA_REGISTRY_LIMIT = 2000
@@ -224,6 +228,10 @@ class TvBridge:
 
     def __init__(self, api, store=None, transport=None, resolver=None, clock=time.monotonic):
         self.api = api
+        self._lock_pin = threading.Lock()
+        self._pin = ''
+        self._pin_used = False
+        self._pin_fails = []
         self.store = store
         self.transport = transport
         self.clock = clock
@@ -399,6 +407,34 @@ class TvBridge:
     def direct_address(self, ip=None):
         """Fallback for MSX: ``IP:port`` (no slashes); the bridge answers /msx/start.json itself."""
         return '%s:%s' % (ip or get_lan_ip(), self.port or self.preferred_port())
+
+    # ----- local code check: a TV that opened the bridge by IP:port must type the code shown in this window -----
+    def set_pin(self, pin):
+        """The code the server issued for this bridge (kept in memory only)."""
+        with self._lock_pin:
+            self._pin = str(pin or '')
+            self._pin_used = False
+
+    @property
+    def pin_consumed(self):
+        return self._pin_used
+
+    def check_local_pin(self, client, pin):
+        """'ok' (the code is spent), 'bad' or 'limited'. Guessing is throttled before the code is compared."""
+        now = self.clock()
+        with self._lock_pin:
+            fails = [t for t in self._pin_fails if now - t[0] < PIN_FAIL_WINDOW]
+            self._pin_fails = fails
+            if len(fails) >= PIN_FAIL_TOTAL or sum(1 for t in fails if t[1] == client) >= PIN_FAIL_LIMIT:
+                return 'limited'
+            good = bool(self._pin) and isinstance(pin, str) and re.fullmatch(r'[0-9]{6}', pin) is not None \
+                and hmac.compare_digest(pin.encode(), self._pin.encode())
+            if not good:
+                self._pin_fails.append((now, client))
+                return 'bad'
+            self._pin = ''
+            self._pin_used = True
+            return 'ok'
 
     @property
     def bridge_id(self):
@@ -654,6 +690,11 @@ def _make_handler(bridge):
                 if self.command == 'POST' and path in TV_POST_PATHS:
                     body = self._tv_body(raw)
                 elif path == 'desktop/tv-bridge/local-pair':
+                    verdict = bridge.check_local_pin(self.client_address[0], self._pair_pin(raw))
+                    if verdict == 'limited':
+                        return self._send(429, {'detail': {'code': 'TV_PIN_RATE_LIMITED', 'message': 'Слишком много попыток. Подождите минуту.'}}, headers={'Retry-After': '60'})
+                    if verdict != 'ok':
+                        return self._send(403, {'detail': {'code': 'TV_PIN_INVALID', 'message': 'Неверный код. Посмотрите код в окне KINOSOTA Player.'}})
                     body = self._pair_body(raw)
             if self.command == 'GET' and re.fullmatch(r'movies/(?!home$)[^/]+', path):
                 items = dict(parse_qsl(query, keep_blank_values=True))
@@ -692,6 +733,14 @@ def _make_handler(bridge):
             if kind.lower().startswith('image/'):
                 return self._send(reply.status_code, content, kind.split(';')[0].strip().lower())
             self._send(reply.status_code, b'', 'text/plain; charset=utf-8')
+
+        @staticmethod
+        def _pair_pin(raw):
+            try:
+                data = json.loads(raw.decode('utf-8')) if raw else {}
+            except ValueError:
+                return ''
+            return data.get('pin') if isinstance(data, dict) and isinstance(data.get('pin'), str) else ''
 
         @staticmethod
         def _pair_body(raw):

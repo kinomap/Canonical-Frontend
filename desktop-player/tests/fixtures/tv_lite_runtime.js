@@ -113,13 +113,17 @@ try {
   flush();
   extra.pairOverlay = overlayAtBoot;
   if (scenario === 'pair') {
-    // The viewer presses OK on the confirmation screen.
-    docListeners.filter(function (l) { return l.type === 'keydown' && l.capture; }).forEach(function (l) { l.fn({ keyCode: 13, which: 13, preventDefault: function () {}, stopPropagation: function () {} }); });
+    // The viewer types the code from the Player window and presses OK.
+    function press(code, key) { docListeners.filter(function (l) { return l.type === 'keydown' && l.capture; }).forEach(function (l) { l.fn({ keyCode: code, which: code, key: key, preventDefault: function () {}, stopPropagation: function () {} }); }); }
+    press(13);  // OK with no digits: nothing is sent
+    extra.sentBeforeCode = pending.filter(function (p) { return /local-pair$/.test(p.url); }).length;
+    ['4', '8', '2', '9', '1', '7'].forEach(function (d) { press(48 + Number(d), d); });
+    press(13);
     var req = null;
     for (var j = 0; j < pending.length; j++) if (/local-pair$/.test(pending[j].url)) req = pending[j];
     if (req) {
       var parsed = JSON.parse(req.body);
-      extra.localPair = { url: req.url, method: req.method, auth: req.headers.Authorization || null, tvToken: req.headers['X-TV-Token'] || null, deviceId: parsed.device_id, deviceName: parsed.device_name };
+      extra.localPair = { url: req.url, method: req.method, auth: req.headers.Authorization || null, tvToken: req.headers['X-TV-Token'] || null, deviceId: parsed.device_id, deviceName: parsed.device_name, pin: parsed.pin };
       answer(req, 200, { ok: true, tv_token: TV_TOKEN, device: { id: 'x' } });
       flush();
     }
