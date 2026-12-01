@@ -1864,8 +1864,9 @@ det.card.play.pick = { season: 1, episode: 5 };
 setEpisodes(normalizeEpisodes(list));
 out.kept = det.card.play.pick.episode;
 // Telegram series detail: ids come along
-var tg = episodesFromSeriesDetail({ seasons: [{ season_number: 1, episodes: [{ id: 'a', episode_number: 1 }, { id: 'b', episode_number: 2, is_playable: false }] }] });
+var tg = episodesFromSeriesDetail({ seasons: [{ season_number: 1, episodes: [{ id: 'a', episode_number: 1, file_size: 5368709120 }, { id: 'b', episode_number: 2, is_playable: false }] }] });
 out.tg = tg.length + ':' + tg[0].id;
+out.tgSize = tg[0].size;
 out.notSeries = isSeriesCard({ play: { kind: 'movie' } });
 console.log(JSON.stringify(out));
 ''', encoding='utf-8')
@@ -1877,6 +1878,7 @@ console.log(JSON.stringify(out));
     assert out['crossSeason'] == '2x1' and out['season2'] == '2x1'
     assert out['end'] is None and out['page'] == 7 and out['pageBack'] == 0 and out['kept'] == 5
     assert out['tg'] == '1:a' and out['notSeries'] is False
+    assert out['tgSize'] == 5368709120  # the catalogue card names the real file size of the chosen episode
 
 
 def test_series_pick_is_what_the_stream_is_resolved_from():
@@ -1888,3 +1890,12 @@ def test_series_pick_is_what_the_stream_is_resolved_from():
     assert 'lite-season-pills' in html and 'lite-episode-pills' in html
     ended = source[source.index('function onPlaybackEnded('):source.index('function introEnabledForCard(')]
     assert 'nextEpisodeOf(player.card)' in ended and 'det.card.play.pick = upcoming' in ended
+
+
+def test_catalogue_card_shows_the_real_file_without_a_quality_or_language_choice():
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    card = source[source.index('function renderWatchCard('):source.index('function applyDetailsFocus(')]
+    assert "createTextNode('\u2713 \u0418\u0441\u0442\u043e\u0447\u043d\u0438\u043a'" not in card  # (the literal is written with real letters below)
+    assert "'✓ Источник: каталог KINOSOTA'" in card and 'formatSize(fileBytes)' in card
+    assert "torrent && det.sources.length" in card  # the language / Audio pills exist for torrent releases only
+    assert 'det.fileSize' in source

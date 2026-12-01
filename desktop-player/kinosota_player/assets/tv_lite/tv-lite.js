@@ -1621,7 +1621,7 @@
         { code: 'en', api: 'en', flag: '🇬🇧', label: 'EN', name: 'английский' }
     ];
     var det = {
-        episodes: [], epStart: -1,
+        episodes: [], epStart: -1, fileSize: 0,
         card: null, token: 0, tmdb: null, tmdbKind: null, info: null, view: null, sources: [],
         selected: null, quality: null, lang: null, saved: false, busy: false,
         rows: [], row: 1, col: 0,
@@ -1779,7 +1779,7 @@
             var season = e.season !== undefined ? e.season : e.season_number;
             var number = e.episode !== undefined ? e.episode : e.episode_number;
             if (typeof season !== 'number' || typeof number !== 'number') continue;
-            out.push({ season: season, episode: number, id: e.id || null });
+            out.push({ season: season, episode: number, id: e.id || null, size: typeof e.file_size === 'number' ? e.file_size : 0 });
         }
         out.sort(function (a, b) { return a.season - b.season || a.episode - b.episode; });
         return out;
@@ -1792,7 +1792,7 @@
             var eps = seasons[i].episodes || [];
             for (var j = 0; j < eps.length; j++) {
                 var e = eps[j];
-                flat.push({ season: seasons[i].season_number, episode: e.episode_number, id: e.id, is_playable: e.is_playable });
+                flat.push({ season: seasons[i].season_number, episode: e.episode_number, id: e.id, is_playable: e.is_playable, file_size: e.file_size });
             }
         }
         return normalizeEpisodes(flat);
@@ -2045,7 +2045,10 @@
                 setText(ready, 'Проверяем доступность…');
             }
         } else {
-            line.appendChild(document.createTextNode('✓ Источник: каталог KINOSOTA' + (card.quality ? ' • ' + card.quality : '')));
+            /* Telegram catalogue: one real file, so the same panel as a torrent card but with no quality / language choice. */
+            var fileBytes = chosen && chosen.size ? chosen.size : (det.fileSize || 0);
+            var fileSize = fileBytes ? formatSize(fileBytes) : '';
+            line.appendChild(document.createTextNode('✓ Источник: каталог KINOSOTA' + (!chosen && card.quality ? ' • ' + card.quality : '') + (fileSize ? ' • ' + fileSize : '')));
             if (IS_ORSAY && exceedsFullHd(det.sourceRes)) {
                 line.appendChild(el('span', 'is-warn', '  Видео ' + frameText(det.sourceRes) + ' больше 1920×1080 — этот телевизор его не откроет.'));
                 setText(ready, hdAlt ? 'Есть версия ' + qualityLabel(hdAlt.source) + ' (торрент)' : 'Видео больше 1080p');
@@ -2197,6 +2200,7 @@
         det.hdAlt = null;
         det.episodes = [];
         det.epStart = -1;
+        det.fileSize = 0;
         det.row = 1;
         det.col = 0;
         renderDetails();
@@ -2223,6 +2227,7 @@
             api.movieDetail(card.play.id).then(function (res) {
                 if (token !== det.token || !res) return;
                 if (res.tmdb_id && !det.tmdb) { det.tmdb = res.tmdb_id; det.tmdbKind = 'movie'; loadFavoriteState(token); renderWatchCard(); }
+                det.fileSize = typeof res.file_size === 'number' ? res.file_size : 0;
                 mergeInfo({ overview: res.overview || '', backdrop: tmdbSize(res.backdrop, 'w1280'), runtime: res.runtime || 0, genres: genreNamesOf(res.genres), mime: res.mime_type || '' });
                 det.sourceRes = frameOf(res.resolution_width, res.resolution_height);
                 if (IS_ORSAY && exceedsFullHd(det.sourceRes)) {
