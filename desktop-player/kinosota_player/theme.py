@@ -297,7 +297,7 @@ QLabel#subtitle{color:#aab5bf;font-size:15px;}
 QLabel#fact{padding:6px 12px;border-radius:8px;background:rgba(255,255,255,13);border:none;color:rgba(245,246,248,173);font-size:13px;}
 QLabel#factRating{padding:6px 12px;border-radius:8px;background:rgba(255,194,26,36);border:none;color:#ffd24d;font-size:13px;font-weight:700;}
 QLabel#progress{font-size:14px;font-weight:700;} QLabel#progress[tone="ready"]{color:#3ddc84;}
-QLabel#progress[tone="active"]{color:#ffd24d;} QLabel#progress[tone="muted"]{color:#aab5bf;font-weight:600;}
+QLabel#progress[tone="active"]{color:#ffd24d;} QLabel#progress[tone="error"]{color:#ff6b6b;} QLabel#progress[tone="muted"]{color:#aab5bf;font-weight:600;}
 QLabel#selected{font-size:14px;font-weight:500;color:#c2cad2;}
 QProgressBar#prepBar{background:rgba(255,255,255,15);border:0;border-radius:3px;}
 QProgressBar#prepBar::chunk{background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #ffe36e,stop:.46 #ffc21a,stop:1 #ff9e1b);border-radius:3px;}
