@@ -16,6 +16,8 @@ from .tv_bridge import DEFAULT_PORT, MSX_START_PARAMETER, PIN_REFRESH_MARGIN, ge
 
 IP_CHECK_MS = 5000
 DEVICES_REFRESH_MS = 10000
+STATUS_POLL_MS = 5000
+KEEPALIVE_MS = 240000  # the server keeps the bridge 'alive' for 15 minutes: a heartbeat every 4 keeps reconnect (no code) working
 TV_DEVICE_LIMIT = 2
 MODERN, LEGACY = 0, 1
 MODERN_STEPS = (
@@ -81,6 +83,9 @@ class TvSection(QWidget):
         self.devices = []
         self.device_limit = TV_DEVICE_LIMIT
         self.device_rows = []
+        self.devices_gen = 0
+        self.unlinking = set()
+        self.polling = False
         self.bound = []
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -129,6 +134,12 @@ class TvSection(QWidget):
         self.devices_timer = QTimer(self)
         self.devices_timer.setInterval(DEVICES_REFRESH_MS)
         self.devices_timer.timeout.connect(self.refresh_devices)
+        self.status_timer = QTimer(self)
+        self.status_timer.setInterval(STATUS_POLL_MS)
+        self.status_timer.timeout.connect(self.poll_status)
+        self.keepalive_timer = QTimer(self)
+        self.keepalive_timer.setInterval(KEEPALIVE_MS)
+        self.keepalive_timer.timeout.connect(self.keepalive)
         self.set_tab(MODERN)
         self.retranslate(language)
         self.refresh()
@@ -181,6 +192,9 @@ class TvSection(QWidget):
         self.status = _label('', 'progress')
         self.status.setProperty('tone', 'ready')
         box.addWidget(self.status)
+        self.next_step = _label('', 'progress')
+        self.next_step.setProperty('tone', 'active')
+        box.addWidget(self.next_step)
         self.connections = _label('', 'hint')
         box.addWidget(self.connections)
         box.addWidget(self._bind(_label('', 'sectionCaption'), 'Start Parameter для Media Station X'))
@@ -259,12 +273,19 @@ class TvSection(QWidget):
         self.fw_check_button = QPushButton()
         self.fw_check_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self._bind(self.fw_check_button, 'Проверить')
-        self.fw_check_button.clicked.connect(lambda _=False: self.refresh_firewall(force=True))
+        self.fw_check_button.clicked.connect(lambda _=False: self.refresh_firewall(force=True, deep=True))  # only this click may ask for the system password
         head.addWidget(self.fw_check_button)
         inner.addLayout(head)
         self.fw_status = _label('', 'progress')
         self.fw_status.setProperty('tone', 'muted')
         inner.addWidget(self.fw_status)
+        self.fw_contact = _label('', 'hint')
+        inner.addWidget(self.fw_contact)
+        self.fw_probe_field = QLineEdit()
+        self.fw_probe_field.setReadOnly(True)
+        self.fw_probe_field.setAccessibleName('Phone check address')
+        self.fw_probe_field.setVisible(False)
+        inner.addWidget(self.fw_probe_field)
         self.fw_detail = _label('', 'hint')
         inner.addWidget(self.fw_detail)
         self.fw_steps = _label('', 'hint')
@@ -310,6 +331,8 @@ class TvSection(QWidget):
         self.devices_box = QVBoxLayout()
         self.devices_box.setSpacing(6)
         inner.addLayout(self.devices_box)
+        self.devices_message = _label('', 'hint')
+        inner.addWidget(self.devices_message)
         self.devices_hint = self._bind(_label('', 'hint'), 'Одинаково для всех тарифов. Компьютер и браузер место не занимают. Лишний телевизор можно отвязать прямо здесь.')
         inner.addWidget(self.devices_hint)
         return card
@@ -336,6 +359,8 @@ class TvSection(QWidget):
             else:
                 self.shown_ip = self.current_ip()
                 self.devices_timer.start()
+                self.status_timer.start()
+                self.keepalive_timer.start()
                 self.register(new_pin=True)
                 self.refresh_devices()
                 self.refresh_firewall()
@@ -345,6 +370,8 @@ class TvSection(QWidget):
                 self.run(self.bridge.close_session, None, lambda error: None)
             self.bridge.stop()
             self.devices_timer.stop()
+            self.status_timer.stop()
+            self.keepalive_timer.stop()
         self.shown_ip = ''
         self.refresh()
         self.bridgeToggled.emit(self.bridge.running)
@@ -379,7 +406,7 @@ class TvSection(QWidget):
         return True
 
     # ----- one-time code -----
-    def register(self, new_pin=False):
+    def register(self, new_pin=False, keepalive=False):
         """Tell the server where this bridge lives (private LAN address) and get the 6-digit code."""
         if not self.bridge.running or self.registering:
             return
@@ -408,7 +435,75 @@ class TvSection(QWidget):
             self.message.setText(str(error) if getattr(error, 'status', None) in (401, 403, 409, 422, 429) and str(error) else self.tr_('Не удалось получить код. Проверьте соединение и нажмите «Новый код».'))
             self.render_pin()
 
-        self.run(lambda: self.bridge.register_session(ip, new_pin), done, failed)
+        self.run(lambda: self.bridge.register_session(ip, new_pin, keepalive), done, failed)
+
+    def keepalive(self):
+        """Heartbeat: the server learns the PC bridge is alive (and its current LAN address), so a bound TV reconnects without a code."""
+        if self.bridge.running and self.bridge.authenticated:
+            self.register(new_pin=False, keepalive=True)
+
+    def poll_status(self):
+        """Every few seconds: a code the server burnt (a TV was confirmed) is replaced at once; the live LAN contact is shown."""
+        self.render_contact()
+        if not (self.bridge.running and self.bridge.authenticated) or self.polling:
+            return
+        self.polling = True
+
+        def done(data):
+            self.polling = False
+            data = data if isinstance(data, dict) else {}
+            devices = data.get('devices')
+            if isinstance(devices, int) and devices != len(self.devices):
+                self.refresh_devices()
+            if self.pin and data.get('pin_active') is False and self.bridge.running:
+                self.pin = ''
+                self.register(new_pin=True)
+                self.render_pin()
+            elif data.get('bridge_registered') is False and not self.registering:
+                self.register(new_pin=False, keepalive=True)
+
+        def failed(error):
+            self.polling = False
+            if getattr(error, 'status', None) == 401:
+                self._notify_auth_failed(error)
+
+        self.run(self.bridge.session_status, done, failed)
+
+    def render_contact(self):
+        """The only proof that the home network can really reach the bridge: another device already did."""
+        contact = getattr(self.bridge, 'last_lan_contact', None) if self.bridge.running else None
+        port = self._bridge_port()
+        if not self.bridge.running:
+            self.fw_contact.setText('')
+            self.fw_probe_field.setVisible(False)
+        elif contact:
+            when = time.strftime('%H:%M:%S', time.localtime(contact[0]))
+            self.fw_contact.setText('%s %s (%s)' % (self.tr_('Последнее обращение из сети:'), when, contact[1]))
+            self.fw_probe_field.setVisible(False)
+        else:
+            self.fw_contact.setText(self.tr_('Пока ни один другой устройство не достучалось до моста. Быстрая проверка: откройте на телефоне в этой же Wi-Fi адрес:'))
+            self.fw_probe_field.setText('http://%s:%d/msx/start.json' % (self.current_ip(), port))
+            self.fw_probe_field.setVisible(True)
+        self.render_next_step()
+
+    def render_next_step(self):
+        """One plain sentence: what to do now."""
+        contact = getattr(self.bridge, 'last_lan_contact', None)
+        blocked = bool(self.fw_info is not None and self.fw_info.state == 'blocked')
+        if not self.bridge.running:
+            text, tone = 'Шаг 1. Включите «ТВ-мост».', 'muted'
+        elif not self.bridge.authenticated:
+            text, tone = 'Войдите в аккаунт в KINOSOTA Player: без этого код не выдаётся.', 'error'
+        elif blocked:
+            text, tone = 'Шаг 2. Разрешите порт в файрволе (см. ниже), потом нажмите «Проверить».', 'error'
+        elif self.devices:
+            text, tone = 'Готово: ТВ привязан. В следующий раз код не нужен: просто откройте KINOSOTA в Media Station X, плеер должен быть запущен.', 'ready'
+        elif contact:
+            text, tone = 'Связь с сетью есть. Шаг 3. На телевизоре: Media Station X → Start Parameter → www.kinosota.devs.surf → введите код с этого экрана.', 'active'
+        else:
+            text, tone = 'Шаг 2. Проверьте сеть: откройте на телефоне адрес из блока «Сеть и файрвол». Дальше введите код на телевизоре.', 'active'
+        self.next_step.setText(self.tr_(text))
+        self._set_tone(self.next_step, tone)
 
     def new_pin(self):
         self.message.setText('')
@@ -455,11 +550,17 @@ class TvSection(QWidget):
             self.render_devices()
             return
 
+        self.devices_gen += 1
+        gen = self.devices_gen
+
         def done(data):
+            if gen != self.devices_gen:
+                return  # an older answer must not bring back a TV that was just unlinked
             rows = (data or {}).get('devices')
             self.devices = rows if isinstance(rows, list) else []
             limit = (data or {}).get('limit')
             self.device_limit = limit if isinstance(limit, int) and limit > 0 else TV_DEVICE_LIMIT
+            self.unlinking &= {d.get('id') for d in self.devices}
             self.render_devices()
 
         def failed(error):
@@ -487,27 +588,39 @@ class TvSection(QWidget):
         for device in self.devices:
             row = QHBoxLayout()
             label = _label('%s · %s' % (device.get('name') or 'TV', self._kind(device.get('kind'))), 'hint', False)
-            button = QPushButton(self.tr_('Отвязать'))
+            busy = device.get('id') in self.unlinking
+            button = QPushButton(self.tr_('Отвязываем…' if busy else 'Отвязать'))
+            button.setEnabled(not busy)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.clicked.connect(lambda checked=False, d=device.get('id'): self.unlink(d))
             row.addWidget(label, 1)
             row.addWidget(button)
             self.devices_box.addLayout(row)
             self.device_rows.append((label, button))
+        self.render_next_step()
 
     def _kind(self, kind):
         return self.tr_({'tv_web': 'Smart TV (/tv)', 'msx': 'Media Station X', 'tv_bridge': 'Старый ТВ через ПК-мост'}.get(kind, 'ТВ'))
 
     def unlink(self, device_id):
-        if not device_id:
+        if not device_id or device_id in self.unlinking:
             return
+        self.unlinking.add(device_id)
+        self.devices_gen += 1  # answers of listings that were already in flight are stale now
+        self.devices_message.setText(self.tr_('Отвязываем телевизор…'))
+        self.render_devices()
 
         def done(_):
-            self.message.setText(self.tr_('Телевизор отвязан.'))
+            self.unlinking.discard(device_id)
+            self.devices = [d for d in self.devices if d.get('id') != device_id]
+            self.devices_message.setText(self.tr_('Телевизор отвязан.'))
+            self.render_devices()
             self.refresh_devices()
 
         def failed(error):
-            self.message.setText(str(error) or self.tr_('Не удалось отвязать телевизор.'))
+            self.unlinking.discard(device_id)
+            self.devices_message.setText(str(error) or self.tr_('Не удалось отвязать телевизор.'))
+            self.render_devices()
 
         self.run(lambda: self.bridge.revoke_tv_device(device_id), done, failed)
 
@@ -524,6 +637,7 @@ class TvSection(QWidget):
 
     def _render_firewall(self, info):
         self.fw_info = info
+        self.render_next_step()
         if info is None:
             self._set_tone(self.fw_status, 'muted')
             self.fw_status.setText(self.tr_('Нажмите «Проверить» или включите «ТВ-мост», чтобы проверить доступность порта для ТВ.'))
@@ -554,7 +668,7 @@ class TvSection(QWidget):
         self.fw_settings_button.setText(info.settings_label or self.tr_('Открыть настройки сети'))
         self.fw_settings_button.setVisible(bool(info.can_open_settings))
 
-    def refresh_firewall(self, force=False):
+    def refresh_firewall(self, force=False, deep=False):
         if self.fw_checking or self.fw_fixing:
             return
         port = self._bridge_port()
@@ -576,7 +690,8 @@ class TvSection(QWidget):
             self.fw_checking = False
             self.fw_check_button.setEnabled(True)
 
-        self.run(lambda: self.firewall_check(port=port, external_requests=ext, language=lang), done, failed)
+        options = {'deep': True} if deep else {}  # the full (password-protected) kernel-rules check only on the viewer's own click
+        self.run(lambda: self.firewall_check(port=port, external_requests=ext, language=lang, **options), done, failed)
 
     def fix_firewall(self):
         if self.fw_fixing:

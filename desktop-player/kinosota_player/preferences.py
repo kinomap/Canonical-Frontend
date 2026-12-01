@@ -291,6 +291,7 @@ TEXT.update({
  'Ключ сброшен: старый адрес больше не работает. Введите новый код на телевизоре.':'Key reset: the old address no longer works. Enter the new code on the TV.',
 })
 
+# 0.3.3: two-phase TV pairing (no ghost TVs), reconnect without a code, honest firewall check, first-run guidance.
 # 0.3.2: cross-platform firewall diagnostics, OS rules and clear viewer guidance.
 TEXT.update({
  'Сеть и файрвол':'Network & firewall','Проверить':'Check',

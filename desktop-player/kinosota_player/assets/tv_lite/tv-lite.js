@@ -4624,6 +4624,22 @@
         player.ready = false;
         var st = error && error.status;
         var card = player.card;
+        var slotCode = tvErrorCode(error);
+        if (slotCode === 'TV_PAIRING_REQUIRED' || slotCode === 'TV_DEVICE_REVOKED' || slotCode === 'TV_DEVICE_LIMIT_REACHED') {
+            /* A TV-slot problem is never a subscription problem: explain it, and send an unbound TV back to pairing. */
+            var slotText = failText(error);
+            if (slotCode === 'TV_DEVICE_LIMIT_REACHED') {
+                player.needsAuth = false;
+                playerMessage(slotText);
+                showBar();
+                return;
+            }
+            forgetTvToken();
+            closePlayer();
+            showPairOverlay();
+            setPairStatus(slotText);
+            return;
+        }
         if (st === 403) {
             var isProError = error && error.data && (error.data.detail === 'Нужна подписка PRO' || String(error.data.detail).indexOf('подписк') !== -1);
             var hasToken = !!readToken();
@@ -5612,8 +5628,21 @@
     function forgetTvToken() { storeTvToken(''); }
 
     /* The Launcher passes the token in the URL fragment (never in a server log); keep it and clear the address bar. */
+    var launcherDevice = '';
+
+    /* The Launcher also passes its device id in the query (LAN only): one TV = one id everywhere, and a lost fragment can be resumed. */
+    function captureLauncherDevice() {
+        var query = String((window.location && window.location.search) || '');
+        var found = query.match(/[?&]d=([A-Za-z0-9_.:-]{8,128})(?:&|$)/);
+        if (!found) return;
+        launcherDevice = found[1];
+        tvMemoryDeviceId = launcherDevice;
+        try { if (window.localStorage) window.localStorage.setItem(TV_DEVICE_KEY, launcherDevice); } catch (e) {}
+    }
+
     function captureTvToken() {
         if (!BRIDGE) return;
+        captureLauncherDevice();
         var hash = String((window.location && window.location.hash) || '');
         var match = hash.match(/[#&]tv_token=([^&]+)/);
         if (match && match[1]) {
@@ -5711,6 +5740,19 @@
         pairBusy = false;
         pairPin = '';
         pairFocus = -1;
+    }
+
+    /* A TV the Launcher just confirmed but whose token did not arrive (the fragment was dropped) takes it from the bridge once. */
+    function resumeOrPair() {
+        if (!launcherDevice) { showPairOverlay(); return; }
+        request('POST', '/desktop/tv-bridge/resume', { device_id: launcherDevice }).then(function (data) {
+            if (data && typeof data.tv_token === 'string' && /^[A-Za-z0-9_.\-]{20,2048}$/.test(data.tv_token)) {
+                storeTvToken(data.tv_token);
+                toast('Телевизор привязан к аккаунту');
+            } else {
+                showPairOverlay();
+            }
+        }, function () { showPairOverlay(); });
     }
 
     function pairNow() {
@@ -5830,7 +5872,7 @@
         fitScreen();
         bindVideo();
         document.addEventListener('keydown', onKeyDown, false);
-        if (BRIDGE && BRIDGE.authenticated && !tvToken) showPairOverlay();
+        if (BRIDGE && BRIDGE.authenticated && !tvToken) resumeOrPair();
         document.addEventListener('mousemove', onPointerMove, false);
         document.addEventListener('click', onPointerClick, false);
         document.addEventListener('mousewheel', onPointerWheel, false);

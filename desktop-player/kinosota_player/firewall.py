@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -91,6 +92,109 @@ def _verified_lan(language='ru'):
     )
 
 
+# ---------------- Linux: what the kernel really does with the port (nftables / iptables-nft / UFW / other guards) ----------------
+class NftBlocker(tuple):
+    """(family, table, chain, priority text): a base INPUT chain that drops the port."""
+    __slots__ = ()
+
+
+_TABLE_RE = re.compile(r'^\s*table\s+(\S+)\s+(\S+)\s*\{')
+_CHAIN_RE = re.compile(r'^\s*chain\s+(\S+)\s*\{')
+_BASE_RE = re.compile(r'type\s+filter\s+hook\s+input\s+priority\s+([^;]+);(?:\s*policy\s+(\w+);)?')
+_DPORT_RE = re.compile(r'dport\s+(\{[^}]*\}|\d+(?:-\d+)?)')
+_JUMP_RE = re.compile(r'\b(?:jump|goto)\s+(\S+)')
+
+
+def _port_in(spec, port):
+    for token in spec.strip('{} ').split(','):
+        token = token.strip()
+        if re.fullmatch(r'\d+', token) and int(token) == port:
+            return True
+        low_high = re.fullmatch(r'(\d+)\s*-\s*(\d+)', token)
+        if low_high and int(low_high.group(1)) <= port <= int(low_high.group(2)):
+            return True
+    return False
+
+
+def _accepts_port(rule, port):
+    if 'accept' not in rule or 'drop' in rule:
+        return False
+    stripped = re.sub(r'\b(?:counter|packets\s+\d+|bytes\s+\d+)\b', ' ', rule).split()
+    if stripped == ['accept']:  # an unconditional accept
+        return True
+    return any(_port_in(m.group(1), port) for m in _DPORT_RE.finditer(rule))
+
+
+def analyze_nft_ruleset(text, port):
+    """Base input chains of ``nft list ruleset`` that would drop a new TCP connection to ``port`` (empty = nothing blocks it).
+
+    A packet must be accepted by EVERY base chain on the input hook, so UFW accepting the port does not help when another table
+    (a workstation guard, Docker, a hardening service) drops it earlier."""
+    tables, family, table, chain = {}, '', '', ''
+    for line in str(text or '').splitlines():
+        found = _TABLE_RE.match(line)
+        if found:
+            family, table, chain = found.group(1), found.group(2), ''
+            tables[(family, table)] = {}
+            continue
+        found = _CHAIN_RE.match(line)
+        if found and table:
+            chain = found.group(1)
+            tables[(family, table)][chain] = {'base': None, 'rules': []}
+            continue
+        if table and chain:
+            base = _BASE_RE.search(line)
+            if base:
+                tables[(family, table)][chain]['base'] = (base.group(1).strip(), (base.group(2) or 'accept').lower())
+            elif line.strip() and line.strip() != '}':
+                tables[(family, table)][chain]['rules'].append(line.strip())
+    blockers = []
+    for (fam, tab), chains in tables.items():
+        for name, info in chains.items():
+            if not info['base']:
+                continue
+            priority, policy = info['base']
+            seen, stack, accepted, ends_with_drop = set(), [name], False, False
+            while stack and not accepted:
+                current = stack.pop()
+                if current in seen or current not in chains:
+                    continue
+                seen.add(current)
+                for rule in chains[current]['rules']:
+                    if _accepts_port(rule, port):
+                        accepted = True
+                        break
+                    jumped = _JUMP_RE.search(rule)
+                    if jumped:
+                        stack.append(jumped.group(1))
+            tail = [r for r in info['rules'] if r][-1:] if info['rules'] else []
+            if tail:
+                words = re.sub(r'\b(?:counter|packets\s+\d+|bytes\s+\d+)\b', ' ', tail[0]).split()
+                ends_with_drop = words in (['drop'], ['reject'])
+            if not accepted and (policy == 'drop' or ends_with_drop):
+                blockers.append(NftBlocker((fam, tab, name, priority)))
+    return blockers
+
+
+def nft_allow_command(blocker, port, nets=('192.168.0.0/16', '10.0.0.0/8', '172.16.0.0/12')):
+    family, table, chain = blocker[0], blocker[1], blocker[2]
+    if not all(re.fullmatch(r'[A-Za-z0-9_.-]+', part) for part in (family, table, chain)):
+        return ''
+    validate_port(port)
+    return 'sudo nft insert rule %s %s %s ip saddr { %s } tcp dport %d accept' % (family, table, chain, ', '.join(nets), port)
+
+
+def _read_ruleset(run, is_file):
+    """Root-only: one explicit pkexec prompt, only when the viewer pressed the full check."""
+    if not (is_file('/usr/bin/pkexec') and is_file(LINUX_HELPER)):
+        return None
+    try:
+        proc = run(['/usr/bin/pkexec', LINUX_HELPER, 'ruleset'], timeout=60.0)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout if proc.returncode == 0 and 'table' in (proc.stdout or '') else None
+
+
 # ---------------- Linux (UFW / firewalld) ----------------
 def _systemctl_active(service, run, which):
     systemctl = which('systemctl')
@@ -113,10 +217,41 @@ def _firewalld_allows(port, run, which):
         return False
 
 
+def _deep_linux(port, language, run, is_file):
+    """Full check with the real kernel ruleset. None = could not read it (no helper / password refused)."""
+    text = _read_ruleset(run, is_file)
+    if text is None:
+        return None
+    blockers = analyze_nft_ruleset(text, port)
+    if not blockers:
+        return FirewallStatus(
+            state='prompt',
+            title=_tr('Файрвол пропускает порт {port}', language, port=port),
+            detail=_tr('В правилах компьютера нет запрета на порт {port}. Осталось убедиться, что телевизор в той же сети: откройте на телефоне адрес с этого экрана.', language, port=port),
+            can_fix=False,
+        )
+    first = blockers[0]
+    names = ', '.join('%s %s / %s' % (b[0], b[1], b[2]) for b in blockers)
+    return FirewallStatus(
+        state='blocked',
+        title=_tr('Порт {port} блокирует другая защита компьютера', language, port=port),
+        detail=_tr('Правило UFW для порта есть, но входящие подключения отбрасывает: {names}. Это отдельный файрвол или защитный сервис: разрешите в нём TCP {port} из домашней сети.', language, names=names, port=port),
+        steps=(
+            _tr('Выполните команду ниже в терминале (правило временное, до перезапуска этой защиты).', language),
+            _tr('Чтобы сохранить его навсегда, добавьте такое же разрешение в конфигурацию этой защиты.', language),
+        ),
+        manual_command=nft_allow_command(first, port),
+    )
+
+
 def _inspect_linux(port, *, external_requests=0, language='ru', run=_run_quiet, which=shutil.which,
-                   is_file=lambda p: Path(p).is_file(), stamp_path=LINUX_STAMP):
+                   is_file=lambda p: Path(p).is_file(), stamp_path=LINUX_STAMP, deep=False):
     if external_requests > 0:
         return _verified_lan(language)
+    if deep:
+        verdict = _deep_linux(port, language, run, is_file)
+        if verdict is not None:
+            return verdict
     ufw_active = _systemctl_active('ufw', run, which)
     firewalld_active = _systemctl_active('firewalld', run, which)
     if not firewalld_active and which('firewall-cmd'):
@@ -126,9 +261,9 @@ def _inspect_linux(port, *, external_requests=0, language='ru', run=_run_quiet, 
             firewalld_active = False
     if not ufw_active and not firewalld_active:
         return FirewallStatus(
-            state='ready',
-            title=_tr('Файрвол Linux не активен', language),
-            detail=_tr('UFW и firewalld отключены — входящие подключения от ТВ открыты.', language),
+            state='prompt',
+            title=_tr('UFW и firewalld не активны', language),
+            detail=_tr('Эти файрволы не мешают. Но на компьютере может быть другая защита (nftables, Docker, защитный сервис): проверьте с телефона или нажмите «Проверить» для полной проверки.', language),
         )
     stamped = str(port) in _read_stamp_ports(stamp_path)
     fwd_ok = (not firewalld_active) or _firewalld_allows(port, run, which)
@@ -136,9 +271,9 @@ def _inspect_linux(port, *, external_requests=0, language='ru', run=_run_quiet, 
     manual = 'sudo ufw allow in proto tcp from 192.168.0.0/16 to any port %d' % port
     if ((ufw_active and stamped) or not ufw_active) and fwd_ok:
         return FirewallStatus(
-            state='ready',
-            title=_tr('Порт {port} разрешён для домашней сети', language, port=port),
-            detail=_tr('Правило для локальной сети добавлено. Если ТВ всё же не подключается — нажмите «Открыть порт {port}» ещё раз и проверьте Wi-Fi.', language, port=port),
+            state='prompt',
+            title=_tr('Порт {port} разрешён в UFW. Осталось проверить с телефона', language, port=port),
+            detail=_tr('Правило для домашней сети добавлено, но «открыт» подтверждает только реальный запрос из сети: откройте на телефоне в той же Wi-Fi адрес с этого экрана. Если страница не открылась, нажмите «Проверить»: плеер найдёт другую защиту, которая блокирует порт.', language),
             can_fix=helper_ok,
             action_label=_tr('Перепроверить порт {port}', language, port=port) if helper_ok else '',
             manual_command='' if helper_ok else manual,
@@ -406,11 +541,11 @@ def _inspect_macos(port, executable, *, external_requests=0, language='ru', run=
 
 def inspect_firewall(port=DEFAULT_PORT, external_requests=0, system=None, executable=None, language='ru', *,
                      run=_run_quiet, which=shutil.which, is_file=lambda p: Path(p).is_file(),
-                     stamp_path=LINUX_STAMP):
+                     stamp_path=LINUX_STAMP, deep=False):
     port = validate_port(int(port or DEFAULT_PORT))
     os_name = system or platform.system()
     if os_name == 'Linux':
-        return _inspect_linux(port, external_requests=external_requests, language=language, run=run, which=which, is_file=is_file, stamp_path=stamp_path)
+        return _inspect_linux(port, external_requests=external_requests, language=language, run=run, which=which, is_file=is_file, stamp_path=stamp_path, deep=deep)
     if os_name == 'Windows':
         return _inspect_windows(port, executable, external_requests=external_requests, language=language, run=run, which=which)
     if os_name == 'Darwin':
