@@ -68,6 +68,12 @@
     var MIN_INTRO_MS = 5000;
     var FILM_PREPROBE_MAX_WAIT_MS = 12000;
     var FILM_PROBE_RANGE = 'bytes=0-65535';
+    /* Warm-up of the NEXT stage while the current one plays: the pre-roll while the intro runs, the film while the pre-roll runs.
+       The bytes are read on the TV (plain XHR, no second decoder) so the node has them hot and the engine's own open starts at once. */
+    var AD_WARM_BYTES = 3 * 1024 * 1024;
+    var FILM_WARM_BYTES = 4 * 1024 * 1024;
+    var WARM_MAX_MS = 12000;
+    var AD_WARM_WAIT_MS = 3000;  /* after the 5 s mark the hand-over waits for the pre-roll warm-up at most this long */
     /* A probe that merely timed out proves nothing (no byte arrived): it is repeated until this total limit; only an
        explicit failure, or the limit, ends the wait (1:1 with FILM_WAIT_LIMIT_MS of lib/cinemaIntro.ts). */
     var FILM_WAIT_LIMIT_MS = 120000;
@@ -1615,6 +1621,7 @@
         { code: 'en', api: 'en', flag: '🇬🇧', label: 'EN', name: 'английский' }
     ];
     var det = {
+        episodes: [], epStart: -1, fileSize: 0,
         card: null, token: 0, tmdb: null, tmdbKind: null, info: null, view: null, sources: [],
         selected: null, quality: null, lang: null, saved: false, busy: false,
         rows: [], row: 1, col: 0,
@@ -1757,8 +1764,161 @@
         return byQuality;
     }
 
+    /* ── Series: season / episode choice (as on the site). The chosen episode lives on card.play.pick. ── */
+    var EP_WINDOW = 7;
+
+    function isSeriesCard(card) {
+        return !!(card && card.play && (card.play.kind === 'tv' || card.play.kind === 'series'));
+    }
+
+    function normalizeEpisodes(list) {
+        var out = [];
+        for (var i = 0; list && i < list.length; i++) {
+            var e = list[i];
+            if (!e || e.is_playable === false) continue;
+            var season = e.season !== undefined ? e.season : e.season_number;
+            var number = e.episode !== undefined ? e.episode : e.episode_number;
+            if (typeof season !== 'number' || typeof number !== 'number') continue;
+            out.push({ season: season, episode: number, id: e.id || null, size: typeof e.file_size === 'number' ? e.file_size : 0 });
+        }
+        out.sort(function (a, b) { return a.season - b.season || a.episode - b.episode; });
+        return out;
+    }
+
+    function episodesFromSeriesDetail(detail) {
+        var flat = [];
+        var seasons = detail && detail.seasons ? detail.seasons : [];
+        for (var i = 0; i < seasons.length; i++) {
+            var eps = seasons[i].episodes || [];
+            for (var j = 0; j < eps.length; j++) {
+                var e = eps[j];
+                flat.push({ season: seasons[i].season_number, episode: e.episode_number, id: e.id, is_playable: e.is_playable, file_size: e.file_size });
+            }
+        }
+        return normalizeEpisodes(flat);
+    }
+
+    function seasonNumbers() {
+        var seen = {};
+        var out = [];
+        for (var i = 0; i < det.episodes.length; i++) {
+            if (!seen[det.episodes[i].season]) { seen[det.episodes[i].season] = true; out.push(det.episodes[i].season); }
+        }
+        return out;
+    }
+
+    function episodesOfSeason(season) {
+        var out = [];
+        for (var i = 0; i < det.episodes.length; i++) if (det.episodes[i].season === season) out.push(det.episodes[i]);
+        return out;
+    }
+
+    function pickedEpisode() {
+        var pick = det.card && det.card.play ? det.card.play.pick : null;
+        if (!pick) return null;
+        for (var i = 0; i < det.episodes.length; i++) {
+            if (det.episodes[i].season === pick.season && det.episodes[i].episode === pick.episode) return det.episodes[i];
+        }
+        return null;
+    }
+
+    function setEpisodes(list) {
+        det.episodes = list || [];
+        if (!det.episodes.length) return;
+        var current = pickedEpisode();
+        if (!current) current = det.episodes[0];
+        det.card.play.pick = current;
+        det.epStart = -1;
+    }
+
+    function episodeLabel(ep) { return 'S' + ep.season + ' · Серия ' + ep.episode; }
+
+    function selectSeason(season) {
+        var list = episodesOfSeason(season);
+        if (!list.length) return;
+        det.card.play.pick = list[0];
+        det.epStart = -1;
+        renderWatchCard('s:' + season);
+    }
+
+    function selectEpisode(season, episode) {
+        var list = episodesOfSeason(season);
+        for (var i = 0; i < list.length; i++) {
+            if (list[i].episode === episode) { det.card.play.pick = list[i]; break; }
+        }
+        renderWatchCard('e:' + season + ':' + episode);
+    }
+
+    function pageEpisodes(delta) {
+        var pick = pickedEpisode();
+        var list = pick ? episodesOfSeason(pick.season) : [];
+        var start = (det.epStart >= 0 ? det.epStart : 0) + delta * EP_WINDOW;
+        det.epStart = Math.max(0, Math.min(Math.max(0, list.length - 1), start));
+        renderWatchCard(delta < 0 ? 'ep:prev' : 'ep:next');
+    }
+
+    /* Next episode of the same season, else the first of the next season; null at the end. */
+    function nextEpisodeOf(card) {
+        if (!card || !card.play || !card.play.pick || !det.episodes.length || !det.card || !det.card.play) return null;
+        /* The player holds a copy of the card (playSelected), so match the same title rather than the same object. */
+        if (det.card !== card && (det.card.play.id !== card.play.id || det.card.play.src !== card.play.src || det.card.play.kind !== card.play.kind)) return null;
+        for (var i = 0; i < det.episodes.length; i++) {
+            var e = det.episodes[i];
+            if (e.season === card.play.pick.season && e.episode === card.play.pick.episode) return det.episodes[i + 1] || null;
+        }
+        return null;
+    }
+
+    function renderEpisodePickers() {
+        var seasonWrap = $('lite-season-pills');
+        var epWrap = $('lite-episode-pills');
+        seasonWrap.innerHTML = '';
+        epWrap.innerHTML = '';
+        var seasonNodes = [];
+        var epNodes = [];
+        var pick = pickedEpisode();
+        if (!isSeriesCard(det.card) || !det.episodes.length || !pick) {
+            hide($('lite-season-row'));
+            hide($('lite-episode-row'));
+            return { seasons: seasonNodes, episodes: epNodes };
+        }
+        var seasons = seasonNumbers();
+        for (var i = 0; i < seasons.length; i++) {
+            var sNode = pillNode('Сезон ' + seasons[i], seasons[i] === pick.season, false);
+            seasonWrap.appendChild(sNode);
+            seasonNodes.push({ node: sNode, id: 's:' + seasons[i] });
+        }
+        var list = episodesOfSeason(pick.season);
+        var start = det.epStart;
+        if (start < 0) {
+            var at = 0;
+            for (var k = 0; k < list.length; k++) if (list[k].episode === pick.episode) at = k;
+            start = Math.floor(at / EP_WINDOW) * EP_WINDOW;
+        }
+        det.epStart = start;
+        if (start > 0) {
+            var prev = pillNode('‹', false, false);
+            epWrap.appendChild(prev);
+            epNodes.push({ node: prev, id: 'ep:prev' });
+        }
+        for (var m = start; m < Math.min(list.length, start + EP_WINDOW); m++) {
+            var eNode = pillNode(String(list[m].episode), list[m].episode === pick.episode, false);
+            epWrap.appendChild(eNode);
+            epNodes.push({ node: eNode, id: 'e:' + list[m].season + ':' + list[m].episode });
+        }
+        if (start + EP_WINDOW < list.length) {
+            var next = pillNode('›', false, false);
+            epWrap.appendChild(next);
+            epNodes.push({ node: next, id: 'ep:next' });
+        }
+        show($('lite-season-row'));
+        show($('lite-episode-row'));
+        return { seasons: seasonNodes, episodes: epNodes };
+    }
+
     function applySources(view) {
         det.view = view || null;
+        if (det.card && det.card.play && det.card.play.kind === 'tv') setEpisodes(normalizeEpisodes(view && view.episodes));
         det.sources = [];
         var list = view && view.sources ? view.sources : [];
         for (var i = 0; i < list.length; i++) {
@@ -1856,6 +2016,8 @@
 
         var line = $('lite-details-selected');
         line.innerHTML = '';
+        var chosen = isSeriesCard(card) ? pickedEpisode() : null;
+        if (chosen) line.appendChild(el('span', 'is-episode', '▶ ' + episodeLabel(chosen) + '   '));
         var ready = $('lite-details-ready');
         removeClass(ready, 'is-ok');
         if (torrent) {
@@ -1885,7 +2047,10 @@
                 setText(ready, 'Проверяем доступность…');
             }
         } else {
-            line.appendChild(document.createTextNode('✓ Источник: каталог KINOSOTA' + (card.quality ? ' • ' + card.quality : '')));
+            /* Telegram catalogue: one real file, so the same panel as a torrent card but with no quality / language choice. */
+            var fileBytes = chosen && chosen.size ? chosen.size : (det.fileSize || 0);
+            var fileSize = fileBytes ? formatSize(fileBytes) : '';
+            line.appendChild(document.createTextNode('✓ Источник: каталог KINOSOTA' + (!chosen && card.quality ? ' • ' + card.quality : '') + (fileSize ? ' • ' + fileSize : '')));
             if (IS_ORSAY && exceedsFullHd(det.sourceRes)) {
                 line.appendChild(el('span', 'is-warn', '  Видео ' + frameText(det.sourceRes) + ' больше 1920×1080 — этот телевизор его не откроет.'));
                 setText(ready, hdAlt ? 'Есть версия ' + qualityLabel(hdAlt.source) + ' (торрент)' : 'Видео больше 1080p');
@@ -1925,12 +2090,15 @@
             hide($('lite-lang-row'));
         }
 
+        var pickers = renderEpisodePickers();
         var rows = [[{ node: $('lite-act-back'), id: 'back' }]];
         var actions = [{ node: $('lite-act-play'), id: 'play' }];
         if (hdAlt) actions.push({ node: hd, id: 'hd' });
         if (det.tmdb) actions.push({ node: fav, id: 'fav' });
         if (torrent && det.tmdbKind) actions.push({ node: rebuild, id: 'rebuild' });
         rows.push(actions);
+        if (pickers.seasons.length) rows.push(pickers.seasons);
+        if (pickers.episodes.length) rows.push(pickers.episodes);
         if (qNodes.length) rows.push(qNodes);
         if (lNodes.length) rows.push(lNodes);
         det.rows = rows;
@@ -2032,6 +2200,9 @@
         det.busy = false;
         det.sourceRes = '';
         det.hdAlt = null;
+        det.episodes = [];
+        det.epStart = -1;
+        det.fileSize = 0;
         det.row = 1;
         det.col = 0;
         renderDetails();
@@ -2051,11 +2222,14 @@
             api.seriesDetail(card.play.id).then(function (res) {
                 if (token !== det.token || !res) return;
                 mergeInfo({ overview: res.overview || '', backdrop: tmdbSize(res.backdrop_url, 'w1280'), genres: genreNamesOf(res.genres), seasons: res.seasons ? res.seasons.length : 0 });
+                setEpisodes(episodesFromSeriesDetail(res));
+                renderWatchCard();
             })['catch'](function () {});
         } else {
             api.movieDetail(card.play.id).then(function (res) {
                 if (token !== det.token || !res) return;
                 if (res.tmdb_id && !det.tmdb) { det.tmdb = res.tmdb_id; det.tmdbKind = 'movie'; loadFavoriteState(token); renderWatchCard(); }
+                det.fileSize = typeof res.file_size === 'number' ? res.file_size : 0;
                 mergeInfo({ overview: res.overview || '', backdrop: tmdbSize(res.backdrop, 'w1280'), runtime: res.runtime || 0, genres: genreNamesOf(res.genres), mime: res.mime_type || '' });
                 det.sourceRes = frameOf(res.resolution_width, res.resolution_height);
                 if (IS_ORSAY && exceedsFullHd(det.sourceRes)) {
@@ -2143,7 +2317,12 @@
         if (!card) return;
         var copy = {};
         for (var key in card) if (Object.prototype.hasOwnProperty.call(card, key)) copy[key] = card[key];
-        copy.play = { src: card.play.src, kind: card.play.kind, id: card.play.id, sourceId: det.selected && det.selected.source_id ? det.selected.source_id : null };
+        var picked = card.play.pick;
+        copy.play = {
+            src: card.play.src, kind: card.play.kind, id: card.play.id,
+            sourceId: det.selected && det.selected.source_id ? det.selected.source_id : null,
+            pick: picked ? { season: picked.season, episode: picked.episode, id: picked.id || null, size: picked.size || 0 } : null
+        };
         copy.release = det.selected || null;
         copy.sourceRes = isTorrentCard(card) ? '' : det.sourceRes;
         copy.hdAlt = isTorrentCard(card) ? null : det.hdAlt;
@@ -2163,6 +2342,10 @@
         else if (id === 'fav') toggleFavorite();
         else if (id === 'rebuild') rebuildSelected();
         else if (id === 'audio') cycleAudio();
+        else if (id === 'ep:prev') pageEpisodes(-1);
+        else if (id === 'ep:next') pageEpisodes(1);
+        else if (id.indexOf('s:') === 0) selectSeason(Number(id.slice(2)));
+        else if (id.indexOf('e:') === 0) { var parts = id.split(':'); selectEpisode(Number(parts[1]), Number(parts[2])); }
         else if (id.indexOf('q:') === 0) selectQuality(id.slice(2));
         else if (id.indexOf('l:') === 0) selectLang(id.slice(2));
     }
@@ -2188,7 +2371,7 @@
         /* v15 hand-over state: Intro >= MIN_INTRO_MS, film first bytes (probe), veil / Ambient Hold. */
         introShownAt: 0, introClipEnded: false, handoffTimer: null, handoffStarted: false,
         filmBytesReady: false, probeTimedOut: false, probeFirstAt: 0, probeXhr: null, probeTimer: null, introFullClip: undefined,
-        adWaitSince: 0, adWaitExpired: false, veilTimer: null, posterTimer: null, filmNoticeTimer: null,
+        adWaitSince: 0, adWaitExpired: false, scrubbing: false, scrubTime: 0, scrubRepeat: 0, scrubAt: 0, adWarmDone: true, adWarmSince: 0, adWarmExpired: false, warmXhrs: [], veilTimer: null, posterTimer: null, filmNoticeTimer: null,
         lastReleaseClean: false, volumeTimer: null, volumeBefore: -1,
         /* v15: the 6:4 error screen offers the ready 1080p torrent instead of «Выбрать другой источник». */
         hdOffer: false
@@ -2796,13 +2979,71 @@
         if (player.ready) playerMessage(text);
     }
 
+    /* The controls (bar + Back button) show on any key / pointer move and fade together while the picture plays
+       (film, intro and pre-roll alike): nothing stays over the movie. */
     function showBar() {
         var bar = $('lite-player-bar');
+        var back = $('lite-player-back');
         removeClass(bar, 'is-faded');
+        if (back) removeClass(back, 'is-faded');
         clearTimeout(player.barTimer);
         player.barTimer = setTimeout(function () {
-            if (player.ready && !player.paused && !player.trackOpen && player.phase === 'film') addClass(bar, 'is-faded');
+            player.barTimer = null;
+            if (player.paused || player.trackOpen || player.scrubbing || player.problem) return;
+            var playing = player.phase === 'film' ? player.ready : (player.phase === 'intro' || player.phase === 'ad');
+            if (!playing) return;
+            addClass(bar, 'is-faded');
+            if (back) addClass(back, 'is-faded');
         }, BAR_HIDE_MS);
+    }
+
+    /* Fine scrubbing for a D-pad: Up arms the timeline, Left/Right move a cursor (10 s, faster when held), OK jumps there. */
+    var SCRUB_STEPS = [10, 30, 60, 180, 300];
+    function renderScrub() {
+        var cursor = $('lite-progress-cursor');
+        var duration = player.duration || 0;
+        if (!player.scrubbing || !duration) {
+            if (cursor) addClass(cursor, 'is-hidden');
+            return;
+        }
+        if (cursor) {
+            cursor.style.left = Math.max(0, Math.min(1180, Math.round(player.scrubTime / duration * 1184) - 2)) + 'px';
+            removeClass(cursor, 'is-hidden');
+        }
+        setText($('lite-player-time'), formatTime(player.scrubTime) + ' / ' + formatTime(duration) + '  ▸ перемотка');
+    }
+
+    function scrubBegin() {
+        if (!(player.ready && player.phase === 'film' && !player.problem && player.duration > 0)) { showBar(); return; }
+        player.scrubbing = true;
+        player.scrubTime = player.currentTime || 0;
+        player.scrubRepeat = 0;
+        player.scrubAt = 0;
+        renderScrub();
+        showBar();
+    }
+
+    function scrubMove(direction) {
+        var now = new Date().getTime();
+        player.scrubRepeat = now - player.scrubAt < 500 ? Math.min(player.scrubRepeat + 1, SCRUB_STEPS.length - 1) : 0;
+        player.scrubAt = now;
+        var target = player.scrubTime + direction * SCRUB_STEPS[player.scrubRepeat];
+        player.scrubTime = Math.max(0, Math.min(Math.max(0, (player.duration || 0) - 1), target));
+        renderScrub();
+        showBar();
+    }
+
+    function scrubEnd() {
+        player.scrubbing = false;
+        renderScrub();
+        updateProgress();
+        showBar();
+    }
+
+    function scrubCommit() {
+        var target = player.scrubTime;
+        scrubEnd();
+        seek(target - (player.currentTime || 0));
     }
 
     function updateProgress() {
@@ -2817,7 +3058,8 @@
         var duration = player.duration || 0;
         var current = player.currentTime || 0;
         $('lite-progress-fill').style.width = duration ? Math.min(1184, Math.round(current / duration * 1184)) + 'px' : '0';
-        setText($('lite-player-time'), formatTime(current) + ' / ' + formatTime(duration));
+        if (!player.scrubbing) setText($('lite-player-time'), formatTime(current) + ' / ' + formatTime(duration));
+        if (!player.barTimer && !hasClass($('lite-player-bar'), 'is-faded')) showBar();  /* controls always get their auto-hide timer */
         setText($('lite-player-state'), player.paused ? '❚❚' : '▶');
         if (player.phase === 'ad') updateAdOverlay(current, duration);
         /* v15: within 0.25 s of the intro's end its still frame takes over (no black EOS frame). */
@@ -2868,10 +3110,19 @@
             if (play.kind === 'tv') {
                 return api.torrentSources('tv', play.id).then(function (view) {
                     var episode = view && view.episodes && view.episodes.length ? view.episodes[0] : null;
+                    if (play.pick) {
+                        for (var pi = 0; view && view.episodes && pi < view.episodes.length; pi++) {
+                            if (view.episodes[pi].season === play.pick.season && view.episodes[pi].episode === play.pick.episode) episode = view.episodes[pi];
+                        }
+                    }
                     if (!episode) throw noStream();
-                    return api.torrentTicket({ kind: 'tv', tmdb_id: tmdbId, season: episode.season, episode: episode.episode }).then(function (ticket) {
-                        return { url: ticket && ticket.stream_url, adEpisode: episode };
-                    });
+                    var tvChoice = { kind: 'tv', tmdb_id: tmdbId, season: episode.season, episode: episode.episode };
+                    var tvAuto = { kind: 'tv', tmdb_id: tmdbId, season: episode.season, episode: episode.episode };
+                    if (play.sourceId) tvChoice.source_id = play.sourceId;
+                    var tvDone = function (ticket) { return { url: ticket && ticket.stream_url, adEpisode: episode }; };
+                    if (!play.sourceId) return api.torrentTicket(tvChoice).then(tvDone);
+                    /* The chosen release may lack this episode (file_not_found): fall back to the server's automatic pick. */
+                    return api.torrentTicket(tvChoice).then(tvDone, function () { return api.torrentTicket(tvAuto).then(tvDone); });
                 });
             }
             var movieChoice = { kind: 'movie', tmdb_id: tmdbId };
@@ -2881,6 +3132,10 @@
         if (play.kind === 'series') {
             return api.seriesDetail(play.id).then(function (detail) {
                 var episode = firstSeriesEpisode(detail);
+                if (play.pick && play.pick.id) {
+                    var all = episodesFromSeriesDetail(detail);
+                    for (var ai = 0; ai < all.length; ai++) if (all[ai].id === play.pick.id) episode = all[ai];
+                }
                 if (!episode) throw noStream();
                 return api.startSeriesPlayback(episode.id).then(function (res) {
                     return { url: res && res.media_url, adEpisode: episode };
@@ -4402,7 +4657,63 @@
         }, ms);
     }
 
-    function cancelFilmProbe() {
+    /* Reads the first bytes of the next stage in the background (never blocks, never throws). onDone(tag) fires once. */
+    function warmMedia(rawUrl, bytes, loadId, name, onDone) {
+        var url = rawUrl ? normalizeTvUrl(rawUrl) : '';
+        var xhr = null;
+        if (url && window.XMLHttpRequest) {
+            try { xhr = new window.XMLHttpRequest(); } catch (e) { xhr = null; }
+        }
+        if (!xhr) {
+            if (onDone) onDone('none');
+            return;
+        }
+        var startedAt = new Date().getTime();
+        var settled = false;
+        var timer = null;
+        function settle(tag) {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            for (var i = player.warmXhrs.length - 1; i >= 0; i--) {
+                if (player.warmXhrs[i] === xhr) player.warmXhrs.splice(i, 1);
+            }
+            try { xhr.onreadystatechange = null; } catch (e1) {}
+            if (xhr.readyState !== 4) {
+                try { xhr.abort(); } catch (e2) {}
+            }
+            reportTvDiag(name + '_warm', tag + '|t=' + (new Date().getTime() - startedAt));
+            if (loadId === player.loadId && onDone) onDone(tag);
+        }
+        xhr.onreadystatechange = function () {
+            if (xhr.readyState !== 4) return;
+            var status = 0;
+            try { status = xhr.status; } catch (e3) {}
+            settle(status === 200 || status === 206 ? 'ok' : 'st' + status);
+        };
+        timer = setTimeout(function () { settle('timeout'); }, WARM_MAX_MS);
+        player.warmXhrs.push(xhr);
+        try {
+            xhr.open('GET', url, true);
+            xhr.setRequestHeader('Range', 'bytes=0-' + (bytes - 1));
+            if (xhr.overrideMimeType) xhr.overrideMimeType('text/plain; charset=x-user-defined');
+            xhr.send(null);
+        } catch (e4) {
+            settle('open');
+        }
+    }
+
+    function cancelWarmups() {
+        var list = player.warmXhrs || [];
+        player.warmXhrs = [];
+        for (var i = 0; i < list.length; i++) {
+            try { list[i].onreadystatechange = null; } catch (e) {}
+            try { list[i].abort(); } catch (e2) {}
+        }
+    }
+
+    function cancelFilmProbe(keepWarm) {
+        if (!keepWarm) cancelWarmups();
         clearTimeout(player.probeTimer);
         player.probeTimer = null;
         var xhr = player.probeXhr;
@@ -4418,7 +4729,7 @@
        The request is aborted as soon as bytes arrive, so the media node / torrent worker slot is free long
        before AVPlay opens the film. */
     function probeStreamFirstBytes(rawUrl, loadId) {
-        cancelFilmProbe();
+        cancelFilmProbe(true);  /* a re-probe must not abort the pre-roll warm-up */
         player.filmBytesReady = false;
         player.probeTimedOut = false;
         var url = rawUrl ? normalizeTvUrl(rawUrl) : '';
@@ -4547,6 +4858,15 @@
             }
             player.adWaitExpired = true;
         }
+        /* The pre-roll lives on the node: its first MB is read while the intro plays, so it starts at once after the hand-over. */
+        if (player.adPrepared && player.adPrepared.media_url && !player.adWarmDone && !player.adWarmExpired) {
+            if (!player.adWarmSince) player.adWarmSince = now;
+            if (now - player.adWarmSince < AD_WARM_WAIT_MS) {
+                player.handoffTimer = setTimeout(function () { evaluateIntroHandoff(loadId); }, 250);
+                return;
+            }
+            player.adWarmExpired = true;
+        }
         player.handoffStarted = true;
         playerMessage('');
         reportTvDiag('handoff', 't=' + elapsed + '|bytes=' + (player.filmBytesReady ? 1 : 0) + '|ad=' + (player.adPrepared ? 1 : 0));
@@ -4600,7 +4920,18 @@
             advanceFromCommercial('ended');
             return;
         }
+        var upcoming = nextEpisodeOf(player.card);
         closePlayer();
+        if (upcoming) {
+            /* The next episode is already chosen in the card: one press of «Смотреть» continues the series. */
+            if (det.card && det.card.play) {
+                det.card.play.pick = upcoming;
+                det.epStart = -1;
+                renderWatchCard('play');
+            }
+            toast('Следующая серия: ' + episodeLabel(upcoming) + ' — нажмите «Смотреть»');
+            return;
+        }
         toast('Просмотр завершён');
     }
 
@@ -4618,6 +4949,7 @@
         if (loadId !== player.loadId) return;
         clearAdTimers();
         clearStall();
+        cancelWarmups();  /* a failed stream must not leave warm-up sockets open on the Orsay pool */
         detachVideo(true);
         player.phase = 'film';
         player.waitingForStream = false;
@@ -4678,6 +5010,13 @@
                 var ad = prep && prep.ad && prep.ad.media_url ? prep.ad : null;
                 player.adPrepared = ad;
                 player.adPrepDone = true;
+                if (ad) {
+                    player.adWarmDone = false;
+                    warmMedia(ad.media_url, AD_WARM_BYTES, loadId, 'ad', function () {
+                        player.adWarmDone = true;
+                        evaluateIntroHandoff(loadId);
+                    });
+                }
                 return ad;
             });
         });
@@ -4698,6 +5037,8 @@
             if (loadId === player.loadId && player.phase === 'ad') advanceFromCommercial('timeout');
         }, adLimit);
         openWithEngine(ad.media_url, loadId);
+        /* While the pre-roll plays the film's first MB is read: no gap and no buffering after the ad. */
+        if (player.stream && player.stream.url) warmMedia(player.stream.url, FILM_WARM_BYTES, loadId, 'film', null);
     }
 
     function proceedAfterIntro(loadId) {
@@ -4821,6 +5162,10 @@
         player.probeFirstAt = 0;
         player.adWaitSince = 0;
         player.adWaitExpired = false;
+        player.adWarmDone = true;
+        player.adWarmSince = 0;
+        player.adWarmExpired = false;
+        player.scrubbing = false;
         restoreVideoVolume();
         /* v15: the intro config comes from the boot cache, so the poster is on screen at 0 ms (no
            'Загружаем видео…' over it) and the intro never waits for the network; a background refresh
@@ -4974,6 +5319,7 @@
 
     function onPlayerKey(action) {
         if (action === 'back') {
+            if (player.scrubbing) { scrubEnd(); return true; }
             if (player.trackOpen) { closeTrackBar(); return true; }
             closePlayer();
             return true;
@@ -4998,6 +5344,13 @@
             if (action === 'up') { closeTrackBar(); return true; }
             return true;
         }
+        if (player.scrubbing) {
+            if (action === 'left' || action === 'rewind') { scrubMove(-1); return true; }
+            if (action === 'right' || action === 'forward') { scrubMove(1); return true; }
+            if (action === 'select' || action === 'playpause') { scrubCommit(); return true; }
+            scrubEnd();
+            return true;
+        }
         if (action === 'select') {
             if (!player.ready && player.needsAuth) {
                 closePlayer();
@@ -5013,7 +5366,7 @@
         if (action === 'left' || action === 'rewind') { seek(-SEEK_STEP); return true; }
         if (action === 'right' || action === 'forward') { seek(SEEK_STEP); return true; }
         if (action === 'down') { openTrackBar(); return true; }
-        if (action === 'up') { showBar(); return true; }
+        if (action === 'up') { scrubBegin(); return true; }
         return false;
     }
 

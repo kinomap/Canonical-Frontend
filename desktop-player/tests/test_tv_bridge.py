@@ -1788,3 +1788,187 @@ def test_the_check_button_runs_the_full_check_but_the_automatic_one_stays_quiet(
     w.tv.fw_info = None
     w.tv.refresh_firewall()
     assert len(seen) >= 2 and all('deep' not in kw for kw in seen)
+
+
+def test_next_stage_is_warmed_while_the_current_one_plays():
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    assert 'function warmMedia(' in source and 'function cancelWarmups(' in source
+    # the pre-roll is read while the intro runs, and the intro waits (briefly) for that warm-up before it hands over
+    prepare = source[source.index('function beginBackgroundAds('):source.index('function startAdStage(')]
+    assert "warmMedia(ad.media_url, AD_WARM_BYTES, loadId, 'ad'" in prepare
+    handoff = source[source.index('function evaluateIntroHandoff('):source.index('function onIntroClipEnded(')]
+    assert handoff.index('adWarmDone') < handoff.index('player.handoffStarted = true')
+    # the film is read while the pre-roll plays
+    stage = source[source.index('function startAdStage('):source.index('function proceedAfterIntro(')]
+    assert "warmMedia(player.stream.url, FILM_WARM_BYTES, loadId, 'film'" in stage
+    # a repeated film probe never aborts the pre-roll warm-up; closing the player does
+    probe = source[source.index('function probeStreamFirstBytes('):source.index('function holdNotice(')]
+    assert 'cancelFilmProbe(true)' in probe and 'if (!keepWarm) cancelWarmups()' in source
+    assert 'AD_WARM_BYTES = 3 * 1024 * 1024' in source and 'AD_WARM_WAIT_MS = 3000' in source
+
+
+def test_player_controls_fade_together_and_the_timeline_can_be_scrubbed():
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    css = (ASSETS / 'tv-lite.css').read_text(encoding='utf-8')
+    html = (ASSETS / 'index.html').read_text(encoding='utf-8')
+    bar = source[source.index('function showBar() {'):source.index('/* Fine scrubbing')]
+    # the Back button hides with the bar, also during intro and pre-roll, never while paused / scrubbing / failed
+    assert "addClass(back, 'is-faded')" in bar and "removeClass(back, 'is-faded')" in bar
+    assert "player.phase === 'intro' || player.phase === 'ad'" in bar and 'player.scrubbing' in bar
+    assert '.lite-player-back.is-faded' in css and 'visibility: hidden' in css[css.index('.lite-player-back.is-faded'):]
+    # D-pad: Up arms the timeline, Left/Right move the cursor, OK commits, Back cancels
+    keys = source[source.index('function onPlayerKey('):source.index('/* ── Auth / Device Pairing')]
+    assert "if (action === 'up') { scrubBegin(); return true; }" in keys
+    assert 'scrubMove(-1)' in keys and 'scrubMove(1)' in keys and 'scrubCommit()' in keys
+    assert keys.index('player.scrubbing') < keys.index("if (action === 'select') {\n            if (!player.ready && player.needsAuth)")
+    # a click on the timeline still jumps to the clicked place; the target is tall enough to hit
+    assert "t.id === 'lite-progress'" in source and 'lite-progress-cursor' in html
+    assert 'padding: 12px 0' in css and 'is-hidden' in html[html.index('lite-progress-cursor'):html.index('lite-progress-cursor') + 80]
+    assert 'SCRUB_STEPS = [10, 30, 60, 180, 300]' in source
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_series_card_picks_season_and_episode_and_plays_the_chosen_one(tmp_path):
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    block = source[source.index('var EP_WINDOW = 7;'):source.index('function renderEpisodePickers()')]
+    script = tmp_path / 'series.js'
+    script.write_text('''"use strict";
+var det = { card: { play: { kind: 'tv', id: '1' } }, episodes: [], epStart: -1 };
+var renders = [];
+function renderWatchCard(id) { renders.push(id); }
+''' + block + '''
+var out = {};
+// torrent view: 2 seasons, season 1 has 9 episodes; unplayable and malformed rows are dropped
+var list = [];
+for (var e = 1; e <= 9; e++) list.push({ season: 1, episode: e });
+list.push({ season: 2, episode: 1 }, { season: 2, episode: 2 }, { season: 'x', episode: 1 }, null, { season: 3, episode: 1, is_playable: false });
+setEpisodes(normalizeEpisodes(list));
+out.count = det.episodes.length;
+out.first = episodeLabel(det.card.play.pick);
+out.seasons = seasonNumbers();
+selectEpisode(1, 4);
+out.pick = det.card.play.pick.episode + '/' + renders[renders.length - 1];
+out.next = nextEpisodeOf(det.card).episode;
+selectEpisode(1, 9);
+out.crossSeason = nextEpisodeOf(det.card).season + 'x' + nextEpisodeOf(det.card).episode;
+pageEpisodes(1);
+out.page = det.epStart;
+pageEpisodes(-1);
+out.pageBack = det.epStart;
+selectSeason(2);
+out.season2 = det.card.play.pick.season + 'x' + det.card.play.pick.episode;
+selectEpisode(2, 2);
+out.end = nextEpisodeOf(det.card);
+// a previously chosen episode survives a reload of the same card
+det.card.play.pick = { season: 1, episode: 5 };
+setEpisodes(normalizeEpisodes(list));
+out.kept = det.card.play.pick.episode;
+// Telegram series detail: ids come along
+var tg = episodesFromSeriesDetail({ seasons: [{ season_number: 1, episodes: [{ id: 'a', episode_number: 1, file_size: 5368709120 }, { id: 'b', episode_number: 2, is_playable: false }] }] });
+out.tg = tg.length + ':' + tg[0].id;
+out.tgSize = tg[0].size;
+out.notSeries = isSeriesCard({ play: { kind: 'movie' } });
+console.log(JSON.stringify(out));
+''', encoding='utf-8')
+    result = subprocess.run([shutil.which('node'), str(script)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout.strip().splitlines()[-1])
+    assert out['count'] == 11 and out['first'] == 'S1 \u00b7 \u0421\u0435\u0440\u0438\u044f 1' and out['seasons'] == [1, 2]
+    assert out['pick'] == '4/e:1:4' and out['next'] == 5
+    assert out['crossSeason'] == '2x1' and out['season2'] == '2x1'
+    assert out['end'] is None and out['page'] == 7 and out['pageBack'] == 0 and out['kept'] == 5
+    assert out['tg'] == '1:a' and out['notSeries'] is False
+    assert out['tgSize'] == 5368709120  # the catalogue card names the real file size of the chosen episode
+
+
+def test_series_pick_is_what_the_stream_is_resolved_from():
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    resolve = source[source.index('function resolveStream('):source.index('function endSession(')]
+    assert 'play.pick' in resolve and 'view.episodes[pi].season === play.pick.season' in resolve
+    assert 'play.pick.id' in resolve and 'episodesFromSeriesDetail(detail)' in resolve
+    html = (ASSETS / 'index.html').read_text(encoding='utf-8')
+    assert 'lite-season-pills' in html and 'lite-episode-pills' in html
+    ended = source[source.index('function onPlaybackEnded('):source.index('function introEnabledForCard(')]
+    assert 'nextEpisodeOf(player.card)' in ended and 'det.card.play.pick = upcoming' in ended
+
+
+def test_catalogue_card_shows_the_real_file_without_a_quality_or_language_choice():
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    card = source[source.index('function renderWatchCard('):source.index('function applyDetailsFocus(')]
+    assert "createTextNode('\u2713 \u0418\u0441\u0442\u043e\u0447\u043d\u0438\u043a'" not in card  # (the literal is written with real letters below)
+    assert "'✓ Источник: каталог KINOSOTA'" in card and 'formatSize(fileBytes)' in card
+    assert "torrent && det.sources.length" in card  # the language / Audio pills exist for torrent releases only
+    assert 'det.fileSize' in source
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_playSelected_carries_the_pick_through_resolveStream_and_onPlaybackEnded(tmp_path):
+    """Real chain: season/episode clicks -> playSelected() -> resolveStream(openPlayer card) -> onPlaybackEnded()."""
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    episodes = source[source.index('var EP_WINDOW = 7;'):source.index('function renderEpisodePickers()')]
+    play_selected = source[source.index('function playSelected()'):source.index('function playHdAlternative()')]
+    resolve = source[source.index('function noStream()'):source.index('function endSession(')]
+    ended = source[source.index('function onPlaybackEnded('):source.index('function introEnabledForCard(')]
+    script = tmp_path / 'chain.js'
+    script.write_text('''"use strict";
+var det = { card: null, episodes: [], epStart: -1, selected: null, sourceRes: '', hdAlt: null };
+var player = { card: null, phase: 'film' };
+var tickets = [], started = [], opened = null, toasts = [], renders = [], failSource = false;
+function renderWatchCard(id) { renders.push(id); }
+function isTorrentCard(card) { return card.play.src === 'torrent'; }
+function openPlayer(card) { opened = card; player.card = card; }
+function closePlayer() { player.card = null; }
+function advanceFromCommercial() {}
+function toast(text) { toasts.push(text); }
+var api = {
+    torrentSources: function () { return Promise.resolve({ episodes: [{ season: 1, episode: 1 }, { season: 2, episode: 3 }, { season: 2, episode: 4 }] }); },
+    torrentTicket: function (body) { tickets.push(JSON.parse(JSON.stringify(body))); if (failSource && body.source_id) return Promise.reject(new Error('file_not_found')); return Promise.resolve({ stream_url: 'https://node/x' }); },
+    seriesDetail: function () { return Promise.resolve({ seasons: [{ season_number: 1, episodes: [{ id: 'a', episode_number: 1 }, { id: 'b', episode_number: 2 }] }] }); },
+    startSeriesPlayback: function (id) { started.push(id); return Promise.resolve({ media_url: 'https://node/' + id }); }
+};
+''' + episodes + play_selected + resolve + ended + '''
+var out = {};
+function open(card, list) { det.card = card; det.selected = null; setEpisodes(normalizeEpisodes(list)); }
+var torrentList = [{ season: 1, episode: 1 }, { season: 2, episode: 3 }, { season: 2, episode: 4 }];
+open({ title: 't', play: { src: 'torrent', kind: 'tv', id: '7' } }, torrentList);
+det.selected = { source_id: 'src-9' };
+selectSeason(2); selectEpisode(2, 3);
+playSelected();
+out.copyPick = opened.play.pick.season + 'x' + opened.play.pick.episode;
+out.copySource = opened.play.sourceId;
+resolveStream(opened.play).then(function (r) {
+    out.ticket = tickets[tickets.length - 1];
+    out.adEpisode = r.adEpisode.season + 'x' + r.adEpisode.episode;
+    onPlaybackEnded();
+    out.afterEnd = det.card.play.pick.season + 'x' + det.card.play.pick.episode;
+    out.toast = toasts[toasts.length - 1];
+    // the chosen release lacks the episode: automatic pick without source_id
+    failSource = true; tickets.length = 0;
+    return resolveStream(opened.play);
+}).then(function () {
+    out.fallback = tickets.map(function (t) { return t.source_id || null; });
+    // the card was closed while the film played: the end of the film must not throw
+    var played = opened; player.card = played; det.card = null;
+    onPlaybackEnded();
+    out.closedOk = true;
+    // Telegram series: the chosen episode id is what starts
+    open({ title: 'tg', play: { src: 'telegram', kind: 'series', id: 's1' } }, []);
+    setEpisodes(episodesFromSeriesDetail({ seasons: [{ season_number: 1, episodes: [{ id: 'a', episode_number: 1 }, { id: 'b', episode_number: 2 }] }] }));
+    selectEpisode(1, 2);
+    playSelected();
+    return resolveStream(opened.play);
+}).then(function () {
+    out.tgStarted = started[started.length - 1];
+    onPlaybackEnded();
+    out.tgEnd = det.card.play.pick.episode;
+    console.log(JSON.stringify(out));
+}).catch(function (e) { console.error(e && e.stack || e); process.exit(1); });
+''', encoding='utf-8')
+    result = subprocess.run([shutil.which('node'), str(script)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout.strip().splitlines()[-1])
+    assert out['copyPick'] == '2x3' and out['copySource'] == 'src-9'
+    assert out['ticket'] == {'kind': 'tv', 'tmdb_id': 7, 'season': 2, 'episode': 3, 'source_id': 'src-9'} and out['adEpisode'] == '2x3'
+    assert out['afterEnd'] == '2x4' and '2' in out['toast']
+    assert out['fallback'] == ['src-9', None] and out['closedOk'] is True
+    assert out['tgStarted'] == 'b'
