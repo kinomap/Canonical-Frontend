@@ -66,6 +66,13 @@
        (probeStreamFirstBytes: one plain XHR Range request, no second decoder) or the probe gave up after
        FILM_PREPROBE_MAX_WAIT_MS. */
     var MIN_INTRO_MS = 5000;
+    /* 0.3.5: the 5 s are counted from the intro's own first frame (introVideoAt); if the clip never starts within this the
+       count falls back to the poster (the intro must not hang the start). */
+    var INTRO_START_FAILSAFE_MS = 6000;
+    var PRE_EOS_FADE_MS = 550;       /* the veil rises this long BEFORE the end of an intro / pre-roll, the decoder stops under it */
+    var PRE_FADE_MIN_DURATION_S = 1.5;
+    var ORSAY_CLOCK_FRAME_MS = 200;  /* a clock tick (14) only stands in for RENDERING_START (7) after this much playback time */
+    var BRIDGE_WARM_POLL_MS = 300;   /* the PC bridge holds the RAM pre-fetch; the TV only asks how far it is */
     var FILM_PREPROBE_MAX_WAIT_MS = 12000;
     var FILM_PROBE_RANGE = 'bytes=0-65535';
     /* Warm-up of the NEXT stage while the current one plays: the pre-roll while the intro runs, the film while the pre-roll runs.
@@ -244,8 +251,30 @@
     }
 
     var diagSentCount = 0;
+    var diagQueue = [];
+    var diagTimer = null;
+    var diagBridgeCount = 0;
+    var diagOrigin = new Date().getTime();
+    /* 0.3.5: with the PC bridge the events go to its ring buffer (ms since «Смотреть»), never to the web server. */
+    function bridgeDiagPush(tag, msg) {
+        if (diagBridgeCount >= 600) return;
+        diagBridgeCount += 1;
+        var base = (player && player.clickAt) ? player.clickAt : diagOrigin;
+        diagQueue.push({ t: new Date().getTime() - base, e: String(tag).toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 40), d: String(msg === undefined ? '' : msg).slice(0, 120) });
+        if (diagTimer) return;
+        diagTimer = setTimeout(function () {
+            diagTimer = null;
+            var batch = diagQueue.splice(0, 50);
+            if (!batch.length) return;
+            try { api.bridgeDiag(batch)['catch'](function () {}); } catch (eDiag) {}
+            if (diagQueue.length) bridgeDiagPush('diag_more', diagQueue.length);
+        }, 500);
+    }
+
     function reportTvDiag(tag, msg) {
-        if (BRIDGE || !IS_TV || diagSentCount >= 220) return;
+        if (!IS_TV) return;
+        if (BRIDGE) { bridgeDiagPush(tag, msg); return; }
+        if (diagSentCount >= 220) return;
         try {
             var loc = window.location;
             if (!loc || (loc.protocol !== 'http:' && loc.protocol !== 'https:')) return;
@@ -499,6 +528,10 @@
         heartbeat: function (sessionId) { return request('POST', '/playback/heartbeat', { session_id: sessionId }); },
         stopPlayback: function (sessionId) { return request('POST', '/playback/stop', { session_id: sessionId }); },
         startSeriesPlayback: function (episodeId) { return request('POST', '/series_playback/start', { episode_id: episodeId, tv: true, max_width: LITE_MAX_WIDTH, max_height: LITE_MAX_HEIGHT }); },
+        bridgeWarm: function (role, mediaId) { return request('POST', '/bridge/warm', { role: role, media_id: mediaId }); },
+        bridgeWarmStatus: function (mediaId) { return request('GET', '/bridge/warm/status?media_id=' + encodeURIComponent(mediaId)); },
+        bridgeWarmClear: function (role) { return request('POST', '/bridge/warm/clear', role ? { role: role } : {}); },
+        bridgeDiag: function (events) { return request('POST', '/bridge/diag', { events: events }); },
         torrentTicket: function (body) {
             var payload = { tv: true, max_width: LITE_MAX_WIDTH, max_height: LITE_MAX_HEIGHT };
             for (var k in body) if (Object.prototype.hasOwnProperty.call(body, k)) payload[k] = body[k];
@@ -2371,7 +2404,7 @@
         /* v15 hand-over state: Intro >= MIN_INTRO_MS, film first bytes (probe), veil / Ambient Hold. */
         introShownAt: 0, introClipEnded: false, handoffTimer: null, handoffStarted: false,
         filmBytesReady: false, probeTimedOut: false, probeFirstAt: 0, probeXhr: null, probeTimer: null, introFullClip: undefined,
-        adWaitSince: 0, adWaitExpired: false, scrubbing: false, scrubTime: 0, scrubRepeat: 0, scrubAt: 0, adWarmDone: true, adWarmSince: 0, adWarmExpired: false, warmXhrs: [], veilTimer: null, posterTimer: null, filmNoticeTimer: null,
+        adWaitSince: 0, adWaitExpired: false, scrubbing: false, scrubTime: 0, scrubRepeat: 0, scrubAt: 0, adWarmDone: true, adWarmSince: 0, adWarmExpired: false, warmXhrs: [], warmPolls: [], probeBridge: null, bridgeWarmOff: false, introVideoAt: 0, preFaded: false, ev7: false, clickAt: 0, veilTimer: null, posterTimer: null, filmNoticeTimer: null,
         lastReleaseClean: false, volumeTimer: null, volumeBefore: -1,
         /* v15: the 6:4 error screen offers the ready 1080p torrent instead of «Выбрать другой источник». */
         hdOffer: false
@@ -2974,8 +3007,25 @@
     /* v15: buffering states (11 / 13 / 5 and their plugin / HTML5 twins) never surface during the
        commercial stages — the intro poster / veil covers them and the stall watchdog keeps running
        (extendStall). Only the film shows them. */
+    /* Stage 0 diagnostics: does this firmware offer a hardware volume control that could fade the sound with the picture? */
+    var volumeProbed = false;
+    function probeOrsayVolume() {
+        if (volumeProbed || !IS_ORSAY) return;
+        volumeProbed = true;
+        var info = [];
+        try {
+            var ac = window.webapis && window.webapis.audiocontrol;
+            info.push('audiocontrol=' + (ac ? 1 : 0));
+            if (ac && typeof ac.getVolume === 'function') info.push('vol=' + ac.getVolume());
+            info.push('setVolume=' + (ac && typeof ac.setVolume === 'function' ? 1 : 0));
+        } catch (e) { info.push('err'); }
+        reportTvDiag('vol_probe', info.join('|'));
+    }
+
     function bufferNotice(text) {
-        if (player.phase === 'intro' || player.phase === 'ad') return;
+        reportTvDiag(player.phase + '_buf', text);
+        /* Nothing is written over the veil: no «Буферизация…» before the stage's first frame, and none over intro / pre-roll. */
+        if (player.phase === 'intro' || player.phase === 'ad' || !player.firstFrame) return;
         if (player.ready) playerMessage(text);
     }
 
@@ -3267,6 +3317,8 @@
         player.firstFrame = true;
         player.problem = false;
         player.stallDeadline = 0;
+        reportTvDiag(player.phase + (player.ev7 ? '_ev7_frame' : '_t14_first'), 'cur=' + Math.round(player.currentTime * 1000));
+        if (player.phase === 'intro' && !player.introVideoAt) player.introVideoAt = new Date().getTime();
         var okKey = orsayEngineKeyOf(nativeSession.kind);
         if (okKey) orsayProvenEngine = okKey;
         clearStall();
@@ -3667,7 +3719,7 @@
                     debugLog(type >= 1 && type <= 6 ? 'warn' : 'info', 'SEF OnEvent(' + type + (data1 !== undefined ? ', ' + data1 : '') + ')');
                     if (type <= 9 || type === 12) reportTvDiag('sef_ev', type + ':' + (data1 !== undefined ? data1 : ''));
                 }
-                if (type === 9) {
+                if (type === 9) { reportTvDiag(player.phase + '_ev9', '');
                     /* STREAM_INFO_READY: duration and audio tracks are known now */
                     gotInfo = true;
                     extendStall();
@@ -3690,6 +3742,7 @@
                         try { sef.Execute('SetDisplayArea', 0, 0, grid.width, grid.height); } catch (eArea7) { reportTvDiag('sef_area_err', errText(eArea7)); }
                     }
                     player.paused = false;
+                    player.ev7 = true;
                     markFrame();
                     updateProgress();
                     showBar();
@@ -3724,12 +3777,12 @@
                     if (!player.duration) {
                         try { player.duration = (Number(sef.Execute('GetDuration')) || 0) / 1000; } catch (eDur2) {}
                     }
-                    if (ms > 0 && !player.firstFrame) markFrame();
+                    if (!player.firstFrame && clockFrameOk(ms)) markFrame();
+                            preEosFade();
                     updateProgress();
                 } else if (type === 8) {
                     /* RENDERING_COMPLETE: end of the clip */
-                    try { sef.Execute('Stop'); } catch (eS) {}
-                    onPlaybackEnded();
+                    endAfterFade(function () { try { sef.Execute('Stop'); } catch (eS) {} });
                 } else if (type === 5) {
                     /* NETWORK_SLOW: not fatal, the stall timer still guards the first frame */
                     bufferNotice('Медленная сеть, буферизация…');
@@ -3807,7 +3860,7 @@
                 updateProgress();
                 showBar();
             };
-            pl.OnRenderingComplete = function () { if (live()) { debugLog('info', 'Player OnRenderingComplete'); try { pl.Stop(); } catch (eP) {} onPlaybackEnded(); } };
+            pl.OnRenderingComplete = function () { if (live()) { debugLog('info', 'Player OnRenderingComplete'); endAfterFade(function () { try { pl.Stop(); } catch (eP) {} }); } };
             pl.OnCurrentPlayTime = function (ms) {
                 if (!live()) return;
                 var msVal = Number(ms) || 0;
@@ -3817,7 +3870,8 @@
                 if (!player.duration) {
                     try { player.duration = (Number(pl.GetDuration()) || 0) / 1000; } catch (ePd) {}
                 }
-                if (msVal > 0 && !player.firstFrame) markFrame();
+                if (!player.firstFrame && clockFrameOk(msVal)) markFrame();
+                preEosFade();
                 updateProgress();
             };
             pl.OnBufferingStart = function () { if (live()) { extendStall(); bufferNotice('Буферизация…'); } };
@@ -4050,7 +4104,7 @@
                             debugLog(type >= 1 && type <= 6 ? 'warn' : 'info', 'AVPlay onEvent(' + type + (data !== undefined ? ', ' + data : '') + ')');
                             if (type <= 9 || type === 12) reportTvDiag('av_ev', type + ':' + (data !== undefined ? data : ''));
                         }
-                        if (type === 9) {
+                        if (type === 9) { reportTvDiag(player.phase + '_ev9', '');
                             gotInfo = true;
                             extendStall();
                             setNativePlane(true);
@@ -4065,6 +4119,7 @@
                         } else if (type === 7) {
                             if (!scaleDone) { var s7 = applyOrsayAvScale(av, grid); scaleDone = !!(s7 && s7.indexOf('none|') !== 0); }
                             player.paused = false;
+                            player.ev7 = true;
                             markFrame();
                             updateProgress();
                             showBar();
@@ -4097,11 +4152,11 @@
                             if (!player.duration) {
                                 try { player.duration = (Number(av.getDuration()) || 0) / 1000; } catch (eDur) {}
                             }
-                            if (ms > 0 && !player.firstFrame) markFrame();
+                            if (!player.firstFrame && clockFrameOk(ms)) markFrame();
+                            preEosFade();
                             updateProgress();
                         } else if (type === 8) {
-                            try { av.stop(); } catch (eStop) {}
-                            onPlaybackEnded();
+                            endAfterFade(function () { try { av.stop(); } catch (eStop) {} });
                         } else if (type === 5) {
                             bufferNotice('Медленная сеть, буферизация…');
                         } else if (type >= 1 && type <= 6) {
@@ -4207,7 +4262,8 @@
                                     if (!player.duration) {
                                         try { player.duration = (Number(av.getDuration ? av.getDuration() : av.duration) || 0) / 1000; } catch (eD) {}
                                     }
-                                    if (ms > 0 && !player.firstFrame) markFrame();
+                                    if (!player.firstFrame && clockFrameOk(ms)) markFrame();
+                            preEosFade();
                                     updateProgress();
                                 },
                                 onstreamcompleted: function () {
@@ -4320,6 +4376,7 @@
                 debugLog('info', 'Tizen prepareAsync ok -> play()');
                 avp.play();
                 player.paused = false;
+                player.ev7 = true;
                 markFrame();
                 updateProgress();
                 showBar();
@@ -4378,7 +4435,10 @@
         if (loadId !== player.loadId) return;
         player.currentOpenUrl = rawUrl;
         debugEnv(rawUrl);
+        reportTvDiag(player.phase + '_open', player.engineKind || '');
         player.firstFrame = false;
+        player.ev7 = false;
+        player.preFaded = false;
         player.ready = false;
         player.lastNativeErr = '';
         player.orsaySefTried = false;
@@ -4657,8 +4717,133 @@
         }, ms);
     }
 
+    /* ---- 0.3.5: the PC bridge pre-fetches into its RAM; the TV only polls how far it is ---- */
+    function bridgeMediaId(rawUrl) {
+        if (!BRIDGE || player.bridgeWarmOff || !rawUrl) return '';
+        var m = /\/media\/([A-Za-z0-9_\-]{8,40})(?:[?#].*)?$/.exec(String(rawUrl));
+        return m ? m[1] : '';
+    }
+
+    /* onState(status) -> true when the watch is over. Returns a handle with stop(). */
+    function bridgeWarmStart(role, mediaId, loadId, onState) {
+        var stopped = false;
+        var ctl = { timer: null, stop: function () { stopped = true; clearTimeout(ctl.timer); } };
+        function poll() {
+            if (stopped || loadId !== player.loadId) return;
+            api.bridgeWarmStatus(mediaId).then(function (st) {
+                if (stopped || loadId !== player.loadId) return;
+                if (!onState(st || {})) ctl.timer = setTimeout(poll, BRIDGE_WARM_POLL_MS);
+            }, function () {
+                if (stopped || loadId !== player.loadId) return;
+                ctl.timer = setTimeout(poll, BRIDGE_WARM_POLL_MS * 2);
+            });
+        }
+        api.bridgeWarm(role, mediaId).then(function (answer) {
+            if (stopped || loadId !== player.loadId) return;
+            var item = answer && answer.items && answer.items[0];
+            if (!item || !item.accepted) { onState({ done: true, error: 'warm_refused', status: 0 }); return; }
+            poll();
+        }, function () {
+            if (!stopped && loadId === player.loadId) onState({ done: true, error: 'warm_refused', status: 0 });
+        });
+        return ctl;
+    }
+
+    function bridgeWarmClear(role) {
+        if (!BRIDGE) return;
+        try { api.bridgeWarmClear(role)['catch'](function () {}); } catch (e) {}
+    }
+
+    function warmViaBridge(mediaId, role, loadId, name, onDone) {
+        var startedAt = new Date().getTime();
+        player.warmPolls.push(bridgeWarmStart(role, mediaId, loadId, function (st) {
+            var spent = new Date().getTime() - startedAt;
+            if (st.ready) { reportTvDiag(name + '_warm', 'ok|bytes=' + st.bytes + '|t=' + spent); if (onDone) onDone('ok'); return true; }
+            if (st.error === 'warm_refused') { reportTvDiag(name + '_warm', 'refused'); if (onDone) onDone('none'); return true; }
+            if ((st.done && st.error) || spent > FILM_WAIT_LIMIT_MS) { reportTvDiag(name + '_warm', 'st' + (st.status || 0) + '|t=' + spent); if (onDone) onDone('st' + (st.status || 0)); return true; }
+            return false;
+        }));
+    }
+
+    function probeViaBridge(rawUrl, loadId, mediaId) {
+        cancelFilmProbe(true);
+        player.filmBytesReady = false;
+        player.probeTimedOut = false;
+        var startedAt = new Date().getTime();
+        if (!player.probeFirstAt) player.probeFirstAt = startedAt;
+        player.probeBridge = bridgeWarmStart('film', mediaId, loadId, function (st) {
+            var now = new Date().getTime();
+            if (st.error === 'warm_refused') {
+                /* The bridge would not hold it (limits): the old first-bytes probe still works. */
+                player.probeBridge = null;
+                player.bridgeWarmOff = true;
+                probeStreamFirstBytes(rawUrl, loadId);
+                return true;
+            }
+            if (st.ready) {
+                player.probeBridge = null;
+                player.filmBytesReady = true;
+                reportTvDiag('film_probe', 'bridge_ready|bytes=' + st.bytes + '|t=' + (now - startedAt));
+                evaluateIntroHandoff(loadId);
+                return true;
+            }
+            /* The bridge itself retries a cold node for FILM_WAIT_LIMIT_MS; only its final failure kills the start. */
+            if ((st.done && st.error) || now - player.probeFirstAt > FILM_WAIT_LIMIT_MS + 5000) {
+                player.probeBridge = null;
+                var deadError = new Error('FILM_UNAVAILABLE');
+                deadError.status = st.done && st.status >= 400 ? 502 : 504;
+                reportTvDiag('film_probe', 'dead|' + (st.error || 'timeout') + '|t=' + (now - startedAt));
+                player.streamError = deadError;
+                abortStreamError(deadError, loadId);
+                return true;
+            }
+            return false;
+        });
+    }
+
+    function probeBusy() {
+        return !!(player.probeXhr || player.probeTimer || player.probeBridge);
+    }
+
+    /* A clock tick (14, ms > 0) is only a stand-in for RENDERING_START (7): it counts after 7 or after enough playback time. */
+    function clockFrameOk(ms) {
+        return ms > 0 && (player.ev7 || ms >= ORSAY_CLOCK_FRAME_MS * 3);
+    }
+
+    /* The veil starts rising PRE_EOS_FADE_MS before the clip's end, while its last frames still play: by the time the
+       decoder is stopped the picture is already gone. */
+    function preEosFade() {
+        if ((player.phase !== 'intro' && player.phase !== 'ad') || player.preFaded || !(player.duration > PRE_FADE_MIN_DURATION_S)) return;
+        if (!(player.currentTime >= player.duration - PRE_EOS_FADE_MS / 1000) || veilIsOn() || !$('lite-transition-veil')) return;
+        player.preFaded = true;
+        reportTvDiag(player.phase + '_prefade', 'cur=' + Math.round(player.currentTime * 1000));
+        setVeil(true, false, false);
+    }
+
+    /* End of clip from the engine: cover first (VEIL_FADE_MS), only then stop the decoder and move on. */
+    function endAfterFade(stopNative) {
+        var id = player.loadId;
+        var commercial = player.phase === 'intro' || player.phase === 'ad';
+        if (!commercial || veilIsOn() || !$('lite-transition-veil')) {
+            stopNative();
+            onPlaybackEnded();
+            return;
+        }
+        setVeil(true, false, false);
+        setTimeout(function () {
+            if (id !== player.loadId) return;
+            stopNative();
+            onPlaybackEnded();
+        }, VEIL_FADE_MS);
+    }
+
     /* Reads the first bytes of the next stage in the background (never blocks, never throws). onDone(tag) fires once. */
     function warmMedia(rawUrl, bytes, loadId, name, onDone) {
+        var bridgeId = bridgeMediaId(rawUrl);
+        if (bridgeId) {
+            warmViaBridge(bridgeId, name === 'ad' ? 'ad' : 'film', loadId, name, onDone);
+            return;
+        }
         var url = rawUrl ? normalizeTvUrl(rawUrl) : '';
         var xhr = null;
         if (url && window.XMLHttpRequest) {
@@ -4704,6 +4889,9 @@
     }
 
     function cancelWarmups() {
+        var polls = player.warmPolls || [];
+        player.warmPolls = [];
+        for (var pi = 0; pi < polls.length; pi++) polls[pi].stop();
         var list = player.warmXhrs || [];
         player.warmXhrs = [];
         for (var i = 0; i < list.length; i++) {
@@ -4716,6 +4904,7 @@
         if (!keepWarm) cancelWarmups();
         clearTimeout(player.probeTimer);
         player.probeTimer = null;
+        if (player.probeBridge) { player.probeBridge.stop(); player.probeBridge = null; }
         var xhr = player.probeXhr;
         player.probeXhr = null;
         if (!xhr) return;
@@ -4729,6 +4918,8 @@
        The request is aborted as soon as bytes arrive, so the media node / torrent worker slot is free long
        before AVPlay opens the film. */
     function probeStreamFirstBytes(rawUrl, loadId) {
+        var bridgeId = bridgeMediaId(rawUrl);
+        if (bridgeId) { probeViaBridge(rawUrl, loadId, bridgeId); return; }
         cancelFilmProbe(true);  /* a re-probe must not abort the pre-roll warm-up */
         player.filmBytesReady = false;
         player.probeTimedOut = false;
@@ -4822,24 +5013,37 @@
         var now = new Date().getTime();
         var elapsed = now - player.introShownAt;
         /* The film's first bytes are asked for as soon as the stream is known: the 5 s mark must see the true state. */
-        if (player.streamDone && player.stream && player.stream.url && !player.filmBytesReady && !player.probeTimedOut && !player.probeXhr && !player.probeTimer) {
+        if (player.streamDone && player.stream && player.stream.url && !player.filmBytesReady && !player.probeTimedOut && !probeBusy()) {
             probeStreamFirstBytes(player.stream.url, loadId);
             if (loadId !== player.loadId || player.handoffStarted || player.introDone) return;
         }
-        if (elapsed < MIN_INTRO_MS) {
-            player.handoffTimer = setTimeout(function () { evaluateIntroHandoff(loadId); }, MIN_INTRO_MS - elapsed);
+        /* The 5 s are the viewer's: counted from the intro clip's own first frame, not from the poster / the click. */
+        var countFrom = player.introVideoAt;
+        if (!countFrom) {
+            if (!player.introClipEnded && elapsed < INTRO_START_FAILSAFE_MS) {
+                player.handoffTimer = setTimeout(function () { evaluateIntroHandoff(loadId); }, 250);
+                return;
+            }
+            countFrom = player.introShownAt;   /* the clip never started: do not hang the start, count from the poster */
+        }
+        var shown = now - countFrom;
+        if (shown < MIN_INTRO_MS) {
+            player.handoffTimer = setTimeout(function () { evaluateIntroHandoff(loadId); }, MIN_INTRO_MS - shown);
             return;
         }
         /* Latched once, at the mark: film bytes not ready then => the 5 s minimum no longer applies and the clip
            plays to its end (its Ambient Hold) before the intro may give way; an ended / failed clip already counts. */
-        if (player.introFullClip === undefined) player.introFullClip = !(player.filmBytesReady || player.probeTimedOut);
+        if (player.introFullClip === undefined) {
+            player.introFullClip = !(player.filmBytesReady || player.probeTimedOut);
+            reportTvDiag('handoff_eval', 'film_ready=' + (player.filmBytesReady ? 1 : 0) + '|full_clip=' + (player.introFullClip ? 1 : 0) + '|shown=' + shown);
+        }
         if (player.introFullClip && !player.introClipEnded) return;
         if (!player.streamDone || !player.stream || !player.stream.url) {
             holdNotice();
             return;
         }
         if (!player.filmBytesReady && !player.probeTimedOut) {
-            if (!player.probeXhr && !player.probeTimer) probeStreamFirstBytes(player.stream.url, loadId);
+            if (!probeBusy()) probeStreamFirstBytes(player.stream.url, loadId);
             if (loadId !== player.loadId || player.handoffStarted) return;
             if (!player.filmBytesReady && !player.probeTimedOut) {
                 holdNotice();
@@ -4869,7 +5073,7 @@
         }
         player.handoffStarted = true;
         playerMessage('');
-        reportTvDiag('handoff', 't=' + elapsed + '|bytes=' + (player.filmBytesReady ? 1 : 0) + '|ad=' + (player.adPrepared ? 1 : 0));
+        reportTvDiag('handoff', 't=' + shown + '|poster=' + elapsed + '|bytes=' + (player.filmBytesReady ? 1 : 0) + '|ad=' + (player.adPrepared ? 1 : 0));
         coverStage(loadId, function () { finishIntroStage(loadId); });
     }
 
@@ -4883,13 +5087,27 @@
         player.introClipEnded = true;
         clearTimeout(player.introTimer);
         player.introTimer = null;
-        reportTvDiag('intro_end', reason + '|t=' + (player.introShownAt ? new Date().getTime() - player.introShownAt : -1));
+        reportTvDiag('intro_end', reason + '|t=' + (player.introVideoAt ? new Date().getTime() - player.introVideoAt : -1));
         var cfg = player.introConfig || readIntroCache() || {};
-        if (showIntroPoster(cfg.still_url || cfg.poster_url, true)) setVeil(false, false, true);
-        else setVeil(true, false, true);
         var clean = reason === 'ended' || reason === 'eos' || reason === 'limit';
-        detachVideo(clean, IS_ORSAY || IS_TIZEN);
-        evaluateIntroHandoff(id);
+        var gentle = clean && !!$('lite-transition-veil');
+        /* The veil goes up FIRST (it already did when the pre-EOS fade ran); only then is the decoder released. */
+        function settle() {
+            if (id !== player.loadId || player.phase !== 'intro' || player.introDone || player.handoffStarted) return;
+            var still = showIntroPoster(cfg.still_url || cfg.poster_url, true);
+            detachVideo(clean, IS_ORSAY || IS_TIZEN);
+            evaluateIntroHandoff(id);
+            if (id !== player.loadId || player.handoffStarted || player.introDone) return;
+            /* Held for the film: the veil lifts softly onto the final picture (black when there is none). */
+            setVeil(!still, false, !gentle);
+        }
+        if (gentle) {
+            if (!veilIsOn()) setVeil(true, false, false);
+            setTimeout(settle, veilIsOn() && player.preFaded ? 0 : VEIL_FADE_MS);
+        } else {
+            setVeil(true, false, true);
+            settle();
+        }
     }
 
     function advanceFromCommercial(reason) {
@@ -4949,6 +5167,7 @@
         if (loadId !== player.loadId) return;
         clearAdTimers();
         clearStall();
+        bridgeWarmClear();
         cancelWarmups();  /* a failed stream must not leave warm-up sockets open on the Orsay pool */
         detachVideo(true);
         player.phase = 'film';
@@ -5097,6 +5316,7 @@
         player.phase = 'film';
         player.waitingForStream = false;
         cancelFilmProbe();
+        bridgeWarmClear('ad');
         renderTrackStatus();
         playerMessage('');
         if (!veilIsOn()) setVeil(true, false, true);
@@ -5154,6 +5374,7 @@
         player.veilTimer = null;
         player.filmNoticeTimer = null;
         player.introShownAt = 0;
+        player.introVideoAt = 0;
         player.introClipEnded = false;
         player.handoffStarted = false;
         player.filmBytesReady = false;
@@ -5175,6 +5396,7 @@
             showIntroPoster(cachedIntro.poster_url || cachedIntro.still_url, false);
             setVeil(false, false, true);
             player.introShownAt = new Date().getTime();
+            reportTvDiag('poster_shown', '');
             playerMessage('');
         } else {
             hideIntroPoster();
@@ -5265,6 +5487,11 @@
     function openPlayer(card) {
         if (!card) return;
         player.card = card;
+        player.clickAt = new Date().getTime();
+        player.bridgeWarmOff = false;
+        bridgeWarmClear();
+        reportTvDiag('click_play', '');
+        probeOrsayVolume();
         state.mode = 'player';
         setText($('lite-player-title'), card.title + (card.year ? ' (' + card.year + ')' : ''));
         $('lite-progress-fill').style.width = '0';
@@ -5278,6 +5505,7 @@
         player.loadId += 1;
         /* v15: «Назад» during the intro aborts the film first-bytes probe and every hand-over timer. */
         cancelFilmProbe();
+        bridgeWarmClear();
         clearTimeout(player.handoffTimer);
         clearTimeout(player.veilTimer);
         clearTimeout(player.filmNoticeTimer);
