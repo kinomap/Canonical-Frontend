@@ -1788,3 +1788,20 @@ def test_the_check_button_runs_the_full_check_but_the_automatic_one_stays_quiet(
     w.tv.fw_info = None
     w.tv.refresh_firewall()
     assert len(seen) >= 2 and all('deep' not in kw for kw in seen)
+
+
+def test_next_stage_is_warmed_while_the_current_one_plays():
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    assert 'function warmMedia(' in source and 'function cancelWarmups(' in source
+    # the pre-roll is read while the intro runs, and the intro waits (briefly) for that warm-up before it hands over
+    prepare = source[source.index('function beginBackgroundAds('):source.index('function startAdStage(')]
+    assert "warmMedia(ad.media_url, AD_WARM_BYTES, loadId, 'ad'" in prepare
+    handoff = source[source.index('function evaluateIntroHandoff('):source.index('function onIntroClipEnded(')]
+    assert handoff.index('adWarmDone') < handoff.index('player.handoffStarted = true')
+    # the film is read while the pre-roll plays
+    stage = source[source.index('function startAdStage('):source.index('function proceedAfterIntro(')]
+    assert "warmMedia(player.stream.url, FILM_WARM_BYTES, loadId, 'film'" in stage
+    # a repeated film probe never aborts the pre-roll warm-up; closing the player does
+    probe = source[source.index('function probeStreamFirstBytes('):source.index('function holdNotice(')]
+    assert 'cancelFilmProbe(true)' in probe and 'if (!keepWarm) cancelWarmups()' in source
+    assert 'AD_WARM_BYTES = 3 * 1024 * 1024' in source and 'AD_WARM_WAIT_MS = 3000' in source

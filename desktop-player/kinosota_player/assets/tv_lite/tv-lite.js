@@ -68,6 +68,12 @@
     var MIN_INTRO_MS = 5000;
     var FILM_PREPROBE_MAX_WAIT_MS = 12000;
     var FILM_PROBE_RANGE = 'bytes=0-65535';
+    /* Warm-up of the NEXT stage while the current one plays: the pre-roll while the intro runs, the film while the pre-roll runs.
+       The bytes are read on the TV (plain XHR, no second decoder) so the node has them hot and the engine's own open starts at once. */
+    var AD_WARM_BYTES = 3 * 1024 * 1024;
+    var FILM_WARM_BYTES = 4 * 1024 * 1024;
+    var WARM_MAX_MS = 12000;
+    var AD_WARM_WAIT_MS = 3000;  /* after the 5 s mark the hand-over waits for the pre-roll warm-up at most this long */
     /* A probe that merely timed out proves nothing (no byte arrived): it is repeated until this total limit; only an
        explicit failure, or the limit, ends the wait (1:1 with FILM_WAIT_LIMIT_MS of lib/cinemaIntro.ts). */
     var FILM_WAIT_LIMIT_MS = 120000;
@@ -2188,7 +2194,7 @@
         /* v15 hand-over state: Intro >= MIN_INTRO_MS, film first bytes (probe), veil / Ambient Hold. */
         introShownAt: 0, introClipEnded: false, handoffTimer: null, handoffStarted: false,
         filmBytesReady: false, probeTimedOut: false, probeFirstAt: 0, probeXhr: null, probeTimer: null, introFullClip: undefined,
-        adWaitSince: 0, adWaitExpired: false, veilTimer: null, posterTimer: null, filmNoticeTimer: null,
+        adWaitSince: 0, adWaitExpired: false, adWarmDone: true, adWarmSince: 0, adWarmExpired: false, warmXhrs: [], veilTimer: null, posterTimer: null, filmNoticeTimer: null,
         lastReleaseClean: false, volumeTimer: null, volumeBefore: -1,
         /* v15: the 6:4 error screen offers the ready 1080p torrent instead of «Выбрать другой источник». */
         hdOffer: false
@@ -4402,7 +4408,63 @@
         }, ms);
     }
 
-    function cancelFilmProbe() {
+    /* Reads the first bytes of the next stage in the background (never blocks, never throws). onDone(tag) fires once. */
+    function warmMedia(rawUrl, bytes, loadId, name, onDone) {
+        var url = rawUrl ? normalizeTvUrl(rawUrl) : '';
+        var xhr = null;
+        if (url && window.XMLHttpRequest) {
+            try { xhr = new window.XMLHttpRequest(); } catch (e) { xhr = null; }
+        }
+        if (!xhr) {
+            if (onDone) onDone('none');
+            return;
+        }
+        var startedAt = new Date().getTime();
+        var settled = false;
+        var timer = null;
+        function settle(tag) {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            for (var i = player.warmXhrs.length - 1; i >= 0; i--) {
+                if (player.warmXhrs[i] === xhr) player.warmXhrs.splice(i, 1);
+            }
+            try { xhr.onreadystatechange = null; } catch (e1) {}
+            if (xhr.readyState !== 4) {
+                try { xhr.abort(); } catch (e2) {}
+            }
+            reportTvDiag(name + '_warm', tag + '|t=' + (new Date().getTime() - startedAt));
+            if (loadId === player.loadId && onDone) onDone(tag);
+        }
+        xhr.onreadystatechange = function () {
+            if (xhr.readyState !== 4) return;
+            var status = 0;
+            try { status = xhr.status; } catch (e3) {}
+            settle(status === 200 || status === 206 ? 'ok' : 'st' + status);
+        };
+        timer = setTimeout(function () { settle('timeout'); }, WARM_MAX_MS);
+        player.warmXhrs.push(xhr);
+        try {
+            xhr.open('GET', url, true);
+            xhr.setRequestHeader('Range', 'bytes=0-' + (bytes - 1));
+            if (xhr.overrideMimeType) xhr.overrideMimeType('text/plain; charset=x-user-defined');
+            xhr.send(null);
+        } catch (e4) {
+            settle('open');
+        }
+    }
+
+    function cancelWarmups() {
+        var list = player.warmXhrs || [];
+        player.warmXhrs = [];
+        for (var i = 0; i < list.length; i++) {
+            try { list[i].onreadystatechange = null; } catch (e) {}
+            try { list[i].abort(); } catch (e2) {}
+        }
+    }
+
+    function cancelFilmProbe(keepWarm) {
+        if (!keepWarm) cancelWarmups();
         clearTimeout(player.probeTimer);
         player.probeTimer = null;
         var xhr = player.probeXhr;
@@ -4418,7 +4480,7 @@
        The request is aborted as soon as bytes arrive, so the media node / torrent worker slot is free long
        before AVPlay opens the film. */
     function probeStreamFirstBytes(rawUrl, loadId) {
-        cancelFilmProbe();
+        cancelFilmProbe(true);  /* a re-probe must not abort the pre-roll warm-up */
         player.filmBytesReady = false;
         player.probeTimedOut = false;
         var url = rawUrl ? normalizeTvUrl(rawUrl) : '';
@@ -4546,6 +4608,15 @@
                 return;
             }
             player.adWaitExpired = true;
+        }
+        /* The pre-roll lives on the node: its first MB is read while the intro plays, so it starts at once after the hand-over. */
+        if (player.adPrepared && player.adPrepared.media_url && !player.adWarmDone && !player.adWarmExpired) {
+            if (!player.adWarmSince) player.adWarmSince = now;
+            if (now - player.adWarmSince < AD_WARM_WAIT_MS) {
+                player.handoffTimer = setTimeout(function () { evaluateIntroHandoff(loadId); }, 250);
+                return;
+            }
+            player.adWarmExpired = true;
         }
         player.handoffStarted = true;
         playerMessage('');
@@ -4678,6 +4749,13 @@
                 var ad = prep && prep.ad && prep.ad.media_url ? prep.ad : null;
                 player.adPrepared = ad;
                 player.adPrepDone = true;
+                if (ad) {
+                    player.adWarmDone = false;
+                    warmMedia(ad.media_url, AD_WARM_BYTES, loadId, 'ad', function () {
+                        player.adWarmDone = true;
+                        evaluateIntroHandoff(loadId);
+                    });
+                }
                 return ad;
             });
         });
@@ -4698,6 +4776,8 @@
             if (loadId === player.loadId && player.phase === 'ad') advanceFromCommercial('timeout');
         }, adLimit);
         openWithEngine(ad.media_url, loadId);
+        /* While the pre-roll plays the film's first MB is read: no gap and no buffering after the ad. */
+        if (player.stream && player.stream.url) warmMedia(player.stream.url, FILM_WARM_BYTES, loadId, 'film', null);
     }
 
     function proceedAfterIntro(loadId) {
@@ -4821,6 +4901,9 @@
         player.probeFirstAt = 0;
         player.adWaitSince = 0;
         player.adWaitExpired = false;
+        player.adWarmDone = true;
+        player.adWarmSince = 0;
+        player.adWarmExpired = false;
         restoreVideoVolume();
         /* v15: the intro config comes from the boot cache, so the poster is on screen at 0 ms (no
            'Загружаем видео…' over it) and the intro never waits for the network; a background refresh
