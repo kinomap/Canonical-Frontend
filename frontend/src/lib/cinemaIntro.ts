@@ -84,6 +84,12 @@ export const FILM_PROBE_TIMEOUT_MS = 12_000
 /** A cold torrent / a warming node answers these while its first bytes are on their way: not dead, ask again. */
 export const TRANSIENT_FILM_STATUSES: ReadonlySet<number> = new Set([502, 503, 408, 425, 429])
 export const FILM_PROBE_RETRY_MS = 1500
+/** Next-stage warm-up: the pre-roll is read while the intro plays, the film while the pre-roll plays. */
+export const AD_WARM_BYTES = 3 * 1024 * 1024
+export const FILM_WARM_BYTES = 4 * 1024 * 1024
+export const WARM_TIMEOUT_MS = 12_000
+/** After the 5 s mark the hand-over waits for the pre-roll warm-up at most this long. */
+export const AD_WARM_WAIT_MS = 3000
 function pause(ms: number, signal?: AbortSignal): Promise<void> {
     return new Promise((resolve) => {
         const timer = setTimeout(done, ms)
@@ -122,6 +128,43 @@ export async function probeFilmBytes(url: string, options: { signal?: AbortSigna
         return first.value && first.value.byteLength > 0 ? 'ready' : 'failed'
     } catch {
         return timedOut ? 'timeout' : 'failed'
+    } finally {
+        clearTimeout(timer)
+        options.signal?.removeEventListener('abort', forward)
+        controller?.abort()
+    }
+}
+
+/**
+ * Reads the first `bytes` of a media URL in the background (a Range request; the Node has them hot and the HTTP cache
+ * keeps them) so the engine's own open of that stage starts at once. Never throws: 'done' when the bytes arrived,
+ * 'failed' on an HTTP / network error, abort or timeout. The response body is cancelled as soon as enough was read.
+ */
+export async function warmBytes(url: string, bytes: number, options: { signal?: AbortSignal; timeoutMs?: number; fetcher?: typeof fetch } = {}): Promise<'done' | 'failed'> {
+    const fetcher = options.fetcher ?? (typeof fetch === 'function' ? fetch.bind(globalThis) : null)
+    if (!fetcher || !url || !(bytes > 0)) return 'failed'
+    const controller = typeof AbortController === 'function' ? new AbortController() : null
+    const timer = setTimeout(() => controller?.abort(), options.timeoutMs ?? WARM_TIMEOUT_MS)
+    const forward = () => controller?.abort()
+    options.signal?.addEventListener('abort', forward, { once: true })
+    try {
+        const response = await fetcher(url, { headers: { Range: `bytes=0-${Math.floor(bytes) - 1}` }, credentials: 'omit', signal: controller?.signal })
+        if (response.status !== 200 && response.status !== 206) {
+            void response.body?.cancel?.()?.catch?.(() => { })
+            return 'failed'
+        }
+        const reader = response.body?.getReader?.()
+        if (!reader) return 'done'
+        let total = 0
+        while (total < bytes) {
+            const chunk = await reader.read()
+            if (chunk.done) break
+            total += chunk.value?.byteLength ?? 0
+        }
+        void reader.cancel().catch(() => { })
+        return total > 0 ? 'done' : 'failed'
+    } catch {
+        return 'failed'
     } finally {
         clearTimeout(timer)
         options.signal?.removeEventListener('abort', forward)

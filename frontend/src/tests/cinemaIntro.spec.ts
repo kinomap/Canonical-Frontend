@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import CinemaIntro from '@/components/CinemaIntro.vue'
-import { attachIntroAudio, fadeInCurve, fadeInFilm, fadeOutCurve, firstFrameWatcher, introSources, NO_INTRO, rampVolume, resetIntroConfigForTests, safeIntroUrl, sanitizeIntroConfig, startIntro } from '@/lib/cinemaIntro'
+import { attachIntroAudio, fadeInCurve, fadeInFilm, fadeOutCurve, firstFrameWatcher, introSources, NO_INTRO, rampVolume, resetIntroConfigForTests, safeIntroUrl, sanitizeIntroConfig, startIntro, warmBytes } from '@/lib/cinemaIntro'
 import { INTRO_TOKEN, NODE_DEFAULT_INTRO, nodeIntroAnswer, nodeIntroUrl, useNodeIntro } from './nodeIntro'
 
 function media(play: () => Promise<void> | undefined) {
@@ -246,4 +246,49 @@ describe('KINOSOTA web intro', () => {
     frames.reset()
     expect(check({ ended: false, currentTime: 11 })).toBe(false)
   })
+})
+
+describe('warmBytes (next-stage warm-up)', () => {
+    function streamOf(chunks: number[], status = 206) {
+        let index = 0
+        let cancelled = false
+        const body = {
+            getReader: () => ({
+                read: async () => (index < chunks.length ? { done: false, value: new Uint8Array(chunks[index++]) } : { done: true, value: undefined }),
+                cancel: async () => { cancelled = true },
+            }),
+            cancel: async () => { cancelled = true },
+        }
+        return { response: { status, body } as unknown as Response, wasCancelled: () => cancelled }
+    }
+
+    it('asks for exactly the first N bytes, reads them and cancels the rest', async () => {
+        const seen: { url: string; init?: RequestInit }[] = []
+        const { response, wasCancelled } = streamOf([1024 * 1024, 1024 * 1024, 1024 * 1024, 1024 * 1024])
+        const fetcher = (async (url: string, init?: RequestInit) => { seen.push({ url, init }); return response }) as unknown as typeof fetch
+        expect(await warmBytes('https://node/ad.mp4', 3 * 1024 * 1024, { fetcher })).toBe('done')
+        expect(seen[0].url).toBe('https://node/ad.mp4')
+        expect((seen[0].init?.headers as Record<string, string>).Range).toBe('bytes=0-3145727')
+        expect(seen[0].init?.credentials).toBe('omit')
+        expect(wasCancelled()).toBe(true)
+    })
+
+    it('is done with a short file and failed on errors, bad statuses and empty answers', async () => {
+        expect(await warmBytes('u', 4096, { fetcher: (async () => streamOf([100]).response) as unknown as typeof fetch })).toBe('done')
+        expect(await warmBytes('u', 4096, { fetcher: (async () => streamOf([100], 404).response) as unknown as typeof fetch })).toBe('failed')
+        expect(await warmBytes('u', 4096, { fetcher: (async () => streamOf([]).response) as unknown as typeof fetch })).toBe('failed')
+        expect(await warmBytes('u', 4096, { fetcher: (async () => { throw new Error('net') }) as unknown as typeof fetch })).toBe('failed')
+        expect(await warmBytes('', 4096, { fetcher: (async () => streamOf([1]).response) as unknown as typeof fetch })).toBe('failed')
+        expect(await warmBytes('u', 0, { fetcher: (async () => streamOf([1]).response) as unknown as typeof fetch })).toBe('failed')
+    })
+
+    it('stops at once when the player is released (abort)', async () => {
+        const abort = new AbortController()
+        const fetcher = ((_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new Error('aborted')))
+        })) as unknown as typeof fetch
+        const pending = warmBytes('u', 4096, { fetcher, signal: abort.signal, timeoutMs: 60_000 })
+        abort.abort()
+        expect(await pending).toBe('failed')
+    })
 })

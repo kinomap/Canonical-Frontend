@@ -24,7 +24,7 @@ import { useAuthStore } from '@/stores/auth'
 import { resolveTvKey, useTvNavigation, type TvAction, type TvRow, type TvSelectTarget } from '@/composables/useTvNavigation'
 import {
   FILM_WAIT_LIMIT_MS, createIntroGate, introClock, introConfig, introEnabledFor, introPosterHint, introRemaining, loadIntroConfig,
-  probeFilmBytes, type IntroTarget,
+  probeFilmBytes, warmBytes, AD_WARM_BYTES, AD_WARM_WAIT_MS, FILM_WARM_BYTES, type IntroTarget,
 } from '@/lib/cinemaIntro'
 import {
   SEEK_COMMIT_MS, SEEK_SERIES_MS, TV_CONTROLS_HIDE_MS,
@@ -131,6 +131,9 @@ const soundBlocked = ref(false)
 interface AdHud { remaining: number; canSkip: boolean; skipIn: number }
 const adHud = ref<AdHud | null>(null)
 let adPlan: TvAdPlan | null = null
+// Next-stage warm-up (pre-roll while the intro plays, film while the pre-roll plays): aborted with the player.
+let adWarm: Promise<unknown> | null = null
+let warmAbort: AbortController | null = null
 let currentAd: TvAd | null = null
 let adStarted = false
 let adWatchdog: ReturnType<typeof setTimeout> | undefined
@@ -272,6 +275,10 @@ async function afterIntro() {
   } else if (plan?.state() === 'ready') {
     ad = await plan.preroll
   }
+  if (ad && adWarm) {
+    // The pre-roll lives on the Node: its first MB was read while the intro played; wait for it briefly, never longer.
+    await Promise.race([adWarm, new Promise<void>((resolve) => { setTimeout(resolve, AD_WARM_WAIT_MS) })])
+  }
   if (released) return
   if (ad) {
     tvDebugLog('info', 'intro done -> pre-roll')
@@ -323,6 +330,8 @@ async function playAd(ad: TvAd, kind: 'preroll' | 'midroll' | 'postroll') {
   paused.value = false
   updateAdHud(0)
   armAdWatchdog()
+  // While the pre-roll plays the film's first MB is read: no gap and no buffering after the ad.
+  if (kind === 'preroll' && streamUrl.value) void warmBytes(streamUrl.value, FILM_WARM_BYTES, { signal: warmAbort?.signal })
   const opened = await openClip(ad.media_url)
   if (!opened && currentAd === ad) finishAd('error')
 }
@@ -769,6 +778,7 @@ function release() {
   if (released) return
   released = true
   loadId++
+  warmAbort?.abort()
   clearIntroTimers()
   clearTimeout(adWatchdog)
   clearTimeout(hideTimer)
@@ -954,7 +964,15 @@ async function start() {
   phase.value = 'intro'
   stage = 'intro'
   adPlan?.cancel()
-  adPlan = createTvAdPlan(adPlanPath(adTarget.value, adSurface.value))  // JSON only, no <video> warms the creative
+  warmAbort?.abort()
+  warmAbort = typeof AbortController === 'function' ? new AbortController() : null
+  adWarm = null
+  adPlan = createTvAdPlan(adPlanPath(adTarget.value, adSurface.value))
+  // The creative itself is read in the background as soon as the plan knows it (no <video>, no second decoder).
+  const warmedPlan = adPlan
+  void warmedPlan.preroll.then((ad) => {
+    if (ad && !released && adPlan === warmedPlan) adWarm = warmBytes(ad.media_url, AD_WARM_BYTES, { signal: warmAbort?.signal })
+  }).catch(() => { /* the plan reports its own errors */ })
   const freshIntro = loadIntroConfig().catch(() => introConfig.value)
   void loadInfo(current).catch(() => { /* the title card is optional */ })
   const streaming = loadStream()
