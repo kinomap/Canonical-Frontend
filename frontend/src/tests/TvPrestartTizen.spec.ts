@@ -40,7 +40,7 @@ import TvPlayerView from '@/views/tv/TvPlayerView.vue'
 import tvViewSource from '../views/tv/TvPlayerView.vue?raw'
 import { ApiError } from '@/api/client'
 import { MIN_INTRO_MS, introClock, resetIntroConfigForTests } from '@/lib/cinemaIntro'
-import { DECODER_RELEASE_MS } from '@/views/tv/tvNativePlayer'
+import { DECODER_RELEASE_MS, VEIL_MS } from '@/views/tv/tvNativePlayer'
 import { useNodeIntro } from './nodeIntro'
 
 const FILM = 'https://torrent-node.scenrix.com/stream/11111111-1111-4111-8111-111111111111?token=film-secret'
@@ -159,7 +159,7 @@ describe('/tv/player on Tizen: one AVPlay for the intro, the ad and the film', (
     av.emit('onbufferingcomplete')
     await tick(MIN_INTRO_MS + 100)
     // 5 s: the film's bytes are ready (Range probe straight on its node), the ad is prepared -> the pre-roll.
-    await tick(DECODER_RELEASE_MS + 50)
+    await tick(DECODER_RELEASE_MS + VEIL_MS + 50)
     expect(av.opens).toHaveLength(2)
     expect(av.opens[1]).toBe(AD)
     expect(av.log.slice(av.log.indexOf('open') + 1)).toContain('close') // the intro was closed before the ad opened
@@ -168,7 +168,7 @@ describe('/tv/player on Tizen: one AVPlay for the intro, the ad and the film', (
     expect(has('tv-wait-film')).toBe(false)
     expect(has('tv-player-loading')).toBe(false) // no buffering plate over the ad
     av.emit('onstreamcompleted')
-    await tick(DECODER_RELEASE_MS + 50)
+    await tick(DECODER_RELEASE_MS + VEIL_MS + 50)
     expect(av.opens).toHaveLength(3)
     expect(av.opens[2]).toBe(FILM)
     expect(videos()).toBe(0)
@@ -204,7 +204,7 @@ describe('/tv/player on Tizen: one AVPlay for the intro, the ad and the film', (
     expect(has('tv-wait-film')).toBe(true) // the plate appears only now
     await tick(10_000)
     expect(asked).toBeGreaterThanOrEqual(7)
-    await tick(DECODER_RELEASE_MS + 100)
+    await tick(DECODER_RELEASE_MS + VEIL_MS + 100)
     expect(av.opens).toEqual([expect.stringContaining('/intro/'), FILM])
     expect(has('tv-wait-film')).toBe(false)
   })
@@ -222,7 +222,7 @@ describe('/tv/player on Tizen: one AVPlay for the intro, the ad and the film', (
   it('a pre-roll has a HUD and the remote skips it only once its campaign allows; Back leaves the player', async () => {
     const av = installAvplay()
     await mountPlayer()
-    await tick(MIN_INTRO_MS + 100 + DECODER_RELEASE_MS + 50)
+    await tick(MIN_INTRO_MS + 100 + DECODER_RELEASE_MS + VEIL_MS + 50)
     expect(av.opens[1]).toBe(AD)
     av.emit('onbufferingcomplete')
     await tick(10)
@@ -236,7 +236,7 @@ describe('/tv/player on Tizen: one AVPlay for the intro, the ad and the film', (
     await tick(10)
     expect(has('tv-ad-skip')).toBe(true)
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
-    await tick(DECODER_RELEASE_MS + 50)
+    await tick(DECODER_RELEASE_MS + VEIL_MS + 50)
     expect(av.opens[2]).toBe(FILM)
     const events = api.adRequest.mock.calls.filter(([path]) => String(path).startsWith('/ads/events/'))
     expect(events.map(([, init]) => JSON.parse(init.body).event)).toContain('skip')
@@ -246,17 +246,17 @@ describe('/tv/player on Tizen: one AVPlay for the intro, the ad and the film', (
     const av = installAvplay()
     planAnswers([{ id: 'mid1', kind: 'mid', at_sec: 120 }])
     await mountPlayer()
-    await tick(MIN_INTRO_MS + 100 + DECODER_RELEASE_MS + 100)
+    await tick(MIN_INTRO_MS + 100 + DECODER_RELEASE_MS + VEIL_MS + 100)
     expect(av.opens).toEqual([expect.stringContaining('/intro/'), FILM])
     av.emit('onbufferingcomplete')
     await tick(10)
     av.set(121, 600)
     av.emit('oncurrentplaytime') // the mid-roll cue (120 s) is crossed
-    await tick(DECODER_RELEASE_MS + 100)
+    await tick(DECODER_RELEASE_MS + VEIL_MS + 100)
     expect(av.opens[2]).toBe(MID_AD)
     expect(videos()).toBe(0)
     av.emit('onstreamcompleted')
-    await tick(DECODER_RELEASE_MS + 100)
+    await tick(DECODER_RELEASE_MS + VEIL_MS + 100)
     expect(av.opens[3]).toBe(FILM)
     av.emit('onbufferingcomplete')
     await tick(10)
@@ -311,6 +311,7 @@ describe('round 2: review fixes', () => {
     expect(av.opens).toEqual([FILM])
     expect(has('tv-player-loading')).toBe(true)
     expect(has('tv-paused')).toBe(false)
+    expect(wrapper!.find('[data-testid="tv-veil"]').classes()).not.toContain('on')  // nothing to fade out of: no intro, no black flash
     av.releasePrepare()
     await tick(10)
     av.emit('onbufferingcomplete')
@@ -327,7 +328,7 @@ describe('round 2: review fixes', () => {
     api.playbackTicket.mockRejectedValue(new ApiError(code, 'TICKET'))
     await mountPlayer()
     await tick(MIN_INTRO_MS + 200)
-    await tick(DECODER_RELEASE_MS + 3000)
+    await tick(DECODER_RELEASE_MS + VEIL_MS + 3000)
     expect(av.opens).toEqual([expect.stringContaining('/intro/')]) // the creative was never opened
     expect(av.opens).not.toContain(AD)
     expect(api.adRequest.mock.calls.some(([path]) => String(path).startsWith('/ads/events/'))).toBe(false)
@@ -341,9 +342,9 @@ describe('round 2: review fixes', () => {
     api.sources.mockResolvedValue({ episodes: [{ season: 1, episode: 1 }, { season: 1, episode: 2 }] })
     await router.push({ path: '/tv/player', query: { src: 'torrent', kind: 'tv', id: '1408', season: '1', episode: '1' } })
     wrapper = mount(TvPlayerView, { global: { plugins: [router] }, attachTo: document.body })
-    await tick(MIN_INTRO_MS + DECODER_RELEASE_MS + 100)
+    await tick(MIN_INTRO_MS + DECODER_RELEASE_MS + VEIL_MS + 100)
     av.emit('onstreamcompleted') // the pre-roll of episode 1 ends
-    await tick(DECODER_RELEASE_MS + 100)
+    await tick(DECODER_RELEASE_MS + VEIL_MS + 100)
     av.emit('onbufferingcomplete')
     await tick(10)
     const plans = () => api.adRequest.mock.calls.map(([path]) => String(path)).filter((path) => path.startsWith('/ads/plan/'))
@@ -354,7 +355,7 @@ describe('round 2: review fixes', () => {
     await tick(10)
     await (wrapper as VueWrapper).get('[data-testid="tv-panel-tab-episodes"]').trigger('click')
     await (wrapper as VueWrapper).get('[data-testid="tv-panel-option-1"]').trigger('click')
-    await tick(DECODER_RELEASE_MS + 100)
+    await tick(DECODER_RELEASE_MS + VEIL_MS + 100)
     expect(plans()).toEqual([
       '/ads/plan/torrent/tv/1408?surface=tv_torrent&season=1&episode=1',
       '/ads/plan/torrent/tv/1408?surface=tv_torrent&season=1&episode=2',

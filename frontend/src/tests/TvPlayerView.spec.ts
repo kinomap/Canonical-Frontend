@@ -56,7 +56,7 @@ vi.mock('@/stores/auth', async () => {
 
 import TvPlayerView from '@/views/tv/TvPlayerView.vue'
 import { MIN_INTRO_MS, resetIntroConfigForTests } from '@/lib/cinemaIntro'
-import { DECODER_RELEASE_MS } from '@/views/tv/tvNativePlayer'
+import { DECODER_RELEASE_MS, VEIL_MS } from '@/views/tv/tvNativePlayer'
 import { useNodeIntro } from './nodeIntro'
 
 const DURATION = 600
@@ -164,7 +164,7 @@ describe('TvPlayerView.vue', () => {
     expect(has('tv-intro-layer')).toBe(true)
     expect(wrapper!.get('[data-testid="tv-video"]').attributes('src')).toContain('/intro/')
 
-    await vi.advanceTimersByTimeAsync(100 + DECODER_RELEASE_MS + 50)
+    await vi.advanceTimersByTimeAsync(100 + DECODER_RELEASE_MS + VEIL_MS + 50)
     await flushPromises()
     expect(has('tv-intro-layer')).toBe(false)
     expect(wrapper!.get('[data-testid="tv-video"]').attributes('src')).toBe('https://node.example/m1.mp4')

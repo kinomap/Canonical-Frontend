@@ -24,14 +24,14 @@ import { useAuthStore } from '@/stores/auth'
 import { resolveTvKey, useTvNavigation, type TvAction, type TvRow, type TvSelectTarget } from '@/composables/useTvNavigation'
 import {
   FILM_WAIT_LIMIT_MS, createIntroGate, introClock, introConfig, introEnabledFor, introPosterHint, introRemaining, loadIntroConfig,
-  probeFilmBytes, type IntroTarget,
+  probeFilmBytes, warmBytes, AD_WARM_BYTES, AD_WARM_WAIT_MS, FILM_WARM_BYTES, type IntroTarget,
 } from '@/lib/cinemaIntro'
 import {
   SEEK_COMMIT_MS, SEEK_SERIES_MS, TV_CONTROLS_HIDE_MS,
   formatClock, formatSeekDelta, parseTvPlayTarget, seekStep, tvPlayerQuery, type TvPlayTarget,
 } from './tvPlayback'
 import {
-  DECODER_RELEASE_MS,
+  DECODER_RELEASE_MS, VEIL_MS,
   createHtml5TvAdapter,
   createTizenAvplayAdapter,
   hasTizenAvplay,
@@ -131,6 +131,31 @@ const soundBlocked = ref(false)
 interface AdHud { remaining: number; canSkip: boolean; skipIn: number }
 const adHud = ref<AdHud | null>(null)
 let adPlan: TvAdPlan | null = null
+// Stage hand-over (intro -> pre-roll -> film): the outgoing picture fades to black over VEIL_MS, the next clip opens under the
+// black (the decoder re-initialisation is never seen) and fades in on its first frame: no jerk, no gap, no black flash.
+const VEIL_SAFETY_MS = 6000
+const veilOn = ref(false)
+let veilTimer: ReturnType<typeof setTimeout> | undefined
+let veilSafety: ReturnType<typeof setTimeout> | undefined
+
+function liftVeil() {
+  clearTimeout(veilSafety)
+  veilOn.value = false
+}
+
+function coverStage(next: () => void) {
+  if (released) return
+  clearTimeout(veilTimer)
+  clearTimeout(veilSafety)
+  veilOn.value = true
+  // Whatever happens under the veil (slow node, an error screen), it never stays black.
+  veilSafety = setTimeout(liftVeil, VEIL_SAFETY_MS)
+  veilTimer = setTimeout(() => { if (!released) next() }, VEIL_MS)
+}
+
+// Next-stage warm-up (pre-roll while the intro plays, film while the pre-roll plays): aborted with the player.
+let adWarm: Promise<unknown> | null = null
+let warmAbort: AbortController | null = null
 let currentAd: TvAd | null = null
 let adStarted = false
 let adWatchdog: ReturnType<typeof setTimeout> | undefined
@@ -241,6 +266,8 @@ function onIntroDone() {
 
 function leaveIntro() {
   leavingIntro = true
+  // There is something to fade out of only when the intro really showed a clip or its poster.
+  const hadPicture = introClipPlaying.value || (!!introPoster.value && introPosterOk.value)
   clearIntroTimers()
   waitingFilm.value = false
   introClipPlaying.value = false
@@ -253,7 +280,9 @@ function leaveIntro() {
     errorText.value = 'Не удалось начать воспроизведение. Нажмите OK, чтобы повторить, или «Назад».'
     return
   }
-  void afterIntro()
+  // The intro fades out to black, the next stage opens under it (see coverStage).
+  if (hadPicture) coverStage(() => { void afterIntro() })
+  else void afterIntro()
 }
 
 /** Pre-roll (when planned and prepared) or straight to the film. */
@@ -271,6 +300,10 @@ async function afterIntro() {
     ad = await Promise.race([plan.preroll, new Promise<null>((resolve) => { setTimeout(() => resolve(null), AD_PREPARE_WAIT_MS) })])
   } else if (plan?.state() === 'ready') {
     ad = await plan.preroll
+  }
+  if (ad && adWarm) {
+    // The pre-roll lives on the Node: its first MB was read while the intro played; wait for it briefly, never longer.
+    await Promise.race([adWarm, new Promise<void>((resolve) => { setTimeout(resolve, AD_WARM_WAIT_MS) })])
   }
   if (released) return
   if (ad) {
@@ -316,6 +349,7 @@ async function playAd(ad: TvAd, kind: 'preroll' | 'midroll' | 'postroll') {
   if (released) return
   stage = kind
   phase.value = 'ads'
+  showControls()
   currentAd = ad
   adStarted = false
   introClipPlaying.value = false
@@ -323,6 +357,8 @@ async function playAd(ad: TvAd, kind: 'preroll' | 'midroll' | 'postroll') {
   paused.value = false
   updateAdHud(0)
   armAdWatchdog()
+  // While the pre-roll plays the film's first MB is read: no gap and no buffering after the ad.
+  if (kind === 'preroll' && streamUrl.value) void warmBytes(streamUrl.value, FILM_WARM_BYTES, { signal: warmAbort?.signal })
   const opened = await openClip(ad.media_url)
   if (!opened && currentAd === ad) finishAd('error')
 }
@@ -344,12 +380,14 @@ function finishAd(kind: 'completion' | 'skip' | 'error') {
   currentAd = null
   adHud.value = null
   const finished = stage
-  if (finished === 'preroll') { void startFilm(); return }
-  if (finished === 'midroll') { void resumeFilm(); return }
+  if (finished === 'preroll') { coverStage(() => { void startFilm() }); return }
+  if (finished === 'midroll') { coverStage(() => { void resumeFilm() }); return }
   void nextPostRoll()
 }
 
 function skipAd() { finishAd('skip') }
+
+watch(status, (value) => { if (value === 'error') liftVeil() })
 
 /** A mid-roll is due (also crossed by a forward seek): keep the position, play the ad, reopen the film there. */
 async function runMidRoll() {
@@ -526,7 +564,8 @@ function selectEpisode(index: number) {
 function showControls() {
   controlsVisible.value = true
   clearTimeout(hideTimer)
-  if (!paused.value && mode.value === 'playback') {
+  // The picture is playing (film, intro or pre-roll): the controls and the Back hint fade, nothing stays over it.
+  if ((!paused.value || phase.value === 'intro' || phase.value === 'ads') && mode.value === 'playback') {
     hideTimer = setTimeout(() => { controlsVisible.value = false }, TV_CONTROLS_HIDE_MS)
   }
 }
@@ -698,8 +737,10 @@ const engineCallbacks: NativePlayerCallbacks = {
       watchIntroClip()
     } else if (stage === 'film') {
       buffering.value = false
+      liftVeil()
       onPlay()
     } else {
+      liftVeil()
       onAdStarted()
     }
   },
@@ -769,6 +810,9 @@ function release() {
   if (released) return
   released = true
   loadId++
+  warmAbort?.abort()
+  clearTimeout(veilTimer)
+  clearTimeout(veilSafety)
   clearIntroTimers()
   clearTimeout(adWatchdog)
   clearTimeout(hideTimer)
@@ -953,8 +997,17 @@ async function start() {
   filmOpened = false
   phase.value = 'intro'
   stage = 'intro'
+  showControls()
   adPlan?.cancel()
-  adPlan = createTvAdPlan(adPlanPath(adTarget.value, adSurface.value))  // JSON only, no <video> warms the creative
+  warmAbort?.abort()
+  warmAbort = typeof AbortController === 'function' ? new AbortController() : null
+  adWarm = null
+  adPlan = createTvAdPlan(adPlanPath(adTarget.value, adSurface.value))
+  // The creative itself is read in the background as soon as the plan knows it (no <video>, no second decoder).
+  const warmedPlan = adPlan
+  void warmedPlan.preroll.then((ad) => {
+    if (ad && !released && adPlan === warmedPlan) adWarm = warmBytes(ad.media_url, AD_WARM_BYTES, { signal: warmAbort?.signal })
+  }).catch(() => { /* the plan reports its own errors */ })
   const freshIntro = loadIntroConfig().catch(() => introConfig.value)
   void loadInfo(current).catch(() => { /* the title card is optional */ })
   const streaming = loadStream()
@@ -1032,9 +1085,10 @@ defineExpose({ handle, phase, startFilm })
 <template>
   <div
     class="tv-player"
-    :class="{ 'controls-hidden': !controlsVisible && mode === 'playback' && !paused && phase === 'content', 'tv-native-plane': useNativeAvplay }"
+    :class="{ 'controls-hidden': !controlsVisible && mode === 'playback' && ((phase === 'content' && !paused) || phase === 'intro' || phase === 'ads'), 'tv-native-plane': useNativeAvplay }"
     data-testid="tv-player"
   >
+    <div class="tv-veil" :class="{ on: veilOn }" aria-hidden="true" data-testid="tv-veil" />
     <object
       v-if="useNativeAvplay"
       id="av-player"
@@ -1170,6 +1224,21 @@ defineExpose({ handle, phase, startFilm })
 .tv-player.tv-native-plane,
 .tv-player.tv-native-plane .tv-video {
   background: transparent;
+}
+
+/* Stage hand-over: black over the outgoing picture (and over the native video plane), faded in / out by opacity only. */
+.tv-veil {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  background: #000;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.5s ease;
+}
+
+.tv-veil.on {
+  opacity: 1;
 }
 
 .tv-intro-layer {
