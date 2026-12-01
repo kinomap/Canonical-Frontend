@@ -128,6 +128,32 @@ describe('TV player: KINOSOTA intro -> pre-roll -> film', () => {
     expect(document.querySelectorAll('video')).toHaveLength(1)
   })
 
+  it('reads the pre-roll creative while the intro plays and the film while the pre-roll plays (no cold start after either)', async () => {
+    const ranges = (url: string) => fetcher.mock.calls.filter(call => call[0] === url).map(call => (call[1] as { headers?: Record<string, string> } | undefined)?.headers?.Range)
+    await mountPlayer({ src: 'catalog', kind: 'movie', id: 'm1' })
+    await tick(1500)
+    expect(ranges(AD)).toEqual(['bytes=0-3145727'])  // the creative, 3 MB, while the intro is still on screen
+    expect(plays).toHaveLength(1)
+    expect(ranges(FILM)).not.toContain('bytes=0-4194303')
+    await tick(MIN_INTRO_MS + DECODER_RELEASE_MS + 100)
+    expect(plays[1]).toBe(AD)
+    expect(ranges(FILM)).toContain('bytes=0-4194303')  // the film's first 4 MB while the ad plays
+    expect(ranges(AD)).toHaveLength(1)  // read once, not again
+  })
+
+  it('the controls and the Back hint fade during the intro and during the pre-roll, and come back with the ad', async () => {
+    await mountPlayer({ src: 'catalog', kind: 'movie', id: 'm1' })
+    const root = () => (wrapper as VueWrapper).find('[data-testid="tv-player"]')
+    expect(root().classes()).not.toContain('controls-hidden')
+    await tick(3700)
+    expect(root().classes()).toContain('controls-hidden')  // intro: nothing stays over the picture
+    await tick(MIN_INTRO_MS - 3700 + DECODER_RELEASE_MS + 100)
+    expect(plays[1]).toBe(AD)
+    expect(root().classes()).not.toContain('controls-hidden')  // a new stage shows them briefly
+    await tick(3700)
+    expect(root().classes()).toContain('controls-hidden')  // and they fade again over the ad
+  })
+
   it('Intro (>= 5 s) -> pre-roll: a clip that ends after 1 s keeps the ad back until the intro has had 5 s', async () => {
     await mountPlayer({ src: 'catalog', kind: 'movie', id: 'm1' })
     await tick(1000)

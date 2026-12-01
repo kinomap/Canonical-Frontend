@@ -323,6 +323,7 @@ async function playAd(ad: TvAd, kind: 'preroll' | 'midroll' | 'postroll') {
   if (released) return
   stage = kind
   phase.value = 'ads'
+  showControls()
   currentAd = ad
   adStarted = false
   introClipPlaying.value = false
@@ -535,7 +536,8 @@ function selectEpisode(index: number) {
 function showControls() {
   controlsVisible.value = true
   clearTimeout(hideTimer)
-  if (!paused.value && mode.value === 'playback') {
+  // The picture is playing (film, intro or pre-roll): the controls and the Back hint fade, nothing stays over it.
+  if ((!paused.value || phase.value === 'intro' || phase.value === 'ads') && mode.value === 'playback') {
     hideTimer = setTimeout(() => { controlsVisible.value = false }, TV_CONTROLS_HIDE_MS)
   }
 }
@@ -963,6 +965,7 @@ async function start() {
   filmOpened = false
   phase.value = 'intro'
   stage = 'intro'
+  showControls()
   adPlan?.cancel()
   warmAbort?.abort()
   warmAbort = typeof AbortController === 'function' ? new AbortController() : null
@@ -1050,7 +1053,7 @@ defineExpose({ handle, phase, startFilm })
 <template>
   <div
     class="tv-player"
-    :class="{ 'controls-hidden': !controlsVisible && mode === 'playback' && !paused && phase === 'content', 'tv-native-plane': useNativeAvplay }"
+    :class="{ 'controls-hidden': !controlsVisible && mode === 'playback' && ((phase === 'content' && !paused) || phase === 'intro' || phase === 'ads'), 'tv-native-plane': useNativeAvplay }"
     data-testid="tv-player"
   >
     <object
