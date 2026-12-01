@@ -246,6 +246,7 @@ class TvBridge:
         self._images = set()  # open transfers that are pictures: cancellable and counted, but never "playing"
         self._stream_sockets = {}
         self._requests = 0
+        self._external_requests = 0
         self._playback_until = 0.0
         self._http = None
 
@@ -289,6 +290,7 @@ class TvBridge:
         self.registry.clear()
         with self._lock:
             self._playback_until = 0.0
+            self._external_requests = 0
         return self._key
 
     def preferred_port(self):
@@ -307,6 +309,7 @@ class TvBridge:
         with self._lock:
             if self.server is not None:
                 return self.port
+            self._external_requests = 0
             self.key  # noqa: B018  (create and persist the key before the first request)
             preferred = self.preferred_port()
             candidates = [preferred + i for i in range(PORT_SCAN) if preferred + i <= 65535] + [0]
@@ -335,6 +338,7 @@ class TvBridge:
             server, thread, http = self.server, self.thread, self._http
             self.server = self.thread = self._http = None
             self._playback_until = 0.0
+            self._external_requests = 0
         self.drop_streams()
         if server is not None:
             server.shutdown()
@@ -389,6 +393,11 @@ class TvBridge:
     def active_connections(self):
         with self._lock:
             return len(self._streams)
+
+    @property
+    def external_requests(self):
+        with self._lock:
+            return self._external_requests
 
     @property
     def playing(self):
@@ -526,7 +535,15 @@ def _make_handler(bridge):
             pass
 
         # ----- plumbing -----
-        def _send(self, status, body=b'', content_type='application/json; charset=utf-8', headers=None):
+        @staticmethod
+        def _parse_ip(raw):
+            try:
+                ip = ipaddress.ip_address(str(raw).split('%')[0])
+                return ip.ipv4_mapped if getattr(ip, 'ipv4_mapped', None) else ip
+            except ValueError:
+                return None
+
+        def _send(self, status, body=b'', content_type='application/json; charset=utf-8', headers=None, cors=False):
             if isinstance(body, (dict, list)):
                 body = json.dumps(body, ensure_ascii=False).encode('utf-8')
             self.send_response(status)
@@ -534,6 +551,10 @@ def _make_handler(bridge):
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
+            if cors:
+                for name, value in self._msx_headers().items():
+                    if not headers or name not in headers:
+                        self.send_header(name, value)
             for name, value in (headers or {}).items():
                 self.send_header(name, value)
             self.end_headers()
@@ -544,13 +565,25 @@ def _make_handler(bridge):
             self._send(404, b'', 'text/plain; charset=utf-8')
 
         def _client_ok(self):
+            ip = self._parse_ip(self.client_address[0])
+            return bool(ip and (ip.is_private or ip.is_loopback or ip.is_link_local))
+
+        @staticmethod
+        def _local_ip(conn):
             try:
-                ip = ipaddress.ip_address(self.client_address[0].split('%')[0])
-                if getattr(ip, 'ipv4_mapped', None):
-                    ip = ip.ipv4_mapped
-                return ip.is_private or ip.is_loopback or ip.is_link_local
-            except ValueError:
-                return False
+                return conn.getsockname()[0]
+            except (AttributeError, IndexError, OSError):
+                return ''
+
+        def _note_lan_client(self):
+            peer = self._parse_ip(self.client_address[0])
+            if not peer or peer.is_loopback:
+                return
+            local = self._parse_ip(self._local_ip(self.connection))
+            if local is not None and peer == local:
+                return
+            with bridge._lock:
+                bridge._external_requests += 1
 
         def _base_host(self):
             host = (self.headers.get('Host') or '').strip()
@@ -596,16 +629,23 @@ def _make_handler(bridge):
         def do_OPTIONS(self):
             if not self._client_ok() or (urlsplit(self.path).path not in MSX_PATHS and self._route() is None):
                 return self._not_found()
-            self._send(204, b'', 'text/plain; charset=utf-8', {'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type'})
+            self._send(204, b'', 'text/plain; charset=utf-8', {
+                'Access-Control-Allow-Origin': '*',
+                'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
+                'Access-Control-Allow-Headers': 'Content-Type, X-TV-Token',
+                'Access-Control-Allow-Private-Network': 'true',
+            })
 
         def _dispatch(self):
             try:
                 if urlsplit(self.path).path in MSX_PATHS and self.command in ('GET', 'HEAD') and self._client_ok():
+                    self._note_lan_client()
                     # MSX Start Parameter "IP:port": Media Station X asks http://IP:port/msx/start.json (no key in the URL).
                     return self._start_json() if urlsplit(self.path).path == MSX_PATHS[0] else self._content_json()
                 route = self._route()
                 if route is None:
                     return self._not_found()
+                self._note_lan_client()
                 rest, query = route
                 bridge._requests += 1
                 if rest == 'start.json' and self.command in ('GET', 'HEAD'):
@@ -630,7 +670,7 @@ def _make_handler(bridge):
 
         # ----- MSX documents -----
         def _msx_headers(self):
-            return {'Access-Control-Allow-Origin': '*'}
+            return {'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Private-Network': 'true'}
 
         def _start_json(self):
             host = self._base_host()
@@ -657,14 +697,14 @@ def _make_handler(bridge):
             if name == 'bridge-config.js':
                 config = {'basePath': '/tv/%s' % bridge.key, 'apiBase': '/tv/%s/api/v1' % bridge.key, 'authenticated': bridge.authenticated}
                 body = ('window.KINOSOTA_TV_BRIDGE = %s;\n' % json.dumps(config)).encode('utf-8')
-                return self._send(200, body, 'application/javascript; charset=utf-8')
+                return self._send(200, body, 'application/javascript; charset=utf-8', cors=True)
             if name not in ASSET_TYPES:
                 return self._not_found()
             try:
                 body = (ASSETS / name).read_bytes()
             except OSError:
                 return self._not_found()
-            self._send(200, body, ASSET_TYPES[name])
+            self._send(200, body, ASSET_TYPES[name], cors=True)
 
         # ----- API proxy -----
         def _api(self, raw_path, query):
@@ -674,27 +714,27 @@ def _make_handler(bridge):
             path, query = cleaned
             token = getattr(bridge.api, 'token', '') or ''
             if _protected(path) and not token:
-                return self._send(401, {'detail': 'Sign in to KINOSOTA Player on the PC'})
+                return self._send(401, {'detail': 'Sign in to KINOSOTA Player on the PC'}, cors=True)
             if path.startswith('desktop/') and self.command != 'POST':
                 return self._not_found()
             tv_token = (self.headers.get('X-TV-Token') or '').strip()
             tv_token = tv_token if TV_TOKEN_RE.match(tv_token) else ''
             if self.command == 'POST' and path in TV_POST_PATHS and not tv_token:
-                return self._send(403, {'detail': dict(PAIRING_REQUIRED)})
+                return self._send(403, {'detail': dict(PAIRING_REQUIRED)}, cors=True)
             body = None
             if self.command in ('POST', 'PUT'):
                 raw = self._body()
                 if raw is None:
-                    return self._send(413, {'detail': 'too large'})
+                    return self._send(413, {'detail': 'too large'}, cors=True)
                 body = raw
                 if self.command == 'POST' and path in TV_POST_PATHS:
                     body = self._tv_body(raw)
                 elif path == 'desktop/tv-bridge/local-pair':
                     verdict = bridge.check_local_pin(self.client_address[0], self._pair_pin(raw))
                     if verdict == 'limited':
-                        return self._send(429, {'detail': {'code': 'TV_PIN_RATE_LIMITED', 'message': 'Слишком много попыток. Подождите минуту.'}}, headers={'Retry-After': '60'})
+                        return self._send(429, {'detail': {'code': 'TV_PIN_RATE_LIMITED', 'message': 'Слишком много попыток. Подождите минуту.'}}, headers={'Retry-After': '60'}, cors=True)
                     if verdict != 'ok':
-                        return self._send(403, {'detail': {'code': 'TV_PIN_INVALID', 'message': 'Неверный код. Посмотрите код в окне KINOSOTA Player.'}})
+                        return self._send(403, {'detail': {'code': 'TV_PIN_INVALID', 'message': 'Неверный код. Посмотрите код в окне KINOSOTA Player.'}}, cors=True)
                     body = self._pair_body(raw)
             if self.command == 'GET' and re.fullmatch(r'movies/(?!home$)[^/]+', path):
                 items = dict(parse_qsl(query, keep_blank_values=True))
@@ -713,11 +753,11 @@ def _make_handler(bridge):
             url = origin + '/api/v1/' + quote(path, safe='/-_.~') + ('?' + query if query else '')
             http = bridge._http
             if http is None:
-                return self._send(503, {'detail': 'bridge stopped'})
+                return self._send(503, {'detail': 'bridge stopped'}, cors=True)
             try:
                 reply = http.request(self.command, url, content=body if body else None, headers=headers)
             except httpx.HTTPError:
-                return self._send(502, {'detail': 'upstream unavailable'})
+                return self._send(502, {'detail': 'upstream unavailable'}, cors=True)
             if path in ('playback/start', 'series_playback/start', 'playback/heartbeat') and reply.is_success:
                 bridge.touch_playback()
             elif path == 'playback/stop':
@@ -728,11 +768,11 @@ def _make_handler(bridge):
                 try:
                     data = rewrite_payload(json.loads(content.decode('utf-8')), bridge)
                 except ValueError:
-                    return self._send(502, {'detail': 'bad upstream answer'})
-                return self._send(reply.status_code, data)
+                    return self._send(502, {'detail': 'bad upstream answer'}, cors=True)
+                return self._send(reply.status_code, data, cors=True)
             if kind.lower().startswith('image/'):
-                return self._send(reply.status_code, content, kind.split(';')[0].strip().lower())
-            self._send(reply.status_code, b'', 'text/plain; charset=utf-8')
+                return self._send(reply.status_code, content, kind.split(';')[0].strip().lower(), cors=True)
+            self._send(reply.status_code, b'', 'text/plain; charset=utf-8', cors=True)
 
         @staticmethod
         def _pair_pin(raw):
@@ -798,6 +838,8 @@ def _make_handler(bridge):
                     value = response.headers.get(name)
                     if value:
                         self.send_header(name, value)
+                for name, value in self._msx_headers().items():
+                    self.send_header(name, value)
                 self.send_header('Cache-Control', 'no-store')
                 if 'content-length' not in response.headers:
                     self.send_header('Connection', 'close')

@@ -167,10 +167,10 @@ class Window(QMainWindow):
         self.series.playRequested.connect(self.play_episode);self.series.backdropChanged.connect(self.show_series_art);self.pages.addWidget(self.series)
         # 0.3.0: «ТВ» page (index 4): the local LAN HTTP bridge (off until the viewer turns it on), tray and sleep lock.
         self.tv_bridge=TvBridge(self.api,self.preferences);self.sleep=SleepInhibitor();self._quitting=False;self.tray=None;self._tray_told=False;self._in_tray=False
-        self.tv=TvSection(self.tv_bridge,self.language,run=lambda fn,done=None,fail=None:self.work(fn,done,fail or (lambda error:None)));self.tv.bridgeToggled.connect(self.on_tv_bridge_toggled);self.pages.addWidget(self.tv)
+        self.tv=TvSection(self.tv_bridge,self.language,run=lambda fn,done=None,fail=None:self.work(fn,done,fail or (lambda error:None)),auth_failed=self.show_error);self.tv.bridgeToggled.connect(self.on_tv_bridge_toggled);self.pages.addWidget(self.tv)
     def page_changed(self,index):
         if index!=2:self.torrents.poll.stop()  # Detail progress polling only while it is on screen.
-        if index==TV_PAGE and hasattr(self,'tv'):self.tv.refresh();self.tv.refresh_devices()
+        if index==TV_PAGE and hasattr(self,'tv'):self.tv.refresh();self.tv.refresh_devices();self.tv.refresh_firewall()
         if index==2:self.torrents.render_backdrop()
         elif index==SERIES_PAGE:self.series.render_backdrop()
         else:self.backdrop.set_art(None)
@@ -722,6 +722,7 @@ class Window(QMainWindow):
         if isinstance(error,ApiError):
             self.message.setText(str(error))
             if error.status==401:
+                self.api.token=''
                 self.epoch+=1;self.search_timer.stop();self.search_generation+=1;self.search_running=False;self.search_queued=False;self.pair_timer.stop();self.pair=None;self.pending_poll=False;self.login_button.setEnabled(True);self.drawer.dismiss();self.account={};self.drawer.update_account({});self.results.posters.clear();self.results.clear();self.password.clear();self.otp.clear();self.vault.clear();self.stop();self.tv.session_changed();self.torrents.reset();self.series.reset();self.clear_catalog();self.pages.setCurrentIndex(0);self.backdrop.set_catalog(False);self.message.setText('Срок действия сессии истек. Пожалуйста, войдите снова.');self.identity.setFocus()
         elif isinstance(error,RuntimeError) and str(error) and str(error)!='Cancelled':self.message.setText(str(error))
         else:self.message.setText('Не удалось выполнить действие. Проверьте установку mpv и соединение.')

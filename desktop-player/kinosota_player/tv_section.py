@@ -10,8 +10,9 @@ import time
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
                                QScrollArea, QStackedWidget, QVBoxLayout, QWidget)
+from .firewall import FirewallStatus, apply_fix, inspect_firewall, open_settings
 from .preferences import translate
-from .tv_bridge import MSX_START_PARAMETER, PIN_REFRESH_MARGIN, get_lan_ip
+from .tv_bridge import DEFAULT_PORT, MSX_START_PARAMETER, PIN_REFRESH_MARGIN, get_lan_ip
 
 IP_CHECK_MS = 5000
 DEVICES_REFRESH_MS = 10000
@@ -56,17 +57,27 @@ def group_pin(pin):
 class TvSection(QWidget):
     bridgeToggled = Signal(bool)
 
-    def __init__(self, bridge, language='ru', lan_ip=None, run=None, clock=None, parent=None):
+    def __init__(self, bridge, language='ru', lan_ip=None, run=None, clock=None, auth_failed=None,
+                 firewall_check=None, firewall_fix=None, firewall_settings=None, parent=None):
         super().__init__(parent)
         self.bridge = bridge
         self.language = language
         self.lan_ip = lan_ip or get_lan_ip
         self.run = run or _sync_run
         self.clock = clock or time.monotonic
+        self.auth_failed = auth_failed
+        self.firewall_check = firewall_check or inspect_firewall
+        self.firewall_fix = firewall_fix or apply_fix
+        self.firewall_settings = firewall_settings or open_settings
         self.shown_ip = ''
         self.pin = ''
         self.pin_expires = 0.0
         self.registering = False
+        self.fw_info = None
+        self.fw_port = 0
+        self.fw_checking = False
+        self.fw_fixing = False
+        self._auth_notifying = False
         self.devices = []
         self.device_limit = TV_DEVICE_LIMIT
         self.device_rows = []
@@ -234,8 +245,62 @@ class TvSection(QWidget):
         self.message = _label('', 'hint')
         box.addWidget(self.message)
         v.addWidget(control)
+        v.addWidget(self._firewall_card())
         v.addStretch(1)
         return page
+
+    def _firewall_card(self):
+        card, inner = self._card()
+        self.fw_card = card
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        self.fw_heading = self._bind(_label('', 'sectionCaption', False), 'Сеть и файрвол')
+        head.addWidget(self.fw_heading, 1)
+        self.fw_check_button = QPushButton()
+        self.fw_check_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._bind(self.fw_check_button, 'Проверить')
+        self.fw_check_button.clicked.connect(lambda _=False: self.refresh_firewall(force=True))
+        head.addWidget(self.fw_check_button)
+        inner.addLayout(head)
+        self.fw_status = _label('', 'progress')
+        self.fw_status.setProperty('tone', 'muted')
+        inner.addWidget(self.fw_status)
+        self.fw_detail = _label('', 'hint')
+        inner.addWidget(self.fw_detail)
+        self.fw_steps = _label('', 'hint')
+        self.fw_steps.setVisible(False)
+        inner.addWidget(self.fw_steps)
+        self.fw_cmd_frame = QFrame()
+        crow = QHBoxLayout(self.fw_cmd_frame)
+        crow.setContentsMargins(0, 0, 0, 0)
+        self.fw_cmd_field = QLineEdit()
+        self.fw_cmd_field.setReadOnly(True)
+        self.fw_cmd_field.setAccessibleName('Firewall command')
+        crow.addWidget(self.fw_cmd_field, 1)
+        self.fw_cmd_copy = QPushButton()
+        self.fw_cmd_copy.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._bind(self.fw_cmd_copy, 'Копировать')
+        self.fw_cmd_copy.clicked.connect(self.copy_firewall_command)
+        crow.addWidget(self.fw_cmd_copy)
+        self.fw_cmd_frame.setVisible(False)
+        inner.addWidget(self.fw_cmd_frame)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.fw_fix_button = QPushButton()
+        self.fw_fix_button.setObjectName('primary')
+        self.fw_fix_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.fw_fix_button.clicked.connect(self.fix_firewall)
+        self.fw_fix_button.setVisible(False)
+        actions.addWidget(self.fw_fix_button)
+        self.fw_settings_button = QPushButton()
+        self.fw_settings_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.fw_settings_button.clicked.connect(self.open_firewall_settings)
+        self.fw_settings_button.setVisible(False)
+        actions.addWidget(self.fw_settings_button)
+        actions.addStretch(1)
+        inner.addLayout(actions)
+        self._render_firewall(None)
+        return card
 
     def _devices_card(self):
         card, inner = self._card()
@@ -273,6 +338,7 @@ class TvSection(QWidget):
                 self.devices_timer.start()
                 self.register(new_pin=True)
                 self.refresh_devices()
+                self.refresh_firewall()
         else:
             self._forget_pin()
             if self.bridge.authenticated:
@@ -302,6 +368,16 @@ class TvSection(QWidget):
         self.shown_ip = self.current_ip()
         return self.bridge.direct_address(self.shown_ip)
 
+    def _notify_auth_failed(self, error):
+        if self._auth_notifying or not callable(self.auth_failed):
+            return False
+        self._auth_notifying = True
+        try:
+            self.auth_failed(error)
+        finally:
+            self._auth_notifying = False
+        return True
+
     # ----- one-time code -----
     def register(self, new_pin=False):
         """Tell the server where this bridge lives (private LAN address) and get the 6-digit code."""
@@ -327,6 +403,8 @@ class TvSection(QWidget):
             self.registering = False
             self.pin = ''
             self.pin_timer.stop()
+            if getattr(error, 'status', None) == 401 and self._notify_auth_failed(error):
+                return
             self.message.setText(str(error) if getattr(error, 'status', None) in (401, 403, 409, 422, 429) and str(error) else self.tr_('Не удалось получить код. Проверьте соединение и нажмите «Новый код».'))
             self.render_pin()
 
@@ -384,7 +462,11 @@ class TvSection(QWidget):
             self.device_limit = limit if isinstance(limit, int) and limit > 0 else TV_DEVICE_LIMIT
             self.render_devices()
 
-        self.run(self.bridge.list_tv_devices, done, lambda error: None)
+        def failed(error):
+            if getattr(error, 'status', None) == 401:
+                self._notify_auth_failed(error)
+
+        self.run(self.bridge.list_tv_devices, done, failed)
 
     def render_devices(self):
         for label, button in self.device_rows:
@@ -429,6 +511,108 @@ class TvSection(QWidget):
 
         self.run(lambda: self.bridge.revoke_tv_device(device_id), done, failed)
 
+    # ----- firewall diagnostics & one-click setup -----
+    @staticmethod
+    def _set_tone(label, tone):
+        if label.property('tone') != tone:
+            label.setProperty('tone', tone)
+            label.style().unpolish(label)
+            label.style().polish(label)
+
+    def _bridge_port(self):
+        return self.bridge.port or (self.bridge.preferred_port() if hasattr(self.bridge, 'preferred_port') else DEFAULT_PORT)
+
+    def _render_firewall(self, info):
+        self.fw_info = info
+        if info is None:
+            self._set_tone(self.fw_status, 'muted')
+            self.fw_status.setText(self.tr_('Нажмите «Проверить» или включите «ТВ-мост», чтобы проверить доступность порта для ТВ.'))
+            self.fw_detail.setText('')
+            self.fw_steps.setVisible(False)
+            self.fw_cmd_frame.setVisible(False)
+            self.fw_fix_button.setVisible(False)
+            self.fw_settings_button.setVisible(False)
+            return
+        tone = {'ready': 'ready', 'prompt': 'active', 'blocked': 'error'}.get(info.state, 'muted')
+        self._set_tone(self.fw_status, tone)
+        self.fw_status.setText(info.title)
+        self.fw_detail.setText(info.detail)
+        if info.steps:
+            numbered = '\n'.join('%d. %s' % (idx, step) for idx, step in enumerate(info.steps, 1))
+            self.fw_steps.setText(numbered)
+            self.fw_steps.setVisible(True)
+        else:
+            self.fw_steps.setVisible(False)
+        if info.manual_command:
+            self.fw_cmd_field.setText(info.manual_command)
+            self.fw_cmd_frame.setVisible(True)
+        else:
+            self.fw_cmd_frame.setVisible(False)
+        self.fw_fix_button.setText(info.action_label or self.tr_('Открыть порт в файрволе'))
+        self.fw_fix_button.setVisible(bool(info.can_fix))
+        self.fw_fix_button.setEnabled(bool(info.can_fix) and not self.fw_fixing)
+        self.fw_settings_button.setText(info.settings_label or self.tr_('Открыть настройки сети'))
+        self.fw_settings_button.setVisible(bool(info.can_open_settings))
+
+    def refresh_firewall(self, force=False):
+        if self.fw_checking or self.fw_fixing:
+            return
+        port = self._bridge_port()
+        ext = int(getattr(self.bridge, 'external_requests', 0) or 0)
+        if not force and self.fw_info is not None and self.fw_port == port and ext == 0:
+            return
+        self.fw_checking = True
+        self.fw_check_button.setEnabled(False)
+        lang = self.language
+
+        def done(info):
+            self.fw_checking = False
+            self.fw_check_button.setEnabled(True)
+            if isinstance(info, FirewallStatus):
+                self.fw_port = port
+                self._render_firewall(info)
+
+        def failed(_error):
+            self.fw_checking = False
+            self.fw_check_button.setEnabled(True)
+
+        self.run(lambda: self.firewall_check(port=port, external_requests=ext, language=lang), done, failed)
+
+    def fix_firewall(self):
+        if self.fw_fixing:
+            return
+        self.fw_fixing = True
+        self.fw_fix_button.setEnabled(False)
+        port = self._bridge_port()
+        lang = self.language
+
+        def done(result):
+            self.fw_fixing = False
+            ok, msg = result if isinstance(result, tuple) and len(result) == 2 else (bool(result), '')
+            if msg:
+                self.message.setText(msg)
+            self.refresh_firewall(force=True)
+            if not ok:
+                self.fw_fix_button.setEnabled(bool(self.fw_info and self.fw_info.can_fix))
+
+        def failed(_error):
+            self.fw_fixing = False
+            self.fw_fix_button.setEnabled(bool(self.fw_info and self.fw_info.can_fix))
+
+        self.run(lambda: self.firewall_fix(port=port, language=lang), done, failed)
+
+    def open_firewall_settings(self):
+        try:
+            self.firewall_settings()
+        except Exception:
+            pass
+
+    def copy_firewall_command(self):
+        text = self.fw_cmd_field.text()
+        if text:
+            QApplication.clipboard().setText(text)
+            self.message.setText(self.tr_('Команда скопирована.'))
+
     # ----- display -----
     def _direct_toggled(self, shown):
         self.direct_frame.setVisible(bool(shown))
@@ -445,9 +629,7 @@ class TvSection(QWidget):
             self.toggle.setChecked(running)
             self.toggle.blockSignals(False)
         self.status.setText(self.tr_('Запущен') if running else self.tr_('Остановлен'))
-        self.status.setProperty('tone', 'ready' if running else 'idle')
-        self.status.style().unpolish(self.status)
-        self.status.style().polish(self.status)
+        self._set_tone(self.status, 'ready' if running else 'idle')
         self.connections.setText('%s %d' % (self.tr_('Активных подключений:'), self.bridge.active_connections))
         self.start_field.setText(self.start_parameter())
         self.copy_button.setEnabled(True)
@@ -457,6 +639,14 @@ class TvSection(QWidget):
         self.direct_field.setPlaceholderText(self.tr_('Включите ТВ-мост, чтобы получить адрес'))
         self.direct_copy.setEnabled(bool(direct))
         self.reset_button.setEnabled(True)
+        if running and int(getattr(self.bridge, 'external_requests', 0) or 0) > 0:
+            verified_title = self.tr_('Связь с ТВ в домашней сети работает')
+            if self.fw_info is None or self.fw_info.title != verified_title:
+                self._render_firewall(FirewallStatus(
+                    state='ready',
+                    title=verified_title,
+                    detail=self.tr_('Телевизор или телефон уже обращался к мосту — файрвол пропускает подключения.'),
+                ))
         self.render_pin()
 
     def check_ip(self):
@@ -503,3 +693,7 @@ class TvSection(QWidget):
         self._retitle_direct()
         self.refresh()
         self.render_devices()
+        if self.fw_info is None:
+            self._render_firewall(None)
+        else:
+            self.refresh_firewall(force=True)
