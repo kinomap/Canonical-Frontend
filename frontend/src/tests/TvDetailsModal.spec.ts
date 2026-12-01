@@ -94,6 +94,36 @@ describe('TvDetailsModal.vue', () => {
     expect(at()).toEqual({ path: '/tv/player', query: { src: 'catalog', kind: 'movie', id: 'm1' } })
   })
 
+  it('catalogue film: the same panel style as the torrent card, but honest: the real file, no language / audio choice', async () => {
+    api.getMovie.mockResolvedValue({ id: 'm1', title: 'Дьявол носит Prada 2', original_title: '', year: 2026, rating: 7, runtime: 120, poster: null, backdrop: null, overview: '', genres: [], quality: 'HD', file_size: 6 * 1024 ** 3 })
+    await mountDetails({ src: 'catalog', kind: 'movie', id: 'm1' })
+    expect(wrapper!.get('[data-testid="tv-details-catalog-selected"]').text()).toBe('✓ Источник: каталог KINOSOTA · HD · 6.0 ГБ')
+    expect(wrapper!.get('[data-testid="tv-details-catalog-ready"]').text()).toBe('Доступно в каталоге')
+    expect(wrapper!.get('[data-testid="tv-details-catalog-panel"]').classes()).toContain('tv-details-panel')
+    // nothing to choose: no quality / language / audio chips and no extra remote rows
+    expect(wrapper!.find('[data-testid="tv-details-quality"]').exists()).toBe(false)
+    expect(wrapper!.find('[data-testid="tv-details-language"]').exists()).toBe(false)
+    expect(wrapper!.find('[data-testid="tv-details-audio"]').exists()).toBe(false)
+    expect(wrapper!.find('[data-testid="tv-details-panel"]').exists()).toBe(false)
+    press('ArrowDown'); await nextTick()
+    expect(focused()).toEqual(['actions:0'])
+  })
+
+  it('catalogue series: the panel names the focused episode and its real size; still no language / audio choice', async () => {
+    api.getSeriesDetail.mockResolvedValue({ id: 's1', title: 'Тьма', original_title: 'Dark', year: 2017, rating: 8.8, poster_url: null, backdrop_url: null, overview: '', genres: [], seasons: [
+      { id: 'se1', season_number: 1, episodes: [
+        { id: 'e11', episode_number: 1, title: 'Секреты', overview: null, file_size: 5 * 1024 ** 3, mime_type: null },
+        { id: 'e12', episode_number: 2, title: 'Ложь', overview: null, file_size: 4 * 1024 ** 3, mime_type: null },
+      ] },
+    ] })
+    await mountDetails({ src: 'catalog', kind: 'series', id: 's1' })
+    expect(wrapper!.get('[data-testid="tv-details-catalog-selected"]').text()).toBe('✓ Источник: каталог KINOSOTA · S1 · Серия 1 · 5.0 ГБ')
+    press('ArrowDown'); press('ArrowDown'); press('ArrowRight'); await nextTick()
+    expect(focused()).toEqual(['episodes:1'])
+    expect(wrapper!.get('[data-testid="tv-details-catalog-selected"]').text()).toBe('✓ Источник: каталог KINOSOTA · S1 · Серия 2 · 4.0 ГБ')
+    expect(wrapper!.find('[data-testid="tv-details-language"]').exists()).toBe(false)
+  })
+
   it('catalogue series: seasons strip and episodes carousel; OK on an episode plays exactly it', async () => {
     await mountDetails({ src: 'catalog', kind: 'series', id: 's1' })
     expect(wrapper!.findAll('[data-testid^="tv-details-season-"]').map(el => el.text())).toEqual(['Сезон 1', 'Сезон 2'])

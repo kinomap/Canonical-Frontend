@@ -18,7 +18,7 @@ import { parseTvPlayTarget, tvPlayerLocation, type TvPlayTarget } from './tvPlay
 import TvIcon from './TvIcon.vue'
 import type { TvIconName } from './tvIcons'
 
-interface DetailsEpisode { key: string; season: number; number: number; title: string; episodeId?: string }
+interface DetailsEpisode { key: string; season: number; number: number; title: string; episodeId?: string; sizeBytes?: number }
 interface DetailsAction { id: 'watch' | 'bookmark'; label: string; icon: TvIconName }
 
 const route = useRoute()
@@ -44,6 +44,9 @@ const seasonIndex = ref(0)
 const sources = ref<TorrentSource[]>([])
 const selectedSourceId = ref<string | null>(null)
 const saved = ref<boolean | null>(null)
+// Telegram catalogue: one file per title, so the card shows what is really there (no quality / language choice).
+const catalogQuality = ref('')
+const catalogSize = ref(0)
 
 const isTorrent = computed(() => target.value?.src === 'torrent')
 const isSeries = computed(() => target.value?.kind === 'tv' || target.value?.kind === 'series')
@@ -149,6 +152,17 @@ const readyLine = computed(() => {
   if (source.state === 'ready') return 'Готово к просмотру'
   if (source.state === 'loading') return `Готовится: ${Math.round((source.progress || 0) * (source.progress > 1 ? 1 : 100))}%`
   return 'Источник найден'
+})
+
+const catalogEpisode = computed(() => (isSeries.value ? (focusedEpisode.value ?? seasonEpisodes.value[0] ?? null) : null))
+const catalogLine = computed(() => {
+  const episode = catalogEpisode.value
+  const bytes = episode ? (episode.sizeBytes ?? 0) : catalogSize.value
+  const parts = ['✓ Источник: каталог KINOSOTA']
+  if (episode) parts.push(`S${episode.season} · Серия ${episode.number}`)
+  else if (catalogQuality.value) parts.push(catalogQuality.value)
+  if (sizeLabel(bytes)) parts.push(sizeLabel(bytes))
+  return parts.join(' · ')
 })
 
 const rows = computed<TvRow[]>(() => [
@@ -335,6 +349,8 @@ async function load() {
       genres.value = (movie.genres ?? []).map(g => g.name)
       runtime.value = movie.runtime ?? null
       overview.value = movie.overview ?? ''
+      catalogQuality.value = movie.quality ?? ''
+      catalogSize.value = movie.file_size ?? 0
     } else {
       const series = await apiClient.getSeriesDetail(current.id)
       title.value = series.title
@@ -350,7 +366,7 @@ async function load() {
         .flatMap(season => [...season.episodes]
           .filter(item => item.is_playable !== false)
           .sort((a, b) => a.episode_number - b.episode_number)
-          .map(item => ({ key: item.id, season: season.season_number, number: item.episode_number, title: item.title || `Серия ${item.episode_number}`, episodeId: item.id })))
+          .map(item => ({ key: item.id, season: season.season_number, number: item.episode_number, title: item.title || `Серия ${item.episode_number}`, episodeId: item.id, sizeBytes: item.file_size ?? 0 })))
     }
     status.value = 'ready'
     nav.focusRow('actions', 0)
@@ -452,6 +468,10 @@ defineExpose({ load, play })
                 >Аудио</button>
               </div>
             </template>
+          </div>
+          <div v-else class="tv-details-panel" data-testid="tv-details-catalog-panel">
+            <p class="tv-details-selected" data-testid="tv-details-catalog-selected">{{ catalogLine }}</p>
+            <p class="tv-details-ready" data-testid="tv-details-catalog-ready">Доступно в каталоге</p>
           </div>
         </div>
       </div>
