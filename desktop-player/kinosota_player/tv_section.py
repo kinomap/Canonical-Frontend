@@ -273,7 +273,7 @@ class TvSection(QWidget):
         self.fw_check_button = QPushButton()
         self.fw_check_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self._bind(self.fw_check_button, 'Проверить')
-        self.fw_check_button.clicked.connect(lambda _=False: self.refresh_firewall(force=True))
+        self.fw_check_button.clicked.connect(lambda _=False: self.refresh_firewall(force=True, deep=True))  # only this click may ask for the system password
         head.addWidget(self.fw_check_button)
         inner.addLayout(head)
         self.fw_status = _label('', 'progress')
@@ -668,7 +668,7 @@ class TvSection(QWidget):
         self.fw_settings_button.setText(info.settings_label or self.tr_('Открыть настройки сети'))
         self.fw_settings_button.setVisible(bool(info.can_open_settings))
 
-    def refresh_firewall(self, force=False):
+    def refresh_firewall(self, force=False, deep=False):
         if self.fw_checking or self.fw_fixing:
             return
         port = self._bridge_port()
@@ -690,7 +690,7 @@ class TvSection(QWidget):
             self.fw_checking = False
             self.fw_check_button.setEnabled(True)
 
-        options = {'deep': True} if force else {}  # the full (password-protected) kernel-rules check only when the viewer asks
+        options = {'deep': True} if deep else {}  # the full (password-protected) kernel-rules check only on the viewer's own click
         self.run(lambda: self.firewall_check(port=port, external_requests=ext, language=lang, **options), done, failed)
 
     def fix_firewall(self):

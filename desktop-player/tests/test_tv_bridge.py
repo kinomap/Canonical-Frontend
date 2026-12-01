@@ -1780,10 +1780,11 @@ def test_the_check_button_runs_the_full_check_but_the_automatic_one_stays_quiet(
     w = _signed_in_bridge_on(window)
     seen = []
     w.tv.firewall_check = lambda **kw: seen.append(kw) or firewall_module.FirewallStatus(state='prompt', title='t', detail='d')
-    w.tv.refresh_firewall(force=True)
-    w.tv.refresh_firewall(force=True)
-    assert all(kw.get('deep') is True for kw in seen) and seen
+    w.tv.fw_check_button.click()  # the viewer's own click: the only way to the full check
+    assert seen and all(kw.get('deep') is True for kw in seen)
     seen.clear()
+    w.tv.refresh_firewall(force=True)  # re-check after a fix or a language switch: never a password prompt
+    w.tv.retranslate('en')
     w.tv.fw_info = None
     w.tv.refresh_firewall()
-    assert seen and 'deep' not in seen[0]  # no unexpected password prompt when the bridge is switched on
+    assert len(seen) >= 2 and all('deep' not in kw for kw in seen)
