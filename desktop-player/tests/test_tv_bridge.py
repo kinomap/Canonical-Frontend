@@ -1825,3 +1825,66 @@ def test_player_controls_fade_together_and_the_timeline_can_be_scrubbed():
     assert "t.id === 'lite-progress'" in source and 'lite-progress-cursor' in html
     assert 'padding: 12px 0' in css and 'is-hidden' in html[html.index('lite-progress-cursor'):html.index('lite-progress-cursor') + 80]
     assert 'SCRUB_STEPS = [10, 30, 60, 180, 300]' in source
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_series_card_picks_season_and_episode_and_plays_the_chosen_one(tmp_path):
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    block = source[source.index('var EP_WINDOW = 7;'):source.index('function renderEpisodePickers()')]
+    script = tmp_path / 'series.js'
+    script.write_text('''"use strict";
+var det = { card: { play: { kind: 'tv', id: '1' } }, episodes: [], epStart: -1 };
+var renders = [];
+function renderWatchCard(id) { renders.push(id); }
+''' + block + '''
+var out = {};
+// torrent view: 2 seasons, season 1 has 9 episodes; unplayable and malformed rows are dropped
+var list = [];
+for (var e = 1; e <= 9; e++) list.push({ season: 1, episode: e });
+list.push({ season: 2, episode: 1 }, { season: 2, episode: 2 }, { season: 'x', episode: 1 }, null, { season: 3, episode: 1, is_playable: false });
+setEpisodes(normalizeEpisodes(list));
+out.count = det.episodes.length;
+out.first = episodeLabel(det.card.play.pick);
+out.seasons = seasonNumbers();
+selectEpisode(1, 4);
+out.pick = det.card.play.pick.episode + '/' + renders[renders.length - 1];
+out.next = nextEpisodeOf(det.card).episode;
+selectEpisode(1, 9);
+out.crossSeason = nextEpisodeOf(det.card).season + 'x' + nextEpisodeOf(det.card).episode;
+pageEpisodes(1);
+out.page = det.epStart;
+pageEpisodes(-1);
+out.pageBack = det.epStart;
+selectSeason(2);
+out.season2 = det.card.play.pick.season + 'x' + det.card.play.pick.episode;
+selectEpisode(2, 2);
+out.end = nextEpisodeOf(det.card);
+// a previously chosen episode survives a reload of the same card
+det.card.play.pick = { season: 1, episode: 5 };
+setEpisodes(normalizeEpisodes(list));
+out.kept = det.card.play.pick.episode;
+// Telegram series detail: ids come along
+var tg = episodesFromSeriesDetail({ seasons: [{ season_number: 1, episodes: [{ id: 'a', episode_number: 1 }, { id: 'b', episode_number: 2, is_playable: false }] }] });
+out.tg = tg.length + ':' + tg[0].id;
+out.notSeries = isSeriesCard({ play: { kind: 'movie' } });
+console.log(JSON.stringify(out));
+''', encoding='utf-8')
+    result = subprocess.run([shutil.which('node'), str(script)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout.strip().splitlines()[-1])
+    assert out['count'] == 11 and out['first'] == 'S1 \u00b7 \u0421\u0435\u0440\u0438\u044f 1' and out['seasons'] == [1, 2]
+    assert out['pick'] == '4/e:1:4' and out['next'] == 5
+    assert out['crossSeason'] == '2x1' and out['season2'] == '2x1'
+    assert out['end'] is None and out['page'] == 7 and out['pageBack'] == 0 and out['kept'] == 5
+    assert out['tg'] == '1:a' and out['notSeries'] is False
+
+
+def test_series_pick_is_what_the_stream_is_resolved_from():
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    resolve = source[source.index('function resolveStream('):source.index('function endSession(')]
+    assert 'play.pick' in resolve and 'view.episodes[pi].season === play.pick.season' in resolve
+    assert 'play.pick.id' in resolve and 'episodesFromSeriesDetail(detail)' in resolve
+    html = (ASSETS / 'index.html').read_text(encoding='utf-8')
+    assert 'lite-season-pills' in html and 'lite-episode-pills' in html
+    ended = source[source.index('function onPlaybackEnded('):source.index('function introEnabledForCard(')]
+    assert 'nextEpisodeOf(player.card)' in ended and 'det.card.play.pick = upcoming' in ended

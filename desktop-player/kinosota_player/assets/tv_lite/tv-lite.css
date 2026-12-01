@@ -1350,3 +1350,8 @@ body.lite-native-plane .lite-video {
 .lite-player-bar {
     height: 138px;
 }
+
+.lite-details-selected .is-episode {
+    color: #ffce21;
+    font-weight: bold;
+}

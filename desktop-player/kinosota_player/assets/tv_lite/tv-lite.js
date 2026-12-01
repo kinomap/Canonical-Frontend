@@ -1621,6 +1621,7 @@
         { code: 'en', api: 'en', flag: '🇬🇧', label: 'EN', name: 'английский' }
     ];
     var det = {
+        episodes: [], epStart: -1,
         card: null, token: 0, tmdb: null, tmdbKind: null, info: null, view: null, sources: [],
         selected: null, quality: null, lang: null, saved: false, busy: false,
         rows: [], row: 1, col: 0,
@@ -1763,8 +1764,159 @@
         return byQuality;
     }
 
+    /* ── Series: season / episode choice (as on the site). The chosen episode lives on card.play.pick. ── */
+    var EP_WINDOW = 7;
+
+    function isSeriesCard(card) {
+        return !!(card && card.play && (card.play.kind === 'tv' || card.play.kind === 'series'));
+    }
+
+    function normalizeEpisodes(list) {
+        var out = [];
+        for (var i = 0; list && i < list.length; i++) {
+            var e = list[i];
+            if (!e || e.is_playable === false) continue;
+            var season = e.season !== undefined ? e.season : e.season_number;
+            var number = e.episode !== undefined ? e.episode : e.episode_number;
+            if (typeof season !== 'number' || typeof number !== 'number') continue;
+            out.push({ season: season, episode: number, id: e.id || null });
+        }
+        out.sort(function (a, b) { return a.season - b.season || a.episode - b.episode; });
+        return out;
+    }
+
+    function episodesFromSeriesDetail(detail) {
+        var flat = [];
+        var seasons = detail && detail.seasons ? detail.seasons : [];
+        for (var i = 0; i < seasons.length; i++) {
+            var eps = seasons[i].episodes || [];
+            for (var j = 0; j < eps.length; j++) {
+                var e = eps[j];
+                flat.push({ season: seasons[i].season_number, episode: e.episode_number, id: e.id, is_playable: e.is_playable });
+            }
+        }
+        return normalizeEpisodes(flat);
+    }
+
+    function seasonNumbers() {
+        var seen = {};
+        var out = [];
+        for (var i = 0; i < det.episodes.length; i++) {
+            if (!seen[det.episodes[i].season]) { seen[det.episodes[i].season] = true; out.push(det.episodes[i].season); }
+        }
+        return out;
+    }
+
+    function episodesOfSeason(season) {
+        var out = [];
+        for (var i = 0; i < det.episodes.length; i++) if (det.episodes[i].season === season) out.push(det.episodes[i]);
+        return out;
+    }
+
+    function pickedEpisode() {
+        var pick = det.card && det.card.play ? det.card.play.pick : null;
+        if (!pick) return null;
+        for (var i = 0; i < det.episodes.length; i++) {
+            if (det.episodes[i].season === pick.season && det.episodes[i].episode === pick.episode) return det.episodes[i];
+        }
+        return null;
+    }
+
+    function setEpisodes(list) {
+        det.episodes = list || [];
+        if (!det.episodes.length) return;
+        var current = pickedEpisode();
+        if (!current) current = det.episodes[0];
+        det.card.play.pick = current;
+        det.epStart = -1;
+    }
+
+    function episodeLabel(ep) { return 'S' + ep.season + ' · Серия ' + ep.episode; }
+
+    function selectSeason(season) {
+        var list = episodesOfSeason(season);
+        if (!list.length) return;
+        det.card.play.pick = list[0];
+        det.epStart = -1;
+        renderWatchCard('s:' + season);
+    }
+
+    function selectEpisode(season, episode) {
+        var list = episodesOfSeason(season);
+        for (var i = 0; i < list.length; i++) {
+            if (list[i].episode === episode) { det.card.play.pick = list[i]; break; }
+        }
+        renderWatchCard('e:' + season + ':' + episode);
+    }
+
+    function pageEpisodes(delta) {
+        var pick = pickedEpisode();
+        var list = pick ? episodesOfSeason(pick.season) : [];
+        var start = (det.epStart >= 0 ? det.epStart : 0) + delta * EP_WINDOW;
+        det.epStart = Math.max(0, Math.min(Math.max(0, list.length - 1), start));
+        renderWatchCard(delta < 0 ? 'ep:prev' : 'ep:next');
+    }
+
+    /* Next episode of the same season, else the first of the next season; null at the end. */
+    function nextEpisodeOf(card) {
+        if (!card || !card.play || !card.play.pick || !det.episodes.length || det.card !== card) return null;
+        for (var i = 0; i < det.episodes.length; i++) {
+            var e = det.episodes[i];
+            if (e.season === card.play.pick.season && e.episode === card.play.pick.episode) return det.episodes[i + 1] || null;
+        }
+        return null;
+    }
+
+    function renderEpisodePickers() {
+        var seasonWrap = $('lite-season-pills');
+        var epWrap = $('lite-episode-pills');
+        seasonWrap.innerHTML = '';
+        epWrap.innerHTML = '';
+        var seasonNodes = [];
+        var epNodes = [];
+        var pick = pickedEpisode();
+        if (!isSeriesCard(det.card) || !det.episodes.length || !pick) {
+            hide($('lite-season-row'));
+            hide($('lite-episode-row'));
+            return { seasons: seasonNodes, episodes: epNodes };
+        }
+        var seasons = seasonNumbers();
+        for (var i = 0; i < seasons.length; i++) {
+            var sNode = pillNode('Сезон ' + seasons[i], seasons[i] === pick.season, false);
+            seasonWrap.appendChild(sNode);
+            seasonNodes.push({ node: sNode, id: 's:' + seasons[i] });
+        }
+        var list = episodesOfSeason(pick.season);
+        var start = det.epStart;
+        if (start < 0) {
+            var at = 0;
+            for (var k = 0; k < list.length; k++) if (list[k].episode === pick.episode) at = k;
+            start = Math.floor(at / EP_WINDOW) * EP_WINDOW;
+        }
+        det.epStart = start;
+        if (start > 0) {
+            var prev = pillNode('‹', false, false);
+            epWrap.appendChild(prev);
+            epNodes.push({ node: prev, id: 'ep:prev' });
+        }
+        for (var m = start; m < Math.min(list.length, start + EP_WINDOW); m++) {
+            var eNode = pillNode(String(list[m].episode), list[m].episode === pick.episode, false);
+            epWrap.appendChild(eNode);
+            epNodes.push({ node: eNode, id: 'e:' + list[m].season + ':' + list[m].episode });
+        }
+        if (start + EP_WINDOW < list.length) {
+            var next = pillNode('›', false, false);
+            epWrap.appendChild(next);
+            epNodes.push({ node: next, id: 'ep:next' });
+        }
+        show($('lite-season-row'));
+        show($('lite-episode-row'));
+        return { seasons: seasonNodes, episodes: epNodes };
+    }
+
     function applySources(view) {
         det.view = view || null;
+        if (det.card && det.card.play && det.card.play.kind === 'tv') setEpisodes(normalizeEpisodes(view && view.episodes));
         det.sources = [];
         var list = view && view.sources ? view.sources : [];
         for (var i = 0; i < list.length; i++) {
@@ -1862,6 +2014,8 @@
 
         var line = $('lite-details-selected');
         line.innerHTML = '';
+        var chosen = isSeriesCard(card) ? pickedEpisode() : null;
+        if (chosen) line.appendChild(el('span', 'is-episode', '▶ ' + episodeLabel(chosen) + '   '));
         var ready = $('lite-details-ready');
         removeClass(ready, 'is-ok');
         if (torrent) {
@@ -1931,12 +2085,15 @@
             hide($('lite-lang-row'));
         }
 
+        var pickers = renderEpisodePickers();
         var rows = [[{ node: $('lite-act-back'), id: 'back' }]];
         var actions = [{ node: $('lite-act-play'), id: 'play' }];
         if (hdAlt) actions.push({ node: hd, id: 'hd' });
         if (det.tmdb) actions.push({ node: fav, id: 'fav' });
         if (torrent && det.tmdbKind) actions.push({ node: rebuild, id: 'rebuild' });
         rows.push(actions);
+        if (pickers.seasons.length) rows.push(pickers.seasons);
+        if (pickers.episodes.length) rows.push(pickers.episodes);
         if (qNodes.length) rows.push(qNodes);
         if (lNodes.length) rows.push(lNodes);
         det.rows = rows;
@@ -2038,6 +2195,8 @@
         det.busy = false;
         det.sourceRes = '';
         det.hdAlt = null;
+        det.episodes = [];
+        det.epStart = -1;
         det.row = 1;
         det.col = 0;
         renderDetails();
@@ -2057,6 +2216,8 @@
             api.seriesDetail(card.play.id).then(function (res) {
                 if (token !== det.token || !res) return;
                 mergeInfo({ overview: res.overview || '', backdrop: tmdbSize(res.backdrop_url, 'w1280'), genres: genreNamesOf(res.genres), seasons: res.seasons ? res.seasons.length : 0 });
+                setEpisodes(episodesFromSeriesDetail(res));
+                renderWatchCard();
             })['catch'](function () {});
         } else {
             api.movieDetail(card.play.id).then(function (res) {
@@ -2169,6 +2330,10 @@
         else if (id === 'fav') toggleFavorite();
         else if (id === 'rebuild') rebuildSelected();
         else if (id === 'audio') cycleAudio();
+        else if (id === 'ep:prev') pageEpisodes(-1);
+        else if (id === 'ep:next') pageEpisodes(1);
+        else if (id.indexOf('s:') === 0) selectSeason(Number(id.slice(2)));
+        else if (id.indexOf('e:') === 0) { var parts = id.split(':'); selectEpisode(Number(parts[1]), Number(parts[2])); }
         else if (id.indexOf('q:') === 0) selectQuality(id.slice(2));
         else if (id.indexOf('l:') === 0) selectLang(id.slice(2));
     }
@@ -2933,6 +3098,11 @@
             if (play.kind === 'tv') {
                 return api.torrentSources('tv', play.id).then(function (view) {
                     var episode = view && view.episodes && view.episodes.length ? view.episodes[0] : null;
+                    if (play.pick) {
+                        for (var pi = 0; view && view.episodes && pi < view.episodes.length; pi++) {
+                            if (view.episodes[pi].season === play.pick.season && view.episodes[pi].episode === play.pick.episode) episode = view.episodes[pi];
+                        }
+                    }
                     if (!episode) throw noStream();
                     return api.torrentTicket({ kind: 'tv', tmdb_id: tmdbId, season: episode.season, episode: episode.episode }).then(function (ticket) {
                         return { url: ticket && ticket.stream_url, adEpisode: episode };
@@ -2946,6 +3116,10 @@
         if (play.kind === 'series') {
             return api.seriesDetail(play.id).then(function (detail) {
                 var episode = firstSeriesEpisode(detail);
+                if (play.pick && play.pick.id) {
+                    var all = episodesFromSeriesDetail(detail);
+                    for (var ai = 0; ai < all.length; ai++) if (all[ai].id === play.pick.id) episode = all[ai];
+                }
                 if (!episode) throw noStream();
                 return api.startSeriesPlayback(episode.id).then(function (res) {
                     return { url: res && res.media_url, adEpisode: episode };
@@ -4730,7 +4904,16 @@
             advanceFromCommercial('ended');
             return;
         }
+        var upcoming = nextEpisodeOf(player.card);
         closePlayer();
+        if (upcoming) {
+            /* The next episode is already chosen in the card: one press of «Смотреть» continues the series. */
+            det.card.play.pick = upcoming;
+            det.epStart = -1;
+            renderWatchCard('play');
+            toast('Следующая серия: ' + episodeLabel(upcoming) + ' — нажмите «Смотреть»');
+            return;
+        }
         toast('Просмотр завершён');
     }
 
