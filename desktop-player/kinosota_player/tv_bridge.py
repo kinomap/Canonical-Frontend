@@ -21,6 +21,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 import httpx
 import hmac
 from . import __version__
+from .tv_buffer import DiagLog, MediaBuffer, WARM_LIMITS
 
 DEFAULT_PORT = 18470
 # One short host for every TV (Media Station X adds /msx/start.json itself); the Launcher there serves the code screen.
@@ -170,6 +171,7 @@ class MediaRegistry:
         self.limit = limit
         self.by_id = OrderedDict()
         self.by_url = {}
+        self.local = {}   # opaque id -> (Path, content type): files that already live on this PC (the cached intro)
         self.lock = threading.Lock()
 
     def register(self, url):
@@ -196,10 +198,26 @@ class MediaRegistry:
                 self.by_id.move_to_end(media_id)
             return url
 
+    def register_local(self, path, content_type='video/mp4'):
+        with self.lock:
+            for media_id, (known, _kind) in self.local.items():
+                if known == path:
+                    return media_id
+            if len(self.local) >= 8:
+                self.local.pop(next(iter(self.local)))
+            media_id = secrets.token_urlsafe(12)
+            self.local[media_id] = (path, content_type)
+            return media_id
+
+    def lookup_local(self, media_id):
+        with self.lock:
+            return self.local.get(media_id)
+
     def clear(self):
         with self.lock:
             self.by_id.clear()
             self.by_url.clear()
+            self.local.clear()
 
     def __len__(self):
         return len(self.by_id)
@@ -227,8 +245,11 @@ class _Server(ThreadingHTTPServer):
 class TvBridge:
     """Owns the HTTP server, the key, the media registry and the activity counters."""
 
-    def __init__(self, api, store=None, transport=None, resolver=None, clock=time.monotonic):
+    def __init__(self, api, store=None, transport=None, resolver=None, clock=time.monotonic, intro=None):
         self.api = api
+        self.intro = intro   # IntroSource: the already cached intro is served from this PC
+        self.buffer = MediaBuffer(self)
+        self.diag = DiagLog()
         self._lock_pin = threading.Lock()
         self._pin = ''
         self._pin_used = False
@@ -378,11 +399,34 @@ class TvBridge:
                 pass
 
     def drop_streams(self):
-        """Cancel every running media transfer (sign-out, key reset, stop)."""
+        """Cancel every running media transfer and free the RAM pre-fetch (sign-out, key reset, stop)."""
+        self.buffer.clear()
         with self._lock:
             streams = list(self._streams)
         for response in streams:
             self._close_stream(response, abort=True)
+
+    def localize_intro(self, parsed, data):
+        """Answer of ``cinema/intro`` with the clip served from this PC when the player already cached it."""
+        if self.intro is None or not isinstance(parsed, dict) or not isinstance(data, dict) or not data.get('video_url'):
+            return data
+        try:
+            from . import intro_source
+            if parsed.get('is_custom') is True:
+                version = parsed.get('version')
+                if not isinstance(version, str) or not intro_source.VERSION.match(version):
+                    return data
+                video = self.intro.files(version)['video']
+            else:
+                video = intro_source.BUNDLED_VIDEO
+            if not video.is_file() or video.stat().st_size <= 0:
+                return data
+            media_id = self.registry.register_local(video)
+        except Exception:
+            return data
+        data = dict(data)
+        data['video_url'] = '/tv/%s/media/%s' % (self.key, media_id)
+        return data
 
     def touch_playback(self):
         with self._lock:
@@ -736,7 +780,46 @@ def _make_handler(bridge):
             self._send(200, body, ASSET_TYPES[name], cors=True)
 
         # ----- API proxy -----
+        def _bridge_api(self, path, query):
+            """Warm-up and diagnostics endpoints of the bridge itself (nothing is sent to the server)."""
+            tv_token = (self.headers.get('X-TV-Token') or '').strip()
+            if not TV_TOKEN_RE.match(tv_token):
+                return self._send(403, {'detail': dict(PAIRING_REQUIRED)}, cors=True)
+            if path == 'bridge/warm/status' and self.command == 'GET':
+                media_id = dict(parse_qsl(query)).get('media_id', '')
+                return self._send(200, bridge.buffer.status(media_id), cors=True)
+            if path == 'bridge/diag' and self.command == 'GET':
+                return self._send(200, {'events': bridge.diag.events()}, cors=True)
+            if self.command != 'POST':
+                return self._send(405, {'detail': 'method'}, cors=True)
+            raw = self._body()
+            try:
+                data = json.loads(raw.decode('utf-8')) if raw else {}
+            except ValueError:
+                data = {}
+            data = data if isinstance(data, dict) else {}
+            if path == 'bridge/warm':
+                items = data.get('items') if isinstance(data.get('items'), list) else [data]
+                started = []
+                for item in items[:4]:
+                    if isinstance(item, dict) and item.get('role') in WARM_LIMITS:
+                        entry = bridge.buffer.start(str(item.get('media_id') or ''), item['role'])
+                        started.append({'role': item['role'], 'accepted': entry is not None})
+                return self._send(200, {'items': started}, cors=True)
+            if path == 'bridge/warm/clear':
+                role = data.get('role')
+                bridge.buffer.clear(role if role in WARM_LIMITS else None)
+                return self._send(200, {'ok': True}, cors=True)
+            if path == 'bridge/diag':
+                return self._send(200, {'added': bridge.diag.add(data.get('events'))}, cors=True)
+            if path == 'bridge/diag/clear':
+                bridge.diag.clear()
+                return self._send(200, {'ok': True}, cors=True)
+            return self._not_found()
+
         def _api(self, raw_path, query):
+            if raw_path.split('?')[0].strip('/').startswith('bridge/') and '..' not in raw_path and '%' not in raw_path:
+                return self._bridge_api(raw_path.split('?')[0].strip('/'), query)
             cleaned = _clean_api_path(raw_path + ('?' + query if query else ''))
             if cleaned is None:
                 return self._not_found()
@@ -809,7 +892,10 @@ def _make_handler(bridge):
             kind = reply.headers.get('content-type', '')
             if 'json' in kind.lower():
                 try:
-                    data = rewrite_payload(json.loads(content.decode('utf-8')), bridge)
+                    parsed = json.loads(content.decode('utf-8'))
+                    data = rewrite_payload(parsed, bridge)
+                    if path == 'cinema/intro' and self.command == 'GET':
+                        data = bridge.localize_intro(parsed, data)
                 except ValueError:
                     return self._send(502, {'detail': 'bad upstream answer'}, cors=True)
                 return self._send(reply.status_code, data, cors=True)
@@ -877,9 +963,127 @@ def _make_handler(bridge):
             return json.dumps(data).encode('utf-8')
 
         # ----- media pipe -----
+        def _serve_local(self, path, content_type):
+            try:
+                size = path.stat().st_size
+            except OSError:
+                return self._not_found()
+            wanted = (self.headers.get('Range') or '').strip()
+            start, end, status = 0, size - 1, 200
+            if wanted:
+                match = re.match(r'^bytes=(\d*)-(\d*)$', wanted)
+                if not match or (not match.group(1) and not match.group(2)):
+                    return self._send(416, b'', 'text/plain; charset=utf-8', {'Content-Range': 'bytes */%d' % size})
+                if match.group(1):
+                    start = int(match.group(1))
+                    end = min(int(match.group(2)), size - 1) if match.group(2) else size - 1
+                else:
+                    start = max(0, size - int(match.group(2)))
+                if start >= size or end < start:
+                    return self._send(416, b'', 'text/plain; charset=utf-8', {'Content-Range': 'bytes */%d' % size})
+                status = 206
+            self.send_response(status)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(end - start + 1))
+            self.send_header('Accept-Ranges', 'bytes')
+            if status == 206:
+                self.send_header('Content-Range', 'bytes %d-%d/%d' % (start, end, size))
+            for name, value in self._msx_headers().items():
+                self.send_header(name, value)
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            if self.command == 'HEAD':
+                return
+            bridge.touch_playback()
+            try:
+                with path.open('rb') as handle:
+                    handle.seek(start)
+                    left = end - start + 1
+                    while left > 0:
+                        chunk = handle.read(min(CHUNK, left))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        left -= len(chunk)
+                    self.wfile.flush()
+                    if left > 0:
+                        self.close_connection = True
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+                self.close_connection = True
+
+        def _serve_warm(self, entry, url, plan):
+            """The head of the file from RAM, the rest straight from the node. False: not usable, the caller proxies."""
+            status, start, end = plan
+            if status == 416:
+                self._send(416, b'', 'text/plain; charset=utf-8', {'Content-Range': 'bytes */%d' % entry.total})
+                return True
+            if not MediaBuffer.wait_for(entry, start):
+                return False
+            length = end - start + 1
+            self.send_response(status)
+            self.send_header('Content-Type', entry.content_type)
+            self.send_header('Content-Length', str(length))
+            self.send_header('Accept-Ranges', 'bytes')
+            if status == 206:
+                self.send_header('Content-Range', 'bytes %d-%d/%d' % (start, end, entry.total))
+            if entry.etag:
+                self.send_header('ETag', entry.etag)
+            if entry.last_modified:
+                self.send_header('Last-Modified', entry.last_modified)
+            for name, value in self._msx_headers().items():
+                self.send_header(name, value)
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            bridge.touch_playback()
+            position = start
+            try:
+                while position <= end and position < entry.target:
+                    if not MediaBuffer.wait_for(entry, position):
+                        break
+                    chunk = MediaBuffer.read(entry, position, min(CHUNK, end - position + 1, entry.target - position))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    position += len(chunk)
+                if position <= end:
+                    position = self._serve_tail(url, position, end, entry.total, position)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError, httpx.HTTPError, httpx.StreamError):
+                self.close_connection = True
+                return True
+            if position <= end:
+                self.close_connection = True   # the promised length was not delivered: never reuse this socket
+            return True
+
+        def _serve_tail(self, url, position, end, total, current):
+            http = bridge._http
+            if http is None:
+                return current
+            last = '' if end >= total - 1 else str(end)
+            request = http.build_request('GET', url, headers={'Accept-Encoding': 'identity', 'Range': 'bytes=%d-%s' % (position, last)})
+            response = http.send(request, stream=True)
+            bridge._open_stream(response, sock=self.connection)
+            try:
+                if response.status_code != 206:
+                    return current
+                for chunk in _body_chunks(response):
+                    self.wfile.write(chunk)
+                    current += len(chunk)
+                return current
+            finally:
+                bridge._close_stream(response)
+
         def _media(self, media_id):
+            local = bridge.registry.lookup_local(media_id) if re.fullmatch(r'[A-Za-z0-9_\-]{8,40}', media_id) else None
+            if local is not None:
+                return self._serve_local(local[0], local[1])
             url = bridge.registry.lookup(media_id) if re.fullmatch(r'[A-Za-z0-9_\-]{8,40}', media_id) else None
             http = bridge._http
+            warm = bridge.buffer.get(media_id) if url and self.command == 'GET' and not self.headers.get('If-Range') else None
+            if warm is not None:
+                plan = MediaBuffer.plan(warm, self.headers.get('Range'))
+                if plan is not None and self._serve_warm(warm, url, plan):
+                    return
             if not url or http is None:
                 return self._not_found()
             headers = {'Accept-Encoding': 'identity'}

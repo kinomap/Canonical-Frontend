@@ -29,7 +29,7 @@ from .cinema import CinemaEngine, CinemaRecovery, create_surface, retire_surface
 from .fallback import FallbackResult, play_with_fallback_prestart
 from .ads import fetch_preroll, report as report_ad
 from .browser import open_url
-from .intro_source import target_for
+from .intro_source import target_for, shared as shared_intro
 from .suggest import SuggestPopup
 from .tv_bridge import TvBridge
 from .tv_section import TvSection
@@ -166,7 +166,7 @@ class Window(QMainWindow):
         self.series=SeriesPage(self.api,lambda *job:self.work(*job),self.show_error,self.language,self.title_language)
         self.series.playRequested.connect(self.play_episode);self.series.backdropChanged.connect(self.show_series_art);self.pages.addWidget(self.series)
         # 0.3.0: «ТВ» page (index 4): the local LAN HTTP bridge (off until the viewer turns it on), tray and sleep lock.
-        self.tv_bridge=TvBridge(self.api,self.preferences);self.sleep=SleepInhibitor();self._quitting=False;self.tray=None;self._tray_told=False;self._in_tray=False
+        self.tv_bridge=TvBridge(self.api,self.preferences,intro=shared_intro());self.sleep=SleepInhibitor();self._quitting=False;self.tray=None;self._tray_told=False;self._in_tray=False
         self.tv=TvSection(self.tv_bridge,self.language,run=lambda fn,done=None,fail=None:self.work(fn,done,fail or (lambda error:None)),auth_failed=self.show_error);self.tv.bridgeToggled.connect(self.on_tv_bridge_toggled);self.pages.addWidget(self.tv)
     def page_changed(self,index):
         if index!=2:self.torrents.poll.stop()  # Detail progress polling only while it is on screen.

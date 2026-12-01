@@ -1972,3 +1972,135 @@ resolveStream(opened.play).then(function (r) {
     assert out['afterEnd'] == '2x4' and '2' in out['toast']
     assert out['fallback'] == ['src-9', None] and out['closedOk'] is True
     assert out['tgStarted'] == 'b'
+
+
+# ---------------- RAM pre-fetch (Orsay seamless prestart) ----------------
+def wait_warm(bridge, media_id, key, field='ready', limit=5.0):
+    end = time.time() + limit
+    while time.time() < end:
+        status, _h, body = call(bridge, 'GET', '/tv/%s/api/v1/bridge/warm/status?media_id=%s' % (key, media_id), headers=TV)
+        data = json.loads(body)
+        if data.get(field) or data.get('error') and data.get('done'):
+            return data
+        time.sleep(0.02)
+    return data
+
+
+def test_warm_buffer_serves_the_head_from_ram_and_the_rest_from_the_node(rig, monkeypatch):
+    from kinosota_player import tv_buffer
+    monkeypatch.setitem(tv_buffer.WARM_LIMITS, 'film', 64 * 1024)
+    monkeypatch.setattr(tv_buffer, 'WARM_READY_BYTES', 32 * 1024)
+    bridge, up = rig('tok')
+    seen = []
+    film_upstream(up, seen)
+    bridge.start()
+    k = bridge.key
+    media_id = bridge.registry.register(NODE + '/stream/film?token=SIGNED')
+    path = '/tv/%s/media/%s' % (k, media_id)
+    assert call(bridge, 'POST', '/tv/%s/api/v1/bridge/warm' % k, body={'items': [{'media_id': media_id, 'role': 'film'}]}, headers=TV)[0] == 200
+    state = wait_warm(bridge, media_id, k, 'done')
+    assert state['bytes'] == 64 * 1024 and state['total'] == len(FILM) and state['done'] is True and state['error'] is None
+    assert state['ready'] is True and 'http' not in json.dumps(state) and 'SIGNED' not in json.dumps(state)
+    warm_requests = len(seen)
+    assert seen[0].headers['range'] == 'bytes=0-%d' % (64 * 1024 - 1)
+    # inside the warmed head: nothing is asked from the node again
+    status, headers, body = call(bridge, 'GET', path, headers={'Range': 'bytes=1000-1999'})
+    assert status == 206 and body == FILM[1000:2000] and headers['content-range'] == 'bytes 1000-1999/%d' % len(FILM)
+    assert len(seen) == warm_requests
+    # whole file: head from RAM, the rest continues from the node right after the head
+    status, headers, body = call(bridge, 'GET', path)
+    assert status == 200 and body == FILM and int(headers['content-length']) == len(FILM)
+    assert len(seen) == warm_requests + 1 and seen[-1].headers['range'] == 'bytes=%d-' % (64 * 1024)
+    # a range that crosses the end of the head, a seek far beyond it and a tail range
+    status, headers, body = call(bridge, 'GET', path, headers={'Range': 'bytes=65000-70000'})
+    assert status == 206 and body == FILM[65000:70001] and headers['content-range'] == 'bytes 65000-70000/%d' % len(FILM)
+    status, _h, body = call(bridge, 'GET', path, headers={'Range': 'bytes=%d-' % (len(FILM) - 100)})
+    assert status == 206 and body == FILM[-100:]
+    assert call(bridge, 'GET', path, headers={'Range': 'bytes=%d-' % (len(FILM) + 5)})[0] == 416
+    # RAM goes back with the connections
+    assert bridge.buffer.held_bytes == 64 * 1024
+    bridge.drop_streams()
+    assert bridge.buffer.held_bytes == 0 and bridge.buffer.get(media_id) is None
+    assert call(bridge, 'GET', path, headers={'Range': 'bytes=0-9'})[2] == FILM[:10]  # plain proxy again
+
+
+def test_warm_refuses_foreign_ids_roles_and_unpaired_tvs_and_stop_frees_ram(rig):
+    bridge, up = rig('tok')
+    film_upstream(up)
+    bridge.start()
+    k = bridge.key
+    good = bridge.registry.register(NODE + '/stream/film')
+    assert call(bridge, 'POST', '/tv/%s/api/v1/bridge/warm' % k, body={'media_id': good, 'role': 'ad'})[0] == 403  # no TV slot token
+    reply = json.loads(call(bridge, 'POST', '/tv/%s/api/v1/bridge/warm' % k, body={'items': [{'media_id': 'not-registered-1', 'role': 'ad'}, {'media_id': good, 'role': 'evil'}, {'media_id': good, 'role': 'ad'}]}, headers=TV)[2])
+    assert reply['items'] == [{'role': 'ad', 'accepted': False}, {'role': 'ad', 'accepted': True}]
+    assert wait_warm(bridge, good, k)['ready'] is True
+    assert bridge.buffer.held_bytes == len(FILM)
+    assert json.loads(call(bridge, 'GET', '/tv/%s/api/v1/bridge/warm/status?media_id=%s' % (k, 'x' * 12), headers=TV)[2])['error'] == 'not_warming'
+    call(bridge, 'POST', '/tv/%s/api/v1/bridge/warm/clear' % k, body={'role': 'ad'}, headers=TV)
+    assert bridge.buffer.held_bytes == 0
+    call(bridge, 'POST', '/tv/%s/api/v1/bridge/warm' % k, body={'media_id': good, 'role': 'film'}, headers=TV)
+    wait_warm(bridge, good, k)
+    bridge.stop()
+    assert bridge.buffer.held_bytes == 0
+
+
+def test_warm_reports_node_errors_and_retries_a_cold_node(rig, monkeypatch):
+    from kinosota_player import tv_buffer
+    monkeypatch.setattr(tv_buffer, 'WARM_RETRY_DELAY', 0.01)
+    bridge, up = rig('tok')
+    state = {'n': 0}
+
+    def cold(request):
+        state['n'] += 1
+        if state['n'] < 3:
+            return httpx.Response(503)
+        return httpx.Response(206, content=FILM[:100], headers={'content-range': 'bytes 0-99/100', 'content-type': 'video/mp4'})
+    up.routes.append((lambda r: r.url.path == '/cold', cold))
+    up.routes.append((lambda r: r.url.path == '/gone', httpx.Response(404)))
+    bridge.start()
+    k = bridge.key
+    cold_id = bridge.registry.register(NODE + '/cold')
+    gone_id = bridge.registry.register(NODE + '/gone')
+    call(bridge, 'POST', '/tv/%s/api/v1/bridge/warm' % k, body={'items': [{'media_id': cold_id, 'role': 'film'}, {'media_id': gone_id, 'role': 'ad'}]}, headers=TV)
+    assert wait_warm(bridge, cold_id, k)['ready'] is True and state['n'] == 3
+    gone = wait_warm(bridge, gone_id, k, 'done')
+    assert gone['ready'] is False and gone['error'] == 'http_404' and gone['status'] == 404
+
+
+def test_diag_ring_keeps_event_timings_without_urls(rig):
+    bridge, up = rig('tok')
+    bridge.start()
+    k = bridge.key
+    events = [{'t': 0, 'e': 'click_play'}, {'t': 1520, 'e': 'intro_ev7_frame', 'd': 'ok https://tg-node-1.scenrix.com/s?token=SECRET'}, {'t': 'x', 'e': 'bad'}, {'t': 5, 'e': 'Bad Name'}, 'junk']
+    assert call(bridge, 'POST', '/tv/%s/api/v1/bridge/diag' % k, body={'events': events})[0] == 403
+    assert json.loads(call(bridge, 'POST', '/tv/%s/api/v1/bridge/diag' % k, body={'events': events}, headers=TV)[2]) == {'added': 2}
+    out = json.loads(call(bridge, 'GET', '/tv/%s/api/v1/bridge/diag' % k, headers=TV)[2])['events']
+    assert [e['e'] for e in out] == ['click_play', 'intro_ev7_frame'] and out[1]['t'] == 1520 and 'SECRET' not in json.dumps(out) and '[url]' in out[1]['d']
+
+
+def test_cached_intro_is_served_from_this_pc_with_range(rig, tmp_path):
+    bridge, up = rig('tok')
+    clip = tmp_path / 'v7.mp4'
+    clip.write_bytes(FILM[:5000])
+
+    class Intro:
+        def files(self, version):
+            return {'video': clip}
+    bridge.intro = Intro()
+    bridge.start()
+    k = bridge.key
+    parsed = {'enabled': True, 'is_custom': True, 'version': 'v7', 'video_url': NODE + '/intro.mp4'}
+    data = bridge.localize_intro(parsed, {'enabled': True, 'video_url': '/tv/%s/media/zzz' % k})
+    assert data['video_url'].startswith('/tv/%s/media/' % k) and data['video_url'] != '/tv/%s/media/zzz' % k
+    before = len(up.requests)
+    status, headers, body = call(bridge, 'GET', data['video_url'])
+    assert status == 200 and body == FILM[:5000] and headers['accept-ranges'] == 'bytes'
+    status, headers, body = call(bridge, 'GET', data['video_url'], headers={'Range': 'bytes=100-199'})
+    assert status == 206 and body == FILM[100:200] and headers['content-range'] == 'bytes 100-199/5000'
+    assert call(bridge, 'GET', data['video_url'], headers={'Range': 'bytes=9000-'})[0] == 416
+    assert len(up.requests) == before  # nothing went to the node
+    # not cached yet: the answer stays as the server gave it
+    clip.unlink()
+    assert bridge.localize_intro(parsed, {'video_url': 'x'}) == {'video_url': 'x'}
+    parsed['version'] = '../x'
+    assert bridge.localize_intro(parsed, {'video_url': 'x'}) == {'video_url': 'x'}
