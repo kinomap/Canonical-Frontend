@@ -1859,7 +1859,9 @@
 
     /* Next episode of the same season, else the first of the next season; null at the end. */
     function nextEpisodeOf(card) {
-        if (!card || !card.play || !card.play.pick || !det.episodes.length || det.card !== card) return null;
+        if (!card || !card.play || !card.play.pick || !det.episodes.length || !det.card || !det.card.play) return null;
+        /* The player holds a copy of the card (playSelected), so match the same title rather than the same object. */
+        if (det.card !== card && (det.card.play.id !== card.play.id || det.card.play.src !== card.play.src || det.card.play.kind !== card.play.kind)) return null;
         for (var i = 0; i < det.episodes.length; i++) {
             var e = det.episodes[i];
             if (e.season === card.play.pick.season && e.episode === card.play.pick.episode) return det.episodes[i + 1] || null;
@@ -2315,7 +2317,12 @@
         if (!card) return;
         var copy = {};
         for (var key in card) if (Object.prototype.hasOwnProperty.call(card, key)) copy[key] = card[key];
-        copy.play = { src: card.play.src, kind: card.play.kind, id: card.play.id, sourceId: det.selected && det.selected.source_id ? det.selected.source_id : null };
+        var picked = card.play.pick;
+        copy.play = {
+            src: card.play.src, kind: card.play.kind, id: card.play.id,
+            sourceId: det.selected && det.selected.source_id ? det.selected.source_id : null,
+            pick: picked ? { season: picked.season, episode: picked.episode, id: picked.id || null, size: picked.size || 0 } : null
+        };
         copy.release = det.selected || null;
         copy.sourceRes = isTorrentCard(card) ? '' : det.sourceRes;
         copy.hdAlt = isTorrentCard(card) ? null : det.hdAlt;
@@ -3109,9 +3116,13 @@
                         }
                     }
                     if (!episode) throw noStream();
-                    return api.torrentTicket({ kind: 'tv', tmdb_id: tmdbId, season: episode.season, episode: episode.episode }).then(function (ticket) {
-                        return { url: ticket && ticket.stream_url, adEpisode: episode };
-                    });
+                    var tvChoice = { kind: 'tv', tmdb_id: tmdbId, season: episode.season, episode: episode.episode };
+                    var tvAuto = { kind: 'tv', tmdb_id: tmdbId, season: episode.season, episode: episode.episode };
+                    if (play.sourceId) tvChoice.source_id = play.sourceId;
+                    var tvDone = function (ticket) { return { url: ticket && ticket.stream_url, adEpisode: episode }; };
+                    if (!play.sourceId) return api.torrentTicket(tvChoice).then(tvDone);
+                    /* The chosen release may lack this episode (file_not_found): fall back to the server's automatic pick. */
+                    return api.torrentTicket(tvChoice).then(tvDone, function () { return api.torrentTicket(tvAuto).then(tvDone); });
                 });
             }
             var movieChoice = { kind: 'movie', tmdb_id: tmdbId };
@@ -4913,9 +4924,11 @@
         closePlayer();
         if (upcoming) {
             /* The next episode is already chosen in the card: one press of «Смотреть» continues the series. */
-            det.card.play.pick = upcoming;
-            det.epStart = -1;
-            renderWatchCard('play');
+            if (det.card && det.card.play) {
+                det.card.play.pick = upcoming;
+                det.epStart = -1;
+                renderWatchCard('play');
+            }
             toast('Следующая серия: ' + episodeLabel(upcoming) + ' — нажмите «Смотреть»');
             return;
         }
@@ -4936,6 +4949,7 @@
         if (loadId !== player.loadId) return;
         clearAdTimers();
         clearStall();
+        cancelWarmups();  /* a failed stream must not leave warm-up sockets open on the Orsay pool */
         detachVideo(true);
         player.phase = 'film';
         player.waitingForStream = false;

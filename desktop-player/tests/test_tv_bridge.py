@@ -1899,3 +1899,76 @@ def test_catalogue_card_shows_the_real_file_without_a_quality_or_language_choice
     assert "'✓ Источник: каталог KINOSOTA'" in card and 'formatSize(fileBytes)' in card
     assert "torrent && det.sources.length" in card  # the language / Audio pills exist for torrent releases only
     assert 'det.fileSize' in source
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_playSelected_carries_the_pick_through_resolveStream_and_onPlaybackEnded(tmp_path):
+    """Real chain: season/episode clicks -> playSelected() -> resolveStream(openPlayer card) -> onPlaybackEnded()."""
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    episodes = source[source.index('var EP_WINDOW = 7;'):source.index('function renderEpisodePickers()')]
+    play_selected = source[source.index('function playSelected()'):source.index('function playHdAlternative()')]
+    resolve = source[source.index('function noStream()'):source.index('function endSession(')]
+    ended = source[source.index('function onPlaybackEnded('):source.index('function introEnabledForCard(')]
+    script = tmp_path / 'chain.js'
+    script.write_text('''"use strict";
+var det = { card: null, episodes: [], epStart: -1, selected: null, sourceRes: '', hdAlt: null };
+var player = { card: null, phase: 'film' };
+var tickets = [], started = [], opened = null, toasts = [], renders = [], failSource = false;
+function renderWatchCard(id) { renders.push(id); }
+function isTorrentCard(card) { return card.play.src === 'torrent'; }
+function openPlayer(card) { opened = card; player.card = card; }
+function closePlayer() { player.card = null; }
+function advanceFromCommercial() {}
+function toast(text) { toasts.push(text); }
+var api = {
+    torrentSources: function () { return Promise.resolve({ episodes: [{ season: 1, episode: 1 }, { season: 2, episode: 3 }, { season: 2, episode: 4 }] }); },
+    torrentTicket: function (body) { tickets.push(JSON.parse(JSON.stringify(body))); if (failSource && body.source_id) return Promise.reject(new Error('file_not_found')); return Promise.resolve({ stream_url: 'https://node/x' }); },
+    seriesDetail: function () { return Promise.resolve({ seasons: [{ season_number: 1, episodes: [{ id: 'a', episode_number: 1 }, { id: 'b', episode_number: 2 }] }] }); },
+    startSeriesPlayback: function (id) { started.push(id); return Promise.resolve({ media_url: 'https://node/' + id }); }
+};
+''' + episodes + play_selected + resolve + ended + '''
+var out = {};
+function open(card, list) { det.card = card; det.selected = null; setEpisodes(normalizeEpisodes(list)); }
+var torrentList = [{ season: 1, episode: 1 }, { season: 2, episode: 3 }, { season: 2, episode: 4 }];
+open({ title: 't', play: { src: 'torrent', kind: 'tv', id: '7' } }, torrentList);
+det.selected = { source_id: 'src-9' };
+selectSeason(2); selectEpisode(2, 3);
+playSelected();
+out.copyPick = opened.play.pick.season + 'x' + opened.play.pick.episode;
+out.copySource = opened.play.sourceId;
+resolveStream(opened.play).then(function (r) {
+    out.ticket = tickets[tickets.length - 1];
+    out.adEpisode = r.adEpisode.season + 'x' + r.adEpisode.episode;
+    onPlaybackEnded();
+    out.afterEnd = det.card.play.pick.season + 'x' + det.card.play.pick.episode;
+    out.toast = toasts[toasts.length - 1];
+    // the chosen release lacks the episode: automatic pick without source_id
+    failSource = true; tickets.length = 0;
+    return resolveStream(opened.play);
+}).then(function () {
+    out.fallback = tickets.map(function (t) { return t.source_id || null; });
+    // the card was closed while the film played: the end of the film must not throw
+    var played = opened; player.card = played; det.card = null;
+    onPlaybackEnded();
+    out.closedOk = true;
+    // Telegram series: the chosen episode id is what starts
+    open({ title: 'tg', play: { src: 'telegram', kind: 'series', id: 's1' } }, []);
+    setEpisodes(episodesFromSeriesDetail({ seasons: [{ season_number: 1, episodes: [{ id: 'a', episode_number: 1 }, { id: 'b', episode_number: 2 }] }] }));
+    selectEpisode(1, 2);
+    playSelected();
+    return resolveStream(opened.play);
+}).then(function () {
+    out.tgStarted = started[started.length - 1];
+    onPlaybackEnded();
+    out.tgEnd = det.card.play.pick.episode;
+    console.log(JSON.stringify(out));
+}).catch(function (e) { console.error(e && e.stack || e); process.exit(1); });
+''', encoding='utf-8')
+    result = subprocess.run([shutil.which('node'), str(script)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout.strip().splitlines()[-1])
+    assert out['copyPick'] == '2x3' and out['copySource'] == 'src-9'
+    assert out['ticket'] == {'kind': 'tv', 'tmdb_id': 7, 'season': 2, 'episode': 3, 'source_id': 'src-9'} and out['adEpisode'] == '2x3'
+    assert out['afterEnd'] == '2x4' and '2' in out['toast']
+    assert out['fallback'] == ['src-9', None] and out['closedOk'] is True
+    assert out['tgStarted'] == 'b'
