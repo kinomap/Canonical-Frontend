@@ -18,7 +18,7 @@ async function approve(){
  busy.value=true;error.value=''
  try{await accountApi('/desktop/pairing/approve','POST',{code:code.value});done.value=true}
  // Sign-in to the player is open to every account (Free and PRO): never a subscription error here.
- catch(e:any){error.value=e.code==='PAIRING_EXPIRED_OR_USED'?'Время подтверждения истекло. Повторите вход в приложении.':'Не удалось подтвердить вход. Проверьте соединение и повторите попытку.'}
+ catch(e:any){error.value=e.code==='PAIRING_EXPIRED_OR_USED'?'Время подтверждения истекло. Повторите вход в приложении.':e.code==='TV_DEVICE_LIMIT_REACHED'?'К аккаунту уже привязано 2 телевизора. Отвяжите ненужный в Профиле (Безопасность → Телевизоры) или в KINOSOTA Player и повторите вход.':'Не удалось подтвердить вход. Проверьте соединение и повторите попытку.'}
  finally{busy.value=false}
 }
 </script>
