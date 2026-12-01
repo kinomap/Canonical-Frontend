@@ -186,7 +186,8 @@ def test_packaged_tv_lite_is_served_with_bridge_configuration(rig):
     for name in ('', 'index.html', 'tv-lite.js', 'tv-lite.css', 'kinosota-icon.svg'):
         status, headers, body = call(bridge, 'GET', '/tv/%s/lite/%s' % (k, name))
         assert status == 200 and body, name
-    assert call(bridge, 'GET', '/tv/%s/lite' % k)[0] == 200
+    redirect = call(bridge, 'GET', '/tv/%s/lite?debug=1' % k)  # relative assets need the trailing slash
+    assert redirect[0] == 301 and redirect[1]['location'] == '/tv/%s/lite/?debug=1' % k
     page = call(bridge, 'GET', '/tv/%s/lite/' % k)[2].decode('utf-8')
     assert 'bridge-config.js' in page and 'href="tv-lite.css' in page and 'src="tv-lite.js' in page
     assert '"/assets/' not in page and '"/brand/' not in page and 'favicon.ico' not in page  # nothing depends on the public site
@@ -1000,7 +1001,7 @@ def test_toggle_starts_the_bridge_and_shows_status_the_short_start_parameter_the
     assert w.tv.direct_field.text() == '192.168.1.20:%d' % w.tv_bridge.port and w.tv.direct_copy.isEnabled() and w.tv.new_pin_button.isEnabled()
     posted = [c for c in w.api.calls if c[0] == 'POST' and c[1] == '/desktop/tv-bridge/session'][0][2]
     assert posted == {'lan_ip': '192.168.1.20', 'port': w.tv_bridge.port, 'bridge_id': w.tv_bridge.bridge_id,
-                      'bridge_key': w.tv_bridge.key, 'tls_mode': False, 'new_pin': True}
+                      'bridge_key': w.tv_bridge.key, 'tls_mode': False, 'new_pin': True, 'keepalive': False}
     w.tv.copy_button.click()
     assert qt.clipboard().text() == 'www.kinosota.devs.surf'
     w.tv.direct_copy.click()
@@ -1378,7 +1379,7 @@ def test_bridge_registration_calls_the_server_with_the_player_session(rig):
     bridge.list_tv_devices()
     bridge.revoke_tv_device('3f2a-uuid')
     assert bridge.api.calls == [
-        ('POST', '/desktop/tv-bridge/session', {'lan_ip': '192.168.0.9', 'port': bridge.port, 'bridge_id': bridge.bridge_id, 'bridge_key': bridge.key, 'tls_mode': False, 'new_pin': True}),
+        ('POST', '/desktop/tv-bridge/session', {'lan_ip': '192.168.0.9', 'port': bridge.port, 'bridge_id': bridge.bridge_id, 'bridge_key': bridge.key, 'tls_mode': False, 'new_pin': True, 'keepalive': False}),
         ('DELETE', '/desktop/tv-bridge/session?bridge_id=' + bridge.bridge_id, None),
         ('GET', '/account/tv-devices', None),
         ('DELETE', '/account/tv-devices/3f2a-uuid', None)]
@@ -1568,3 +1569,82 @@ def test_a_used_code_is_replaced_in_the_player_window(window):
     assert w.tv.pin == '555111' and w.tv_bridge._pin == '555111' and not w.tv_bridge.pin_consumed
     w.tv.toggle.setChecked(False)
     assert w.tv_bridge._pin == ''
+
+
+# ---------------- two-phase pairing: health, confirm-claim, resume, session status ----------------
+TICKET = 'T' * 32
+
+
+def test_health_answers_for_the_lan_probe_of_the_launcher_and_needs_the_key(rig):
+    bridge, up = rig('tok')
+    bridge.start()
+    status, headers, body = call(bridge, 'GET', '/tv/%s/health' % bridge.key)
+    assert status == 200 and json.loads(body)['ok'] is True and headers['access-control-allow-origin'] == '*'
+    assert headers['access-control-allow-private-network'] == 'true'
+    assert call(bridge, 'HEAD', '/tv/%s/health' % bridge.key)[0] == 200
+    assert call(bridge, 'GET', '/tv/WRONGKEY0000/health')[0] == 404 and call(bridge, 'POST', '/tv/%s/health' % bridge.key, body={})[0] == 404
+    assert up.requests == []  # a probe never reaches the server
+
+
+def test_confirm_claim_needs_the_player_session_sends_a_clean_body_and_keeps_the_token_for_resume(rig):
+    bridge, up = rig('')
+    up.routes.append((lambda r: True, httpx.Response(200, json={'ok': True, 'tv_token': TV_TOKEN, 'device': {'id': 'x'}})))
+    bridge.start()
+    url = '/tv/%s/api/v1/desktop/tv-bridge/confirm-claim' % bridge.key
+    good = {'pair_ticket': TICKET, 'device_id': 'orsay-device-0001'}
+    assert call(bridge, 'POST', url, body=good)[0] == 401 and up.requests == []  # signed out on the PC
+    bridge.api.token = 'tok'
+    assert call(bridge, 'GET', url)[0] == 404
+    for bad in ({'pair_ticket': 'short', 'device_id': 'orsay-device-0001'}, {'pair_ticket': TICKET, 'device_id': 'bad id!'}, {'pair_ticket': 5}, [1]):
+        assert call(bridge, 'POST', url, body=bad)[0] == 422, bad
+    assert up.requests == []
+    reply = call(bridge, 'POST', url, body=dict(good, evil='x', pin='123456'))
+    assert reply[0] == 200 and json.loads(reply[2])['tv_token'] == TV_TOKEN
+    sent = up.requests[-1]
+    assert str(sent.url) == 'https://watch.scenrix.com/api/v1/desktop/tv-bridge/confirm-claim' and sent.headers['authorization'] == 'Bearer tok'
+    assert json.loads(sent.content) == good  # nothing but the ticket and the device id leaves the PC
+    resume = '/tv/%s/api/v1/desktop/tv-bridge/resume' % bridge.key
+    assert call(bridge, 'POST', resume, body={'device_id': 'orsay-device-0002'})[0] == 404
+    ok = call(bridge, 'POST', resume, body={'device_id': 'orsay-device-0001'})
+    assert ok[0] == 200 and json.loads(ok[2]) == {'tv_token': TV_TOKEN}
+    assert call(bridge, 'POST', resume, body={'device_id': 'orsay-device-0001'})[0] == 404  # once
+
+
+def test_a_refused_confirmation_is_not_remembered_and_resume_stays_closed(rig):
+    bridge, up = rig('tok')
+    up.routes.append((lambda r: True, httpx.Response(409, json={'detail': {'code': 'TV_DEVICE_LIMIT_REACHED', 'message': 'm'}})))
+    bridge.start()
+    reply = call(bridge, 'POST', '/tv/%s/api/v1/desktop/tv-bridge/confirm-claim' % bridge.key, body={'pair_ticket': TICKET, 'device_id': 'orsay-device-0001'})
+    assert reply[0] == 409 and json.loads(reply[2])['detail']['code'] == 'TV_DEVICE_LIMIT_REACHED'
+    assert call(bridge, 'POST', '/tv/%s/api/v1/desktop/tv-bridge/resume' % bridge.key, body={'device_id': 'orsay-device-0001'})[0] == 404
+
+
+def test_confirmed_token_expires_and_the_memory_is_bounded(rig):
+    now = [100.0]
+    bridge, _ = rig('tok')
+    bridge.clock = lambda: now[0]
+    bridge.remember_confirmed('orsay-device-0001', TV_TOKEN)
+    now[0] += bridge_module.CONFIRMED_TTL + 1
+    assert bridge.take_confirmed('orsay-device-0001') == ''
+    for i in range(20):
+        bridge.remember_confirmed('orsay-device-%04d' % i, TV_TOKEN)
+    assert len(bridge._confirmed) <= 8
+
+
+def test_session_calls_carry_keepalive_and_status_asks_for_this_bridge(rig):
+    bridge, _ = rig('tok')
+    calls = []
+
+    class Api:
+        token = 'tok'
+        origin = 'https://watch.scenrix.com'
+
+        def request(self, method, path, body=None):
+            calls.append((method, path, body))
+            return {}
+
+    bridge.api = Api()
+    bridge.register_session('192.168.0.143', keepalive=True)
+    bridge.session_status()
+    assert calls[0][0:2] == ('POST', '/desktop/tv-bridge/session') and calls[0][2]['keepalive'] is True and calls[0][2]['new_pin'] is False
+    assert calls[1] == ('GET', '/desktop/tv-bridge/session/status?bridge_id=' + bridge.bridge_id, None)

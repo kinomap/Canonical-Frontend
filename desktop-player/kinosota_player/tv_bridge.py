@@ -35,6 +35,7 @@ MEDIA_REGISTRY_LIMIT = 2000
 MAX_BODY = 1024 * 1024
 MAX_API_BYTES = 8 * 1024 * 1024
 TV_MAX_WIDTH, TV_MAX_HEIGHT = 1920, 1080
+CONFIRMED_TTL = 600.0  # a freshly confirmed TV may fetch its token once more (the URL fragment can get lost)
 PLAYBACK_GRACE = 120.0  # a playback session without traffic still counts as playing for this long
 ASSETS = Path(__file__).parent / 'assets' / 'tv_lite'
 ASSET_TYPES = {
@@ -42,9 +43,9 @@ ASSET_TYPES = {
     'tv-lite.css': 'text/css; charset=utf-8', 'kinosota-icon.svg': 'image/svg+xml',
 }
 # The only API areas the TV portal needs. Everything else (auth, pairing, billing, admin ...) is not reachable.
-ALLOWED_API = ('movies', 'series', 'torrents', 'search', 'genres', 'playback', 'series_playback', 'cinema', 'ads', 'account/library', 'poster', 'desktop/tv-bridge/local-pair')
+ALLOWED_API = ('movies', 'series', 'torrents', 'search', 'genres', 'playback', 'series_playback', 'cinema', 'ads', 'account/library', 'poster', 'desktop/tv-bridge/local-pair', 'desktop/tv-bridge/confirm-claim', 'desktop/tv-bridge/resume')
 # Without a signed-in player session these answer 401 right here and nothing is sent to the server.
-PROTECTED_API = ('playback', 'series_playback', 'account', 'ads', 'torrents/playback-ticket', 'torrents/sources', 'desktop/tv-bridge/local-pair')
+PROTECTED_API = ('playback', 'series_playback', 'account', 'ads', 'torrents/playback-ticket', 'torrents/sources', 'desktop/tv-bridge/local-pair', 'desktop/tv-bridge/confirm-claim', 'desktop/tv-bridge/resume')
 TV_POST_PATHS = ('playback/start', 'series_playback/start', 'torrents/playback-ticket')
 # Watching needs a TV slot of the account (max 2 TVs): the TV's token (X-TV-Token) is required here and handed to the
 # server as X-TV-Device-Token; without it the bridge answers 403 itself and nothing is started.
@@ -247,6 +248,8 @@ class TvBridge:
         self._stream_sockets = {}
         self._requests = 0
         self._external_requests = 0
+        self._last_contact = None  # (wall clock seconds, LAN client ip) of the latest request from another device
+        self._confirmed = {}
         self._playback_until = 0.0
         self._http = None
 
@@ -400,6 +403,24 @@ class TvBridge:
             return self._external_requests
 
     @property
+    def last_lan_contact(self):
+        """(unix seconds, client ip) of the last request that came from another device of the home network, or None."""
+        with self._lock:
+            return self._last_contact
+
+    def remember_confirmed(self, device_id, token):
+        with self._lock:
+            now = self.clock()
+            self._confirmed = {k: v for k, v in self._confirmed.items() if now - v[0] < CONFIRMED_TTL}
+            if len(self._confirmed) < 8:
+                self._confirmed[str(device_id)] = (now, str(token))
+
+    def take_confirmed(self, device_id):
+        with self._lock:
+            item = self._confirmed.pop(str(device_id), None)
+        return item[1] if item and self.clock() - item[0] < CONFIRMED_TTL else ''
+
+    @property
     def playing(self):
         """True only while a TV transfer is open or a playback session is fresh (never merely because the bridge is on)."""
         with self._lock:
@@ -455,11 +476,14 @@ class TvBridge:
         return stored
 
     # ----- server side (small JSON through the player's own session; never media) -----
-    def register_session(self, lan_ip, new_pin=False):
+    def register_session(self, lan_ip, new_pin=False, keepalive=False):
         """{pin, expires_in}. Re-sent when the LAN address changes: the PIN stays, the address is updated."""
         return self.api.request('POST', '/desktop/tv-bridge/session', {
             'lan_ip': lan_ip, 'port': self.port, 'bridge_id': self.bridge_id, 'bridge_key': self.key,
-            'tls_mode': False, 'new_pin': bool(new_pin)})
+            'tls_mode': False, 'new_pin': bool(new_pin), 'keepalive': bool(keepalive)})
+
+    def session_status(self):
+        return self.api.request('GET', '/desktop/tv-bridge/session/status?bridge_id=' + self.bridge_id)
 
     def close_session(self):
         return self.api.request('DELETE', '/desktop/tv-bridge/session?bridge_id=' + self.bridge_id)
@@ -584,6 +608,7 @@ def _make_handler(bridge):
                 return
             with bridge._lock:
                 bridge._external_requests += 1
+                bridge._last_contact = (time.time(), str(peer))
 
         def _base_host(self):
             host = (self.headers.get('Host') or '').strip()
@@ -652,6 +677,10 @@ def _make_handler(bridge):
                     return self._start_json()
                 if rest == 'content.json' and self.command in ('GET', 'HEAD'):
                     return self._content_json()
+                if rest == 'health' and self.command in ('GET', 'HEAD'):
+                    return self._send(200, {'ok': True, 'bridge': 'kinosota', 'version': __version__}, cors=True)
+                if rest == 'lite':  # relative assets (tv-lite.js ...) need the trailing slash
+                    return self._send(301, b'', 'text/plain; charset=utf-8', {'Location': '/tv/%s/lite/%s' % (bridge.key, ('?' + query) if query else '')})
                 if rest == 'lite' or rest.startswith('lite/'):
                     return self._lite(rest[4:].lstrip('/'))
                 if rest.startswith('api/v1/'):
@@ -717,6 +746,8 @@ def _make_handler(bridge):
                 return self._send(401, {'detail': 'Sign in to KINOSOTA Player on the PC'}, cors=True)
             if path.startswith('desktop/') and self.command != 'POST':
                 return self._not_found()
+            if path == 'desktop/tv-bridge/resume' and self.command == 'POST':
+                return self._resume()
             tv_token = (self.headers.get('X-TV-Token') or '').strip()
             tv_token = tv_token if TV_TOKEN_RE.match(tv_token) else ''
             if self.command == 'POST' and path in TV_POST_PATHS and not tv_token:
@@ -729,6 +760,10 @@ def _make_handler(bridge):
                 body = raw
                 if self.command == 'POST' and path in TV_POST_PATHS:
                     body = self._tv_body(raw)
+                elif path == 'desktop/tv-bridge/confirm-claim':
+                    body = self._confirm_body(raw)
+                    if body is None:
+                        return self._send(422, {'detail': {'code': 'PAIR_TICKET_INVALID', 'message': 'Подтверждение устарело. Введите новый код на телевизоре.'}}, cors=True)
                 elif path == 'desktop/tv-bridge/local-pair':
                     verdict = bridge.check_local_pin(self.client_address[0], self._pair_pin(raw))
                     if verdict == 'limited':
@@ -758,6 +793,14 @@ def _make_handler(bridge):
                 reply = http.request(self.command, url, content=body if body else None, headers=headers)
             except httpx.HTTPError:
                 return self._send(502, {'detail': 'upstream unavailable'}, cors=True)
+            if path == 'desktop/tv-bridge/confirm-claim' and reply.is_success:
+                try:
+                    confirmed = json.loads(reply.content.decode('utf-8'))
+                    asked = json.loads(body.decode('utf-8'))
+                    if isinstance(confirmed, dict) and isinstance(confirmed.get('tv_token'), str):
+                        bridge.remember_confirmed(asked.get('device_id'), confirmed['tv_token'])
+                except (ValueError, AttributeError):
+                    pass
             if path in ('playback/start', 'series_playback/start', 'playback/heartbeat') and reply.is_success:
                 bridge.touch_playback()
             elif path == 'playback/stop':
@@ -773,6 +816,33 @@ def _make_handler(bridge):
             if kind.lower().startswith('image/'):
                 return self._send(reply.status_code, content, kind.split(';')[0].strip().lower(), cors=True)
             self._send(reply.status_code, b'', 'text/plain; charset=utf-8', cors=True)
+
+        def _resume(self):
+            """A TV that was just confirmed but lost its token (fragment dropped by the launcher): fetch it once."""
+            raw = self._body()
+            try:
+                data = json.loads(raw.decode('utf-8')) if raw else {}
+            except ValueError:
+                data = {}
+            device = str(data.get('device_id') or '') if isinstance(data, dict) else ''
+            token = bridge.take_confirmed(device) if re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', device) else ''
+            if not token:
+                return self._send(404, {'detail': {'code': 'TV_NOT_CONFIRMED', 'message': 'Телевизор ещё не подтверждён.'}}, cors=True)
+            self._send(200, {'tv_token': token}, cors=True)
+
+        @staticmethod
+        def _confirm_body(raw):
+            try:
+                data = json.loads(raw.decode('utf-8')) if raw else {}
+            except ValueError:
+                return None
+            if not isinstance(data, dict):
+                return None
+            ticket, device = data.get('pair_ticket'), data.get('device_id')
+            if not isinstance(ticket, str) or not re.fullmatch(r'[A-Za-z0-9_-]{20,64}', ticket) or not isinstance(device, str) \
+                    or not re.fullmatch(r'[A-Za-z0-9_.:-]{8,128}', device):
+                return None
+            return json.dumps({'pair_ticket': ticket, 'device_id': device}).encode('utf-8')
 
         @staticmethod
         def _pair_pin(raw):
