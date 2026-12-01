@@ -31,7 +31,7 @@ vi.mock('@/stores/auth', async () => {
 
 import TvPlayerView from '@/views/tv/TvPlayerView.vue'
 import { MIN_INTRO_MS, introClock, resetIntroConfigForTests } from '@/lib/cinemaIntro'
-import { DECODER_RELEASE_MS } from '@/views/tv/tvNativePlayer'
+import { DECODER_RELEASE_MS, VEIL_MS } from '@/views/tv/tvNativePlayer'
 import { useNodeIntro } from './nodeIntro'
 
 const FILM = 'https://torrent-node.scenrix.com/stream/11111111-1111-4111-8111-111111111111?token=film-secret'
@@ -110,7 +110,10 @@ describe('/tv/player on a Smart TV without AVPlay: Html5TvAdapter on one <video>
     expect(el.hasAttribute('crossorigin')).toBe(false) // no CORS mode / AudioContext tap on a TV <video>
     el.dispatchEvent(new Event('playing'))
     await tick(MIN_INTRO_MS + 100)
-    // 5 s, the film is ready and an ad is prepared: the intro element is released first (src removed + load()) ...
+    // 5 s, the film is ready and an ad is prepared: the intro first fades out to black (still on the element) ...
+    expect(el.hasAttribute('src')).toBe(true)
+    await tick(VEIL_MS)
+    // ... then its element is released under the black (src removed + load()) ...
     const loadsBefore = loads
     expect(loadsBefore).toBeGreaterThan(0)
     expect(el.hasAttribute('src')).toBe(false)
@@ -125,6 +128,7 @@ describe('/tv/player on a Smart TV without AVPlay: Html5TvAdapter on one <video>
     el.dispatchEvent(new Event('playing'))
     el.dispatchEvent(new Event('ended'))
     await tick(10)
+    await tick(VEIL_MS)
     expect(el.hasAttribute('src')).toBe(false)
     await tick(DECODER_RELEASE_MS + 50)
     expect(plays).toHaveLength(3)
@@ -169,7 +173,7 @@ describe('/tv/player on a Smart TV without AVPlay: Html5TvAdapter on one <video>
     await mountPlayer()
     await tick(10)
     video().dispatchEvent(new Event('error'))
-    await tick(MIN_INTRO_MS + DECODER_RELEASE_MS + 100)
+    await tick(MIN_INTRO_MS + VEIL_MS + DECODER_RELEASE_MS + 100)
     expect(plays[plays.length - 1].src).toBe(FILM)
     expect(document.querySelectorAll('video')).toHaveLength(1)
   })
