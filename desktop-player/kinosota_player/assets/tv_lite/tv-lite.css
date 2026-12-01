@@ -1355,3 +1355,12 @@ body.lite-native-plane .lite-video {
     color: #ffce21;
     font-weight: bold;
 }
+
+/* 0.3.6 JS-driven fades */
+/* The veil and the intro poster are faded by tv-lite.js in small steps (inline opacity): Maple WebKit 537 drops a bare CSS
+   opacity transition over the native video plane. No CSS transition may run on top of the driver. */
+.lite-transition-veil.is-instant,
+.lite-intro-poster.is-instant {
+    -webkit-transition: none;
+    transition: none;
+}

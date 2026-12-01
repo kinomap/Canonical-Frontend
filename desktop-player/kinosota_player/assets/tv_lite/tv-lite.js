@@ -66,12 +66,22 @@
        (probeStreamFirstBytes: one plain XHR Range request, no second decoder) or the probe gave up after
        FILM_PREPROBE_MAX_WAIT_MS. */
     var MIN_INTRO_MS = 5000;
-    /* 0.3.5: the 5 s are counted from the intro's own first frame (introVideoAt); if the clip never starts within this the
-       count falls back to the poster (the intro must not hang the start). */
-    var INTRO_START_FAILSAFE_MS = 6000;
-    var PRE_EOS_FADE_MS = 550;       /* the veil rises this long BEFORE the end of an intro / pre-roll, the decoder stops under it */
+    /* 0.3.6 honest gate: the 5 s are counted ONLY from the intro clip's own live first frame (introVideoAt: RENDERING_START
+       (7), or two rising clock ticks (14) past ORSAY_CLOCK_FRAME_MS * 3), plus INTRO_REVEAL_MS while the poster dissolves
+       into the clip. There is no fall-back to the poster / the click: a clip that shows no frame within
+       INTRO_START_FAILSAFE_MS is a failed clip (stall) and the start then only waits for the film. */
+    var INTRO_START_FAILSAFE_MS = 9000;
+    var INTRO_REVEAL_MS = 480;
+    /* 0.3.6 deterministic seam: fade-out VEIL_OUT_MS -> VEIL_HOLD_MS at full black -> decoder switch -> fade-in VEIL_IN_MS
+       on the next stage's first frame. The opacity is stepped by JS every VEIL_STEP_MS, never left to a CSS transition. */
+    var VEIL_OUT_MS = 550;
+    var VEIL_HOLD_MS = 100;
+    var VEIL_IN_MS = 480;
+    var VEIL_STEP_MS = 38;
+    var PRE_EOS_FADE_MS = 700;       /* the veil starts this long BEFORE the end of an intro / pre-roll: up and held before the last frame */
     var PRE_FADE_MIN_DURATION_S = 1.5;
-    var ORSAY_CLOCK_FRAME_MS = 200;  /* a clock tick (14) only stands in for RENDERING_START (7) after this much playback time */
+    var ORSAY_CLOCK_FRAME_MS = 200;  /* clock ticks (14) only stand in for RENDERING_START (7) after this much playback time * 3 */
+    var BUFFER_NOTICE_DEBOUNCE_MS = 1100;  /* «Буферизация…» only for a film stall that outlives this (11 -> 12 blips stay silent) */
     var BRIDGE_WARM_POLL_MS = 300;   /* the PC bridge holds the RAM pre-fetch; the TV only asks how far it is */
     var FILM_PREPROBE_MAX_WAIT_MS = 12000;
     var FILM_PROBE_RANGE = 'bytes=0-65535';
@@ -90,7 +100,7 @@
     var VEIL_FADE_MS = 400;
     var DISSOLVE_MS = 900;
     /* 'Запускаем поток…' only when the film shows no frame for this long after its stage started. */
-    var FILM_NOTICE_MS = 3000;
+    var FILM_NOTICE_MS = 6800;
     /* A stage that rendered (7), saw no error event and is released on purpose (av_ev:8, or stop() +
        destroy() under the veil) frees the Orsay decoder much faster than a failed one: the next stage opens
        ORSAY_CLEAN_RELEASE_MS after it. Failed / never-rendered stages keep ORSAY_STAGE_RELEASE_MS and the
@@ -2404,7 +2414,7 @@
         /* v15 hand-over state: Intro >= MIN_INTRO_MS, film first bytes (probe), veil / Ambient Hold. */
         introShownAt: 0, introClipEnded: false, handoffTimer: null, handoffStarted: false,
         filmBytesReady: false, probeTimedOut: false, probeFirstAt: 0, probeXhr: null, probeTimer: null, introFullClip: undefined,
-        adWaitSince: 0, adWaitExpired: false, scrubbing: false, scrubTime: 0, scrubRepeat: 0, scrubAt: 0, adWarmDone: true, adWarmSince: 0, adWarmExpired: false, warmXhrs: [], warmPolls: [], probeBridge: null, bridgeWarmOff: false, introVideoAt: 0, preFaded: false, ev7: false, clickAt: 0, veilTimer: null, posterTimer: null, filmNoticeTimer: null,
+        adWaitSince: 0, adWaitExpired: false, scrubbing: false, scrubTime: 0, scrubRepeat: 0, scrubAt: 0, adWarmDone: true, adWarmSince: 0, adWarmExpired: false, warmXhrs: [], warmPolls: [], probeBridge: null, bridgeWarmOff: false, introVideoAt: 0, preFaded: false, ev7: false, clickAt: 0, veilTimer: null, veilFullAt: 0, fades: {}, opened: false, clockLastMs: 0, clockRises: 0, bufferNoticeTimer: null, bufferNoticeText: '', bufferNoticeCur: 0, bufferNoticeSeq: 0, posterTimer: null, filmNoticeTimer: null,
         lastReleaseClean: false, volumeTimer: null, volumeBefore: -1,
         /* v15: the 6:4 error screen offers the ready 1080p torrent instead of «Выбрать другой источник». */
         hdOffer: false
@@ -2836,7 +2846,8 @@
         nativeSession.trail = '';
         nativeSession.openedAt = 0;
         nativeSession.tracksLogged = false;
-        setNativePlane(false);
+        /* 0.3.6: lite-native-plane stays across intro -> pre-roll -> film (no transparent-to-black flash on the seam);
+           it is removed only by closePlayer(), openHtml5Fallback(), the problem screen and the API stop(). */
         if (!keepNativeUi) setEngineLabel('');
         var host = $('lite-native-host');
         if (host) host.innerHTML = '';
@@ -2999,6 +3010,7 @@
     }
 
     function playerMessage(text) {
+        if (!text) cancelBufferNotice();
         var node = $('lite-player-message');
         setText(node, text || '');
         if (text) show(node); else hide(node);
@@ -3024,9 +3036,26 @@
 
     function bufferNotice(text) {
         reportTvDiag(player.phase + '_buf', text);
-        /* Nothing is written over the veil: no «Буферизация…» before the stage's first frame, and none over intro / pre-roll. */
-        if (player.phase === 'intro' || player.phase === 'ad' || !player.firstFrame) return;
-        if (player.ready) playerMessage(text);
+        /* 0.3.6: nothing is written over the veil - no «Буферизация…» before the stage's first frame (player.ready is set
+           only there), none over intro / pre-roll, and a film stall must outlive BUFFER_NOTICE_DEBOUNCE_MS. */
+        if (player.phase === 'intro' || player.phase === 'ad' || !player.firstFrame || !player.ready) return;
+        player.bufferNoticeText = text;
+        if (player.bufferNoticeTimer) return;
+        var noticeId = player.loadId;
+        var seq = player.bufferNoticeSeq || 0;
+        player.bufferNoticeCur = player.currentTime || 0;
+        player.bufferNoticeTimer = setTimeout(function () {
+            player.bufferNoticeTimer = null;
+            if (seq !== (player.bufferNoticeSeq || 0) || noticeId !== player.loadId || player.phase !== 'film') return;
+            if (!player.ready || player.problem || (player.currentTime || 0) > player.bufferNoticeCur + 0.3) return;
+            playerMessage(player.bufferNoticeText);
+        }, BUFFER_NOTICE_DEBOUNCE_MS);
+    }
+
+    function cancelBufferNotice() {
+        if (player.bufferNoticeTimer) clearTimeout(player.bufferNoticeTimer);
+        player.bufferNoticeTimer = null;
+        player.bufferNoticeSeq = (player.bufferNoticeSeq || 0) + 1;
     }
 
     /* The controls (bar + Back button) show on any key / pointer move and fade together while the picture plays
@@ -3097,6 +3126,7 @@
     }
 
     function updateProgress() {
+        if (player.bufferNoticeTimer && (player.currentTime || 0) > player.bufferNoticeCur + 0.3) cancelBufferNotice();
         if (nativeSession.kind === 'html5') {
             var video = $('lite-video');
             if (video) {
@@ -3315,6 +3345,8 @@
 
     function markFrame() {
         player.firstFrame = true;
+        player.ready = true;     /* 0.3.6: "ready" means a real picture, not an open() that returned */
+        player.opened = true;
         player.problem = false;
         player.stallDeadline = 0;
         reportTvDiag(player.phase + (player.ev7 ? '_ev7_frame' : '_t14_first'), 'cur=' + Math.round(player.currentTime * 1000));
@@ -3403,8 +3435,10 @@
         if (IS_TV && (kind === 'error' || kind === 'stall')) debugOpen();
         player.problem = true;
         player.ready = false;
+        player.opened = false;
         player.focusAct = 0;
         detachVideo(false, prevKind !== 'html5');
+        setNativePlane(false);
         var hint = codecHint(card);
         var tooBig = isUnsupportedResolutionErr(nativeErr, nativeRes || (card && card.sourceRes));
         player.hdOffer = false;
@@ -3585,6 +3619,8 @@
     }
 
     function ensureOrsayMediaSource(done) {
+        /* 0.3.6: the TV source is MEDIA once per launch: intro -> ad -> film never ask (and wait for) it again */
+        if (player.winSrcMedia) { done(); return; }
         var called = false;
         var timer = null;
         function finish() {
@@ -3806,7 +3842,7 @@
                 debugLog('info', 'SEF StartPlayback(0) -> ' + started);
                 reportTvDiag('sef_open', 'v=' + version + '|init=' + inited + '|area=' + area + '|start=' + started + '|g=' + grid.width + 'x' + grid.height + '|obj=' + orsayObjectDiag());
                 if (!nativeFailed(started)) {
-                    player.ready = true;
+                    player.opened = true;
                     player.paused = false;
                     armStall(orsayStallMs('sef'));
                     showBar();
@@ -3890,7 +3926,7 @@
                 var started = pl.StartPlayback(0);
                 debugLog('info', 'Player StartPlayback(0) -> ' + started);
                 if (!nativeFailed(started)) {
-                    player.ready = true;
+                    player.opened = true;
                     player.paused = false;
                     armStall(orsayStallMs('player'));
                     showBar();
@@ -4175,7 +4211,7 @@
                     debugLog('info', 'AVPlay open -> ' + opened + ' (ok=' + openOk + ')');
                     reportTvDiag('av_open', String(opened) + '|ok=' + openOk + '|cw=' + grid.width + 'x' + grid.height);
                     if (openOk) {
-                        player.ready = true;
+                        player.opened = true;
                         player.paused = false;
                         armStall(orsayStallMs('avplay'));
                         av.play(function () {}, function (err) {
@@ -4315,7 +4351,7 @@
                     var openOk = !openThrew && !nativeFailed(opened);
                     reportTvDiag('avsdk_open', String(opened) + '|ok=' + openOk);
                     if (openOk) {
-                        player.ready = true;
+                        player.opened = true;
                         player.paused = false;
                         armStall(orsayStallMs('avsdk'));
                         try {
@@ -4369,7 +4405,7 @@
                     playerProblem('error');
                 }
             });
-            player.ready = true;
+            player.opened = true;
             armStall(15000);
             avp.prepareAsync(function () {
                 if (loadId !== player.loadId) return;
@@ -4438,8 +4474,11 @@
         reportTvDiag(player.phase + '_open', player.engineKind || '');
         player.firstFrame = false;
         player.ev7 = false;
+        player.clockLastMs = 0;
+        player.clockRises = 0;
         player.preFaded = false;
         player.ready = false;
+        player.opened = false;
         player.lastNativeErr = '';
         player.orsaySefTried = false;
         player.duration = 0;
@@ -4469,6 +4508,7 @@
     function openHtml5Fallback(rawUrl, loadId, reason) {
         if (loadId !== player.loadId) return;
         engineDetach();
+        setNativePlane(false);
         player.engineKind = 'html5';
         nativeSession.kind = 'html5';
         setEngineLabel(IS_ORSAY ? 'HTML5 (no Orsay API)' : IS_TIZEN ? 'HTML5 (no Tizen API)' : 'HTML5');
@@ -4483,7 +4523,7 @@
             var started = video.play();
             if (started && typeof started.then === 'function') started.then(null, function () {});
         } catch (e2) {}
-        player.ready = true;
+        player.opened = true;
         player.paused = false;
         armStall();
         showBar();
@@ -4619,6 +4659,7 @@
         player.posterTimer = null;
         if (img.getAttribute('src') !== src) img.setAttribute('src', src);
         removeClass(img, 'is-faded');
+        fadeOpacity('poster', img, 1, 1, 0, null);
         if (hold) addClass(img, 'is-hold'); else removeClass(img, 'is-hold');
         show(img);
         var vignette = $('lite-hold-vignette');
@@ -4629,18 +4670,20 @@
     function fadeIntroPoster() {
         var img = $('lite-intro-poster');
         if (!img || hasClass(img, 'is-hidden')) return;
-        addClass(img, 'is-faded');
         hide($('lite-hold-vignette'));
         clearTimeout(player.posterTimer);
-        player.posterTimer = setTimeout(function () {
-            player.posterTimer = null;
-            hideIntroPoster();
-        }, VEIL_FADE_MS + 60);
+        player.posterTimer = null;
+        var posterId = player.loadId;
+        /* 0.3.6: stepped JS dissolve into the clip's first frame (VEIL_IN_MS), then the poster leaves the layout */
+        fadeOpacity('poster', img, opacityLevel('poster', 1), 0, VEIL_IN_MS, function () {
+            if (posterId === player.loadId) hideIntroPoster();
+        });
     }
 
     function hideIntroPoster() {
         clearTimeout(player.posterTimer);
         player.posterTimer = null;
+        stopFade('poster');
         var img = $('lite-intro-poster');
         if (img) {
             hide(img);
@@ -4655,13 +4698,73 @@
         return !!veil && hasClass(veil, 'is-on');
     }
 
-    /* #lite-transition-veil: on = #070b0e cover. dissolve = 900 ms (HTML5), instant = no transition. */
+    /* 0.3.6 stepped opacity driver. Maple WebKit 537 (Orsay) drops a bare CSS opacity transition over the native video
+       plane when nothing reflows, so the veil and the intro poster jumped instead of fading. Both are now faded by JS in
+       VEIL_STEP_MS steps (inline opacity, CSS transition off via .is-instant); done() runs once the target is reached and
+       never for a superseded fade. */
+    function fadeOpacity(slot, node, from, to, ms, done) {
+        var fades = player.fades || (player.fades = {});
+        var prev = fades[slot];
+        if (prev && prev.timer) clearTimeout(prev.timer);
+        var anim = { level: from, to: to, timer: null };
+        fades[slot] = anim;
+        addClass(node, 'is-instant');
+        var start = new Date().getTime();
+        function step() {
+            if (fades[slot] !== anim) return;
+            var t = ms > 0 ? (new Date().getTime() - start) / ms : 1;
+            if (!(t < 1)) t = 1;
+            if (t < 0) t = 0;
+            anim.level = from + (to - from) * t;
+            try { if (node.style) node.style.opacity = String(Math.round(anim.level * 1000) / 1000); } catch (e) {}
+            if (t >= 1) {
+                anim.timer = null;
+                if (done) done();
+                return;
+            }
+            anim.timer = setTimeout(step, VEIL_STEP_MS);
+        }
+        step();
+    }
+
+    function opacityLevel(slot, fallback) {
+        var anim = player.fades && player.fades[slot];
+        return anim ? anim.level : fallback;
+    }
+
+    function stopFade(slot) {
+        var anim = player.fades && player.fades[slot];
+        if (anim && anim.timer) clearTimeout(anim.timer);
+        if (player.fades) player.fades[slot] = null;
+    }
+
+    /* #lite-transition-veil: on = #070b0e cover. Rises in VEIL_OUT_MS (DISSOLVE_MS in HTML5), lifts in VEIL_IN_MS;
+       instant = at once. player.veilFullAt = the moment it is fully opaque (see veilReadyIn). */
     function setVeil(on, dissolve, instant) {
         var veil = $('lite-transition-veil');
         if (!veil) return;
-        if (dissolve) addClass(veil, 'is-dissolve'); else removeClass(veil, 'is-dissolve');
-        if (instant) addClass(veil, 'is-instant'); else removeClass(veil, 'is-instant');
+        var wasOn = hasClass(veil, 'is-on');
+        var level = opacityLevel('veil', wasOn ? 1 : 0);
+        var now = new Date().getTime();
+        var target = on ? 1 : 0;
+        removeClass(veil, 'is-dissolve');
         if (on) addClass(veil, 'is-on'); else removeClass(veil, 'is-on');
+        if (instant) {
+            player.veilFullAt = on ? now - VEIL_HOLD_MS : 0;
+            fadeOpacity('veil', veil, target, target, 0, null);
+            return;
+        }
+        if (on && wasOn) return;   /* already rising / up: its schedule stands, a second call never restarts the fade */
+        var span = dissolve ? DISSOLVE_MS : (on ? VEIL_OUT_MS : VEIL_IN_MS);
+        var ms = Math.max(0, Math.round(span * Math.abs(target - level)));
+        player.veilFullAt = on ? now + ms : 0;
+        fadeOpacity('veil', veil, level, target, ms, null);
+    }
+
+    /* ms until the veil has been fully up for VEIL_HOLD_MS (0: the decoder may be switched now); -1: the veil is not up. */
+    function veilReadyIn() {
+        if (!veilIsOn()) return -1;
+        return Math.max(0, (player.veilFullAt || 0) + VEIL_HOLD_MS - new Date().getTime());
     }
 
     /* HTML5 only: the outgoing stage's sound fades with the picture. Orsay keeps its hardware volume. */
@@ -4700,21 +4803,28 @@
         if (loadId !== player.loadId) return;
         clearTimeout(player.veilTimer);
         player.veilTimer = null;
-        if (!$('lite-transition-veil') || veilIsOn()) {
+        if (!$('lite-transition-veil')) {
             hideIntroPoster();
             next();
             return;
         }
-        var html5 = isHtml5Stage();
-        var ms = html5 ? DISSOLVE_MS : VEIL_FADE_MS;
-        setVeil(true, html5, false);
-        if (html5) fadeVideoVolume(ms);
-        player.veilTimer = setTimeout(function () {
+        /* 0.3.6: a veil that is already rising (pre-EOS fade) is waited for too: the switch happens only after it has been
+           fully up for VEIL_HOLD_MS, never half-way through the fade. */
+        if (!veilIsOn()) {
+            var html5 = isHtml5Stage();
+            setVeil(true, html5, false);
+            if (html5) fadeVideoVolume(DISSOLVE_MS);
+        }
+        var wait = veilReadyIn();
+        reportTvDiag('veil_fade', player.phase + '|cover|wait=' + wait);
+        function go() {
             player.veilTimer = null;
             if (loadId !== player.loadId) return;
             hideIntroPoster();
             next();
-        }, ms);
+        }
+        if (wait <= 0) go();
+        else player.veilTimer = setTimeout(go, wait);
     }
 
     /* ---- 0.3.5: the PC bridge pre-fetches into its RAM; the TV only polls how far it is ---- */
@@ -4807,7 +4917,12 @@
 
     /* A clock tick (14, ms > 0) is only a stand-in for RENDERING_START (7): it counts after 7 or after enough playback time. */
     function clockFrameOk(ms) {
-        return ms > 0 && (player.ev7 || ms >= ORSAY_CLOCK_FRAME_MS * 3);
+        if (!(ms > 0)) return false;
+        if (player.ev7) return true;
+        /* 0.3.6: two ticks with a real rise of the clock, past ORSAY_CLOCK_FRAME_MS * 3: one stray tick is not a picture */
+        if (player.clockLastMs > 0 && ms > player.clockLastMs) player.clockRises = (player.clockRises || 0) + 1;
+        player.clockLastMs = ms;
+        return (player.clockRises || 0) >= 2 && ms >= ORSAY_CLOCK_FRAME_MS * 3;
     }
 
     /* The veil starts rising PRE_EOS_FADE_MS before the clip's end, while its last frames still play: by the time the
@@ -4816,25 +4931,31 @@
         if ((player.phase !== 'intro' && player.phase !== 'ad') || player.preFaded || !(player.duration > PRE_FADE_MIN_DURATION_S)) return;
         if (!(player.currentTime >= player.duration - PRE_EOS_FADE_MS / 1000) || veilIsOn() || !$('lite-transition-veil')) return;
         player.preFaded = true;
-        reportTvDiag(player.phase + '_prefade', 'cur=' + Math.round(player.currentTime * 1000));
         setVeil(true, false, false);
+        reportTvDiag('veil_fade', player.phase + '|pre_eos|left=' + Math.round((player.duration - player.currentTime) * 1000) + '|ready_in=' + veilReadyIn());
     }
 
-    /* End of clip from the engine: cover first (VEIL_FADE_MS), only then stop the decoder and move on. */
+    /* End of clip from the engine: the veil is (or goes) fully up and holds VEIL_HOLD_MS, only then the decoder stops. */
     function endAfterFade(stopNative) {
         var id = player.loadId;
         var commercial = player.phase === 'intro' || player.phase === 'ad';
-        if (!commercial || veilIsOn() || !$('lite-transition-veil')) {
+        if (!commercial || !$('lite-transition-veil')) {
             stopNative();
             onPlaybackEnded();
             return;
         }
-        setVeil(true, false, false);
+        if (!veilIsOn()) setVeil(true, false, false);
+        var wait = veilReadyIn();
+        if (wait <= 0) {
+            stopNative();
+            onPlaybackEnded();
+            return;
+        }
         setTimeout(function () {
             if (id !== player.loadId) return;
             stopNative();
             onPlaybackEnded();
-        }, VEIL_FADE_MS);
+        }, wait);
     }
 
     /* Reads the first bytes of the next stage in the background (never blocks, never throws). onDone(tag) fires once. */
@@ -5017,19 +5138,28 @@
             probeStreamFirstBytes(player.stream.url, loadId);
             if (loadId !== player.loadId || player.handoffStarted || player.introDone) return;
         }
-        /* The 5 s are the viewer's: counted from the intro clip's own first frame, not from the poster / the click. */
+        /* 0.3.6 honest gate: the 5 s are the viewer's - counted from the intro clip's own live first frame (introVideoAt)
+           plus INTRO_REVEAL_MS of poster dissolve, never from the poster / the click. */
         var countFrom = player.introVideoAt;
+        var need = MIN_INTRO_MS + INTRO_REVEAL_MS;
+        var shown = -1;
         if (!countFrom) {
-            if (!player.introClipEnded && elapsed < INTRO_START_FAILSAFE_MS) {
-                player.handoffTimer = setTimeout(function () { evaluateIntroHandoff(loadId); }, 250);
+            if (!player.introClipEnded) {
+                if (elapsed < INTRO_START_FAILSAFE_MS) {
+                    player.handoffTimer = setTimeout(function () { evaluateIntroHandoff(loadId); }, 250);
+                    return;
+                }
+                /* not a single live frame: a failed clip (stall), not a shown one - the Ambient Hold then waits for the film only */
+                reportTvDiag('intro_nostart', 'poster=' + elapsed);
+                onIntroClipEnded('stall');
                 return;
             }
-            countFrom = player.introShownAt;   /* the clip never started: do not hang the start, count from the poster */
-        }
-        var shown = now - countFrom;
-        if (shown < MIN_INTRO_MS) {
-            player.handoffTimer = setTimeout(function () { evaluateIntroHandoff(loadId); }, MIN_INTRO_MS - shown);
-            return;
+        } else {
+            shown = now - countFrom;
+            if (shown < need) {
+                player.handoffTimer = setTimeout(function () { evaluateIntroHandoff(loadId); }, need - shown);
+                return;
+            }
         }
         /* Latched once, at the mark: film bytes not ready then => the 5 s minimum no longer applies and the clip
            plays to its end (its Ambient Hold) before the intro may give way; an ended / failed clip already counts. */
@@ -5064,6 +5194,12 @@
         }
         /* The pre-roll lives on the node: its first MB is read while the intro plays, so it starts at once after the hand-over. */
         if (player.adPrepared && player.adPrepared.media_url && !player.adWarmDone && !player.adWarmExpired) {
+            /* 0.3.6: the intro keeps playing rather than cutting into a pre-roll that would buffer; once the clip is over
+               the hand-over waits AD_WARM_WAIT_MS more at most. */
+            if (!player.introClipEnded) {
+                player.handoffTimer = setTimeout(function () { evaluateIntroHandoff(loadId); }, 250);
+                return;
+            }
             if (!player.adWarmSince) player.adWarmSince = now;
             if (now - player.adWarmSince < AD_WARM_WAIT_MS) {
                 player.handoffTimer = setTimeout(function () { evaluateIntroHandoff(loadId); }, 250);
@@ -5073,7 +5209,7 @@
         }
         player.handoffStarted = true;
         playerMessage('');
-        reportTvDiag('handoff', 't=' + shown + '|poster=' + elapsed + '|bytes=' + (player.filmBytesReady ? 1 : 0) + '|ad=' + (player.adPrepared ? 1 : 0));
+        reportTvDiag('handoff', 't=' + shown + '|poster=' + elapsed + '|bytes=' + (player.filmBytesReady ? 1 : 0) + '|ad=' + (player.adPrepared ? 1 : 0) + '|full=' + (player.introFullClip ? 1 : 0) + '|ended=' + (player.introClipEnded ? 1 : 0));
         coverStage(loadId, function () { finishIntroStage(loadId); });
     }
 
@@ -5090,8 +5226,8 @@
         reportTvDiag('intro_end', reason + '|t=' + (player.introVideoAt ? new Date().getTime() - player.introVideoAt : -1));
         var cfg = player.introConfig || readIntroCache() || {};
         var clean = reason === 'ended' || reason === 'eos' || reason === 'limit';
-        var gentle = clean && !!$('lite-transition-veil');
-        /* The veil goes up FIRST (it already did when the pre-EOS fade ran); only then is the decoder released. */
+        /* 0.3.6: every end (eos / ended / limit / error / stall) fades first; the decoder is released only once the veil
+           has been fully up for VEIL_HOLD_MS - no 0 ms race with a pre-EOS fade that is still rising. */
         function settle() {
             if (id !== player.loadId || player.phase !== 'intro' || player.introDone || player.handoffStarted) return;
             var still = showIntroPoster(cfg.still_url || cfg.poster_url, true);
@@ -5099,15 +5235,17 @@
             evaluateIntroHandoff(id);
             if (id !== player.loadId || player.handoffStarted || player.introDone) return;
             /* Held for the film: the veil lifts softly onto the final picture (black when there is none). */
-            setVeil(!still, false, !gentle);
+            setVeil(!still, false, false);
         }
-        if (gentle) {
-            if (!veilIsOn()) setVeil(true, false, false);
-            setTimeout(settle, veilIsOn() && player.preFaded ? 0 : VEIL_FADE_MS);
-        } else {
-            setVeil(true, false, true);
+        if (!$('lite-transition-veil')) {
             settle();
+            return;
         }
+        if (!veilIsOn()) setVeil(true, false, false);
+        var wait = veilReadyIn();
+        reportTvDiag('intro_fade', reason + '|wait=' + wait);
+        if (wait <= 0) settle();
+        else setTimeout(settle, wait);
     }
 
     function advanceFromCommercial(reason) {
@@ -5173,6 +5311,7 @@
         player.phase = 'film';
         player.waitingForStream = false;
         player.ready = false;
+        player.opened = false;
         var st = error && error.status;
         var card = player.card;
         var slotCode = tvErrorCode(error);
@@ -5342,6 +5481,7 @@
         player.problem = false;
         player.firstFrame = false;
         player.ready = false;
+        player.opened = false;
         player.lastNativeErr = '';
         player.lastNativeRes = '';
         player.orsaySefTried = false;
@@ -5514,6 +5654,7 @@
         player.filmNoticeTimer = null;
         endSession();
         detachVideo(true);
+        setNativePlane(false);
         hideIntroPoster();
         setVeil(false, false, true);
         restoreVideoVolume();
@@ -5521,6 +5662,7 @@
         clearStall();
         player.card = null;
         player.ready = false;
+        player.opened = false;
         player.problem = false;
         player.hdOffer = false;
         player.phase = 'film';
@@ -5540,7 +5682,7 @@
     }
 
     function togglePlay(force) {
-        if (!player.ready) { startStream(); return; }
+        if (!player.opened) { startStream(); return; }
         if (player.phase === 'ad' || player.phase === 'intro') return;
         enginePlayPause(force);
     }
@@ -6187,7 +6329,7 @@
         getTracks: function () { return { audio: player.tracks.slice(0), text: [] }; },
         setAudio: function (index) { selectEngineTrack(index); },
         setSubtitle: function () { return false; },
-        stop: function () { engineDetach(); },
+        stop: function () { engineDetach(); setNativePlane(false); },
         engine: function () { return nativeSession.kind; }
     };
 
@@ -6488,6 +6630,7 @@
         clearInterval(player.volumeTimer);
         clearTimeout(player.stallTimer);
         engineDetach();
+        setNativePlane(false);
         window.removeEventListener('resize', fitScreen, false);
         window.removeEventListener('pagehide', endSession, false);
         window.removeEventListener('beforeunload', endSession, false);

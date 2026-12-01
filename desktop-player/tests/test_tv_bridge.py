@@ -2265,7 +2265,7 @@ var timers = [];
 setTimeout = function (fn, ms) { timers.push({ fn: fn, at: clock + ms }); return timers.length; };
 clearTimeout = function () {};
 function advance(to) { clock = to; var due = timers.filter(function (t) { return t.at <= clock; }); timers = timers.filter(function (t) { return t.at > clock; }); due.forEach(function (t) { t.fn(); }); }
-var log = [], veil = false, messages = [];
+var log = [], veil = false, messages = [], veilFullAt = 0;
 var BRIDGE = { basePath: '/tv/k' }, FILM_WAIT_LIMIT_MS = 120000, VEIL_FADE_MS = 400, AD_PREPARE_WAIT_MS = 2500, AD_WARM_WAIT_MS = 3000, FILM_PROBE_RETRY_MS = 1000;
 var IS_TV = true, IS_ORSAY = true, IS_TIZEN = false;
 var player = { loadId: 1, phase: 'intro', introDone: false, handoffStarted: false, streamError: null, introShownAt: 0, introVideoAt: 0, introClipEnded: false, introFullClip: undefined, filmBytesReady: false, probeTimedOut: false, probeXhr: null, probeTimer: null, probeBridge: null, streamDone: true, stream: { url: '/tv/k/media/abcdefgh12' }, adPrepPromise: null, adPrepared: null, adWarmDone: true, firstFrame: false, ready: true, duration: 10, currentTime: 0, preFaded: false, bridgeWarmOff: false, handoffTimer: null };
@@ -2273,7 +2273,8 @@ var reports = [];
 function reportTvDiag(tag, msg) { reports.push(tag); }
 function $(id) { return id === 'lite-transition-veil' ? {} : null; }
 function veilIsOn() { return veil; }
-function setVeil(on, dissolve, instant) { veil = !!on; log.push('veil:' + (on ? 'on' : 'off') + (instant ? ':instant' : '')); }
+function setVeil(on, dissolve, instant) { if (on && (!veil || instant)) veilFullAt = clock + (instant ? -VEIL_HOLD_MS : VEIL_OUT_MS); veil = !!on; log.push('veil:' + (on ? 'on' : 'off') + (instant ? ':instant' : '')); }
+function veilReadyIn() { return veil ? Math.max(0, veilFullAt + VEIL_HOLD_MS - clock) : -1; }
 function playerMessage(text) { messages.push(text); }
 function holdNotice() { log.push('hold'); }
 function probeStreamFirstBytes() {}
@@ -2298,13 +2299,16 @@ player.filmBytesReady = true;            // the film is ready long before: only 
 clock = 3000; player.introVideoAt = 3000; // the clip needed 3 s to start (old code would have cut it at 5 s from the click)
 evaluateIntroHandoff(1);
 out.at7 = (clock = 7000, evaluateIntroHandoff(1), player.handoffStarted);
-out.at7999 = (clock = 7999, evaluateIntroHandoff(1), player.handoffStarted);
 out.at8000 = (clock = 8000, evaluateIntroHandoff(1), player.handoffStarted);
+out.at8479 = (clock = 8479, evaluateIntroHandoff(1), player.handoffStarted);
+out.at8480 = (clock = 8480, evaluateIntroHandoff(1), player.handoffStarted);
 out.covered = log.indexOf('cover') >= 0;
 out.reports = reports.indexOf('handoff') >= 0;
 console.log(JSON.stringify(out));
 ''')
-    assert out['at7'] is False and out['at7999'] is False and out['at8000'] is True and out['covered'] is True and out['reports'] is True
+    # 5 full seconds of live clip after its first frame + the poster dissolve (INTRO_REVEAL_MS), never from the click
+    assert out['at7'] is False and out['at8000'] is False and out['at8479'] is False and out['at8480'] is True
+    assert out['covered'] is True and out['reports'] is True
 
 
 @pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
@@ -2312,7 +2316,8 @@ def test_intro_plays_the_whole_clip_when_the_film_is_not_buffered_at_the_five_se
     out = _run_pipeline(tmp_path, '''
 clock = 1000; player.introShownAt = 1; player.introVideoAt = 1000;
 player.filmBytesReady = false;           // the bridge holds less than 2-3 MB at the mark
-clock = 6000; evaluateIntroHandoff(1);
+clock = 6000; evaluateIntroHandoff(1); out.latchedEarly = player.introFullClip !== undefined;
+clock = 6480; evaluateIntroHandoff(1);
 out.full = player.introFullClip; out.startedAtMark = player.handoffStarted;
 player.filmBytesReady = true;            // ready later: still no cut, the latch was set once
 clock = 7000; evaluateIntroHandoff(1);
@@ -2321,6 +2326,7 @@ player.introClipEnded = true; clock = 7100; evaluateIntroHandoff(1);
 out.afterEnd = player.handoffStarted;
 console.log(JSON.stringify(out));
 ''')
+    assert out['latchedEarly'] is False
     assert out['full'] is True and out['startedAtMark'] is False and out['afterReady'] is False and out['afterEnd'] is True
 
 
@@ -2329,10 +2335,17 @@ def test_intro_that_never_starts_does_not_hang_the_launch(tmp_path):
     out = _run_pipeline(tmp_path, '''
 player.introShownAt = 1; player.filmBytesReady = true;
 clock = 5500; evaluateIntroHandoff(1); out.waiting = player.handoffStarted;   // no frame yet, inside the fail-safe
-clock = 6100; evaluateIntroHandoff(1); out.failsafe = player.handoffStarted;    // counted from the poster
+clock = 6100; evaluateIntroHandoff(1); out.noPosterCount = player.handoffStarted;   // 0.3.5 counted from the poster here
+clock = 8999; evaluateIntroHandoff(1); out.stillWaiting = player.handoffStarted;
+clock = 9001; evaluateIntroHandoff(1); out.stall = player.introClipEnded; out.coverAtStall = player.handoffStarted;
+out.fade = log.slice();
+advance(9650); out.afterHold = player.handoffStarted;                     // veil up 550 ms + held 100 ms, then the hand-over
+out.nostart = reports.indexOf('intro_nostart') >= 0;
 console.log(JSON.stringify(out));
 ''')
-    assert out['waiting'] is False and out['failsafe'] is True
+    assert out['waiting'] is False and out['noPosterCount'] is False and out['stillWaiting'] is False
+    assert out['stall'] is True and out['coverAtStall'] is False and out['fade'] == ['veil:on'] and 'detach' not in out['fade']
+    assert out['afterHold'] is True and out['nostart'] is True
 
 
 @pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
@@ -2342,29 +2355,161 @@ def test_veil_rises_before_the_decoder_stops_and_buffering_text_stays_quiet(tmp_
 player.introVideoAt = 100; clock = 10000;
 onIntroClipEnded('ended');
 out.beforeTimer = log.slice();
-advance(10400);
+advance(10400); out.midFade = log.slice();
+advance(10649); out.beforeHold = log.slice();
+advance(10650);
 out.afterTimer = log.slice();
 // pre-EOS fade: 550 ms before the end, while the clip still plays
 log = []; veil = false; player.preFaded = false; player.duration = 8; player.currentTime = 7.0; preEosFade(); out.early = log.slice();
 player.currentTime = 7.5; preEosFade(); out.pre = log.slice();
-// the engine's end-of-clip with the veil already up: no wait
+// the engine's end-of-clip while the pre-EOS veil is still rising: the decoder stops only once it is up and held
 log = []; var stopped = false; player.phase = 'ad'; endAfterFade(function () { stopped = true; }); out.instantStop = stopped;
+advance(clock + 649); out.stopBeforeHold = stopped; advance(clock + 1); out.stopAfterHold = stopped;
 // no text over the veil before the first frame
 player.phase = 'film'; player.firstFrame = false; bufferNotice('Буферизация…'); out.silent = messages.length;
-player.firstFrame = true; bufferNotice('Буферизация…'); out.spoken = messages.length;
-player.phase = 'intro'; bufferNotice('x'); out.introQuiet = messages.length;
-// RENDERING_START (7) is the frame; a clock tick only after 600 ms of playback
-out.tick100 = clockFrameOk(100); player.ev7 = true; out.tickAfter7 = clockFrameOk(100); player.ev7 = false; out.tick700 = clockFrameOk(700);
+player.firstFrame = true; bufferNotice('Буферизация…'); out.spokenAtOnce = messages.length;
+advance(clock + 1099); out.spokenEarly = messages.length; advance(clock + 1); out.spoken = messages.length;
+bufferNotice('Буферизация…'); cancelBufferNotice(); advance(clock + 2000); out.blip = messages.length;   // 11 -> 12 blip: silent
+bufferNotice('Буферизация…'); player.currentTime += 1; advance(clock + 2000); out.moved = messages.length; // the picture moved on
+player.ready = false; bufferNotice('Буферизация…'); advance(clock + 2000); out.notReady = messages.length;  // open() is not a frame
+player.ready = true; player.phase = 'intro'; bufferNotice('x'); advance(clock + 2000); out.introQuiet = messages.length;
+// RENDERING_START (7) is the frame; clock ticks only after two real rises past 600 ms
+out.tick100 = clockFrameOk(100); player.ev7 = true; out.tickAfter7 = clockFrameOk(100); player.ev7 = false;
+out.tick700 = clockFrameOk(700); out.tick700again = clockFrameOk(700); out.tick900 = clockFrameOk(900);
 out.id = bridgeMediaId('http://192.168.1.5:18470/tv/k/media/abcdefgh12?x=1') + '|' + bridgeMediaId('https://node/stream/x');
 console.log(JSON.stringify(out));
 ''')
     assert out['beforeTimer'][0] == 'veil:on' and 'detach' not in out['beforeTimer']          # fade first
+    assert 'detach' not in out['midFade'] and 'detach' not in out['beforeHold']                 # no 0 ms / mid-fade release
     assert out['afterTimer'].index('veil:on') < out['afterTimer'].index('detach')               # then the decoder goes
+    assert ':instant' not in ''.join(out['afterTimer'])                                         # nothing jumps on a natural end
     assert out['early'] == [] and out['pre'] == ['veil:on']
-    assert out['instantStop'] is True
-    assert out['silent'] == 0 and out['spoken'] == 1 and out['introQuiet'] == 1
-    assert out['tick100'] is False and out['tickAfter7'] is True and out['tick700'] is True
+    assert out['instantStop'] is False and out['stopBeforeHold'] is False and out['stopAfterHold'] is True
+    assert out['silent'] == 0 and out['spokenAtOnce'] == 0 and out['spokenEarly'] == 0 and out['spoken'] == 1
+    assert out['blip'] == 1 and out['moved'] == 1 and out['notReady'] == 1 and out['introQuiet'] == 1
+    assert out['tick100'] is False and out['tickAfter7'] is True
+    assert out['tick700'] is False and out['tick700again'] is False and out['tick900'] is True
     assert out['id'] == 'abcdefgh12|'
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_late_first_frame_still_gets_its_full_five_seconds_and_a_cold_preroll_lets_the_intro_play(tmp_path):
+    out = _run_pipeline(tmp_path, '''
+player.introShownAt = 1; player.filmBytesReady = true;
+clock = 7000; player.introVideoAt = 7000;           // the clip needed 7 s (inside the fail-safe) to show its first frame
+evaluateIntroHandoff(1);
+out.at12479 = (clock = 12479, evaluateIntroHandoff(1), player.handoffStarted);
+// the pre-roll is not warm in the bridge RAM yet: the intro keeps playing instead of cutting into a buffering ad
+player.adPrepared = { media_url: '/tv/k/media/adadadadad' }; player.adWarmDone = false;
+out.at12480 = (clock = 12480, evaluateIntroHandoff(1), player.handoffStarted);
+out.at20000 = (clock = 20000, evaluateIntroHandoff(1), player.handoffStarted);
+player.introClipEnded = true;                       // the clip is over: the ad warm-up gets AD_WARM_WAIT_MS more at most
+out.atEnd = (clock = 20100, evaluateIntroHandoff(1), player.handoffStarted);
+out.atWarmLimit = (clock = 23100, evaluateIntroHandoff(1), player.handoffStarted);
+console.log(JSON.stringify(out));
+''')
+    assert out['at12479'] is False and out['at12480'] is False and out['at20000'] is False
+    assert out['atEnd'] is False and out['atWarmLimit'] is True
+
+
+def _run_veil(tmp_path, body):
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    parts = '\n'.join([
+        _slice(source, 'var MIN_INTRO_MS = 5000;', 'var FILM_PREPROBE_MAX_WAIT_MS'),
+        _slice(source, 'function veilIsOn()', 'function fadeVideoVolume('),
+        _slice(source, 'function coverStage(', '/* ---- 0.3.5: the PC bridge'),
+    ])
+    script = tmp_path / 'veil.js'
+    script.write_text('''"use strict";
+var clock = 0;
+Date = function () { return { getTime: function () { return clock; } }; };
+var timers = [];
+setTimeout = function (fn, ms) { var t = { fn: fn, at: clock + (ms || 0), off: false }; timers.push(t); return t; };
+clearTimeout = function (t) { if (t && typeof t === 'object') t.off = true; };
+function advance(to) {
+    for (;;) {
+        var next = null;
+        timers.forEach(function (t) { if (!t.off && t.at <= to && (!next || t.at < next.at)) next = t; });
+        if (!next) break;
+        next.off = true; clock = next.at; next.fn();
+    }
+    clock = to;
+}
+var DISSOLVE_MS = 900, IS_ORSAY = true, IS_TIZEN = false, log = [], reports = [];
+function node() { return { cls: {}, style: {} }; }
+var veilNode = node();
+function $(id) { return id === 'lite-transition-veil' ? veilNode : null; }
+function addClass(n, c) { n.cls[c] = true; }
+function removeClass(n, c) { delete n.cls[c]; }
+function hasClass(n, c) { return !!n.cls[c]; }
+function isHtml5Stage() { return false; }
+function fadeVideoVolume() {}
+function hideIntroPoster() { log.push('poster:hide'); }
+function reportTvDiag(tag, msg) { reports.push(tag + ':' + msg); }
+var player = { loadId: 1, phase: 'intro', veilTimer: null, veilFullAt: 0, fades: {} };
+var out = {};
+''' + parts + '\n' + body, encoding='utf-8')
+    result = subprocess.run([shutil.which('node'), str(script)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_veil_is_faded_in_js_steps_and_the_switch_waits_for_full_black_plus_hold(tmp_path):
+    out = _run_veil(tmp_path, '''
+// pre-EOS fade starts at 0; the hand-over (coverStage) comes 200 ms later, while the veil is still rising
+setVeil(true, false, false);
+var levels = [veilNode.style.opacity];
+for (var t = 38; t <= 570; t += 38) { advance(t); levels.push(Number(veilNode.style.opacity)); }
+out.levels = levels; out.instantClass = hasClass(veilNode, 'is-instant');
+clock = 200;
+var switched = -1;
+coverStage(1, function () { switched = clock; });
+out.readyAt200 = veilReadyIn();
+setVeil(true, false, false); out.secondCallKeepsSchedule = veilReadyIn();
+advance(649); out.before = switched;
+advance(700); out.switchedAt = switched; out.opacity = veilNode.style.opacity;
+// the next stage's first frame: the veil lifts in steps over VEIL_IN_MS
+setVeil(false, false, false); out.readyOff = veilReadyIn();
+advance(940); out.halfway = Number(veilNode.style.opacity);
+advance(1300); out.lifted = Number(veilNode.style.opacity);
+// instant (close / error screen) jumps and counts as already held
+setVeil(true, false, true); out.instantReady = veilReadyIn(); out.instantOpacity = veilNode.style.opacity;
+var direct = -1; coverStage(1, function () { direct = clock; }); out.direct = direct;
+console.log(JSON.stringify(out));
+''')
+    levels = out['levels']
+    assert out['instantClass'] is True                                    # CSS transition off: the JS driver owns the opacity
+    assert len(levels) >= 12 and all(b >= a for a, b in zip(levels[1:], levels[2:])) and 0 < levels[3] < 1 and levels[-1] == 1
+    assert out['readyAt200'] == 450 and out['secondCallKeepsSchedule'] == 450
+    assert out['before'] == -1 and out['switchedAt'] == 650 and out['opacity'] == '1'
+    assert out['readyOff'] == -1 and 0 < out['halfway'] < 1 and out['lifted'] == 0
+    assert out['instantReady'] == 0 and out['instantOpacity'] == '1' and out['direct'] == 1300
+
+
+def test_seams_keep_the_native_plane_and_ready_means_a_real_first_frame():
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    css = (ASSETS / 'tv-lite.css').read_text(encoding='utf-8')
+
+    def fn(name):
+        at = source.index('function ' + name + '(')
+        return source[at:source.index('\n    function ', at + 10)]
+    detach = fn('engineDetach')
+    assert 'setNativePlane(false)' not in detach                               # no transparent-to-black flash between stages
+    assert 'setNativePlane(false)' in fn('closePlayer')
+    assert 'setNativePlane(false)' in fn('openHtml5Fallback')
+    assert source.count('player.ready = true;') == 1
+    mark = fn('markFrame')
+    assert 'player.ready = true;' in mark and 'player.introVideoAt = new Date().getTime()' in mark
+    assert 'if (player.winSrcMedia)' in fn('ensureOrsayMediaSource')
+    assert re.search(r'var FILM_NOTICE_MS = (\d+);', source) and int(re.search(r'var FILM_NOTICE_MS = (\d+);', source).group(1)) >= 6000
+    consts = {k: int(v) for k, v in re.findall(r'var (VEIL_OUT_MS|VEIL_HOLD_MS|VEIL_IN_MS|PRE_EOS_FADE_MS|INTRO_START_FAILSAFE_MS|INTRO_REVEAL_MS) = (\d+);', source)}
+    assert consts['PRE_EOS_FADE_MS'] >= consts['VEIL_OUT_MS'] + consts['VEIL_HOLD_MS'] and consts['INTRO_START_FAILSAFE_MS'] > 6000
+    gate = _slice(source, 'function evaluateIntroHandoff(', 'function advanceFromCommercial(')
+    assert 'countFrom = player.introShownAt' not in gate and 'MIN_INTRO_MS + INTRO_REVEAL_MS' in gate
+    ended = _slice(source, 'function onIntroClipEnded(', 'function advanceFromCommercial(')
+    assert 'setVeil(true, false, true)' not in ended and 'veilReadyIn()' in ended
+    assert '.lite-intro-poster.is-instant' in css
 
 
 def test_tv_lite_stays_strict_es5_and_the_tv_no_longer_warms_media_itself_on_the_bridge():
