@@ -2194,7 +2194,7 @@
         /* v15 hand-over state: Intro >= MIN_INTRO_MS, film first bytes (probe), veil / Ambient Hold. */
         introShownAt: 0, introClipEnded: false, handoffTimer: null, handoffStarted: false,
         filmBytesReady: false, probeTimedOut: false, probeFirstAt: 0, probeXhr: null, probeTimer: null, introFullClip: undefined,
-        adWaitSince: 0, adWaitExpired: false, adWarmDone: true, adWarmSince: 0, adWarmExpired: false, warmXhrs: [], veilTimer: null, posterTimer: null, filmNoticeTimer: null,
+        adWaitSince: 0, adWaitExpired: false, scrubbing: false, scrubTime: 0, scrubRepeat: 0, scrubAt: 0, adWarmDone: true, adWarmSince: 0, adWarmExpired: false, warmXhrs: [], veilTimer: null, posterTimer: null, filmNoticeTimer: null,
         lastReleaseClean: false, volumeTimer: null, volumeBefore: -1,
         /* v15: the 6:4 error screen offers the ready 1080p torrent instead of «Выбрать другой источник». */
         hdOffer: false
@@ -2802,13 +2802,71 @@
         if (player.ready) playerMessage(text);
     }
 
+    /* The controls (bar + Back button) show on any key / pointer move and fade together while the picture plays
+       (film, intro and pre-roll alike): nothing stays over the movie. */
     function showBar() {
         var bar = $('lite-player-bar');
+        var back = $('lite-player-back');
         removeClass(bar, 'is-faded');
+        if (back) removeClass(back, 'is-faded');
         clearTimeout(player.barTimer);
         player.barTimer = setTimeout(function () {
-            if (player.ready && !player.paused && !player.trackOpen && player.phase === 'film') addClass(bar, 'is-faded');
+            player.barTimer = null;
+            if (player.paused || player.trackOpen || player.scrubbing || player.problem) return;
+            var playing = player.phase === 'film' ? player.ready : (player.phase === 'intro' || player.phase === 'ad');
+            if (!playing) return;
+            addClass(bar, 'is-faded');
+            if (back) addClass(back, 'is-faded');
         }, BAR_HIDE_MS);
+    }
+
+    /* Fine scrubbing for a D-pad: Up arms the timeline, Left/Right move a cursor (10 s, faster when held), OK jumps there. */
+    var SCRUB_STEPS = [10, 30, 60, 180, 300];
+    function renderScrub() {
+        var cursor = $('lite-progress-cursor');
+        var duration = player.duration || 0;
+        if (!player.scrubbing || !duration) {
+            if (cursor) addClass(cursor, 'is-hidden');
+            return;
+        }
+        if (cursor) {
+            cursor.style.left = Math.max(0, Math.min(1180, Math.round(player.scrubTime / duration * 1184) - 2)) + 'px';
+            removeClass(cursor, 'is-hidden');
+        }
+        setText($('lite-player-time'), formatTime(player.scrubTime) + ' / ' + formatTime(duration) + '  ▸ перемотка');
+    }
+
+    function scrubBegin() {
+        if (!(player.ready && player.phase === 'film' && !player.problem && player.duration > 0)) { showBar(); return; }
+        player.scrubbing = true;
+        player.scrubTime = player.currentTime || 0;
+        player.scrubRepeat = 0;
+        player.scrubAt = 0;
+        renderScrub();
+        showBar();
+    }
+
+    function scrubMove(direction) {
+        var now = new Date().getTime();
+        player.scrubRepeat = now - player.scrubAt < 500 ? Math.min(player.scrubRepeat + 1, SCRUB_STEPS.length - 1) : 0;
+        player.scrubAt = now;
+        var target = player.scrubTime + direction * SCRUB_STEPS[player.scrubRepeat];
+        player.scrubTime = Math.max(0, Math.min(Math.max(0, (player.duration || 0) - 1), target));
+        renderScrub();
+        showBar();
+    }
+
+    function scrubEnd() {
+        player.scrubbing = false;
+        renderScrub();
+        updateProgress();
+        showBar();
+    }
+
+    function scrubCommit() {
+        var target = player.scrubTime;
+        scrubEnd();
+        seek(target - (player.currentTime || 0));
     }
 
     function updateProgress() {
@@ -2823,7 +2881,8 @@
         var duration = player.duration || 0;
         var current = player.currentTime || 0;
         $('lite-progress-fill').style.width = duration ? Math.min(1184, Math.round(current / duration * 1184)) + 'px' : '0';
-        setText($('lite-player-time'), formatTime(current) + ' / ' + formatTime(duration));
+        if (!player.scrubbing) setText($('lite-player-time'), formatTime(current) + ' / ' + formatTime(duration));
+        if (!player.barTimer && !hasClass($('lite-player-bar'), 'is-faded')) showBar();  /* controls always get their auto-hide timer */
         setText($('lite-player-state'), player.paused ? '❚❚' : '▶');
         if (player.phase === 'ad') updateAdOverlay(current, duration);
         /* v15: within 0.25 s of the intro's end its still frame takes over (no black EOS frame). */
@@ -4904,6 +4963,7 @@
         player.adWarmDone = true;
         player.adWarmSince = 0;
         player.adWarmExpired = false;
+        player.scrubbing = false;
         restoreVideoVolume();
         /* v15: the intro config comes from the boot cache, so the poster is on screen at 0 ms (no
            'Загружаем видео…' over it) and the intro never waits for the network; a background refresh
@@ -5057,6 +5117,7 @@
 
     function onPlayerKey(action) {
         if (action === 'back') {
+            if (player.scrubbing) { scrubEnd(); return true; }
             if (player.trackOpen) { closeTrackBar(); return true; }
             closePlayer();
             return true;
@@ -5081,6 +5142,13 @@
             if (action === 'up') { closeTrackBar(); return true; }
             return true;
         }
+        if (player.scrubbing) {
+            if (action === 'left' || action === 'rewind') { scrubMove(-1); return true; }
+            if (action === 'right' || action === 'forward') { scrubMove(1); return true; }
+            if (action === 'select' || action === 'playpause') { scrubCommit(); return true; }
+            scrubEnd();
+            return true;
+        }
         if (action === 'select') {
             if (!player.ready && player.needsAuth) {
                 closePlayer();
@@ -5096,7 +5164,7 @@
         if (action === 'left' || action === 'rewind') { seek(-SEEK_STEP); return true; }
         if (action === 'right' || action === 'forward') { seek(SEEK_STEP); return true; }
         if (action === 'down') { openTrackBar(); return true; }
-        if (action === 'up') { showBar(); return true; }
+        if (action === 'up') { scrubBegin(); return true; }
         return false;
     }
 

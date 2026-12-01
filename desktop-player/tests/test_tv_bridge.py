@@ -1805,3 +1805,23 @@ def test_next_stage_is_warmed_while_the_current_one_plays():
     probe = source[source.index('function probeStreamFirstBytes('):source.index('function holdNotice(')]
     assert 'cancelFilmProbe(true)' in probe and 'if (!keepWarm) cancelWarmups()' in source
     assert 'AD_WARM_BYTES = 3 * 1024 * 1024' in source and 'AD_WARM_WAIT_MS = 3000' in source
+
+
+def test_player_controls_fade_together_and_the_timeline_can_be_scrubbed():
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    css = (ASSETS / 'tv-lite.css').read_text(encoding='utf-8')
+    html = (ASSETS / 'index.html').read_text(encoding='utf-8')
+    bar = source[source.index('function showBar() {'):source.index('/* Fine scrubbing')]
+    # the Back button hides with the bar, also during intro and pre-roll, never while paused / scrubbing / failed
+    assert "addClass(back, 'is-faded')" in bar and "removeClass(back, 'is-faded')" in bar
+    assert "player.phase === 'intro' || player.phase === 'ad'" in bar and 'player.scrubbing' in bar
+    assert '.lite-player-back.is-faded' in css and 'visibility: hidden' in css[css.index('.lite-player-back.is-faded'):]
+    # D-pad: Up arms the timeline, Left/Right move the cursor, OK commits, Back cancels
+    keys = source[source.index('function onPlayerKey('):source.index('/* ── Auth / Device Pairing')]
+    assert "if (action === 'up') { scrubBegin(); return true; }" in keys
+    assert 'scrubMove(-1)' in keys and 'scrubMove(1)' in keys and 'scrubCommit()' in keys
+    assert keys.index('player.scrubbing') < keys.index("if (action === 'select') {\n            if (!player.ready && player.needsAuth)")
+    # a click on the timeline still jumps to the clicked place; the target is tall enough to hit
+    assert "t.id === 'lite-progress'" in source and 'lite-progress-cursor' in html
+    assert 'padding: 12px 0' in css and 'is-hidden' in html[html.index('lite-progress-cursor'):html.index('lite-progress-cursor') + 80]
+    assert 'SCRUB_STEPS = [10, 30, 60, 180, 300]' in source

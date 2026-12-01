@@ -1312,3 +1312,41 @@ body.lite-native-plane .lite-video {
 .lite-debug-line.is-warn {
     color: #ffd180;
 }
+
+
+/* Controls fade together with the bar; a taller, easier-to-hit timeline; scrub cursor */
+.lite-player-back {
+    -webkit-transition: opacity 0.25s ease-out;
+    transition: opacity 0.25s ease-out;
+}
+
+.lite-player-back.is-faded {
+    opacity: 0;
+    visibility: hidden;
+}
+
+.lite-progress {
+    height: 8px;
+    padding: 12px 0;
+    margin-top: 2px;
+    box-sizing: content-box;
+    background: #1f2937;
+    background-clip: content-box;
+    border-radius: 0;
+    overflow: visible;
+}
+
+.lite-progress-cursor {
+    position: absolute;
+    top: 4px;
+    width: 4px;
+    height: 24px;
+    border-radius: 2px;
+    background: #ffffff;
+    -webkit-box-shadow: 0 0 6px rgba(0, 0, 0, 0.8);
+    box-shadow: 0 0 6px rgba(0, 0, 0, 0.8);
+}
+
+.lite-player-bar {
+    height: 138px;
+}
