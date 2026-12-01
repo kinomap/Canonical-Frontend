@@ -17,6 +17,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ApiError, apiClient } from '@/api/client'
+import { failText } from './tvPlayError'
 import { torrentPlaybackApi, torrentsApi } from '@/api/torrents'
 import { createHistoryWriter, getResume } from '@/api/watchHistory'
 import { useAuthStore } from '@/stores/auth'
@@ -790,17 +791,6 @@ async function exit() {
 }
 
 // ── Loading ───────────────────────────────────────────────────────────────────────────────────────────────
-function failText(error: unknown): string {
-  const code = error instanceof ApiError ? error.status : 0
-  if (code === 401) return 'Войдите в аккаунт: «Профиль» в меню ТВ.'
-  if (code === 403) return 'Просмотр доступен по подписке PRO. Оформите её в профиле на сайте.'
-  if (code === 409 && error instanceof ApiError && error.detail?.code === 'TV_MEDIA_UNSUPPORTED') {
-    return 'Этот файл не поддерживается телевизором. Выберите другой источник в карточке фильма.'
-  }
-  if (code === 404 || code === 409 || code === 425) return 'Видео ещё готовится. Попробуйте чуть позже.'
-  return 'Не удалось запустить видео. Нажмите OK, чтобы повторить.'
-}
-
 async function loadInfo(current: TvPlayTarget) {
   if (current.src === 'torrent') {
     const [detail, sources] = await Promise.allSettled([

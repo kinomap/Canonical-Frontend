@@ -11,12 +11,13 @@ import { useAuthStore } from '@/stores/auth'
 import { clearClientCache } from '@/api/client'
 import { useTvNavigation, type TvRow, type TvSelectTarget } from '@/composables/useTvNavigation'
 import { TV_DEVICE_LIMIT } from '@/lib/tvConnect'
+import { tvDevicesApi, tvPairingIdentity } from '@/lib/tvDevice'
 import { formatUserCode, phoneAuthUrl, pollDelayMs, tvPairingApi, PairingError, type PairingStart } from '@/lib/tvPairing'
 
 const TOKEN_KEY = 'tg_stream_access_token'
 const REDIRECT_DELAY_MS = 1500
 
-type Phase = 'loading' | 'waiting' | 'expired' | 'error' | 'success'
+type Phase = 'loading' | 'waiting' | 'expired' | 'error' | 'success' | 'limit'
 
 const router = useRouter()
 const auth = useAuthStore()
@@ -26,6 +27,15 @@ const phase = ref<Phase>('loading')
 const pairing = ref<PairingStart | null>(null)
 const secondsLeft = ref(0)
 const signingOut = ref(false)
+/** Real number of TV slots in use (server), shown next to the limit. */
+const tvCount = ref<number | null>(null)
+
+async function loadTvCount() {
+  try {
+    const list = await tvDevicesApi.list()
+    if (!disposed && typeof list.active_count === 'number') tvCount.value = list.active_count
+  } catch { /* the badge keeps its default */ }
+}
 
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 let countdownTimer: ReturnType<typeof setInterval> | undefined
@@ -59,7 +69,7 @@ const actions = computed<{ id: ActionId; label: string }[]>(() => {
   if (signedIn.value) return [{ id: 'catalog', label: 'Назад в каталог' }, { id: 'logout', label: signingOut.value ? 'Выходим…' : 'Выйти из аккаунта' }]
   if (phase.value === 'success') return []
   const list: { id: ActionId; label: string }[] = []
-  if (phase.value === 'expired' || phase.value === 'error') list.push({ id: 'refresh', label: 'Обновить код' })
+  if (phase.value === 'expired' || phase.value === 'error' || phase.value === 'limit') list.push({ id: 'refresh', label: 'Обновить код' })
   list.push({ id: 'catalog', label: 'Назад в каталог' })
   return list
 })
@@ -92,6 +102,12 @@ async function poll(id: number) {
     schedulePoll(id, pollDelayMs(current.interval))
   } catch (error) {
     if (id !== flowId) return
+    if (error instanceof PairingError && error.status === 409 && error.code === 'TV_DEVICE_LIMIT_REACHED') {
+      // Both slots belong to other TVs: stop polling and say so (the phone already got the same answer).
+      stopFlow()
+      phase.value = 'limit'
+      return
+    }
     if (error instanceof PairingError && (error.status === 410 || error.status === 401)) {
       stopFlow()
       phase.value = 'expired'
@@ -109,6 +125,7 @@ function onAuthorized(token: string) {
   clearClientCache()
   phase.value = 'success'
   void auth.fetchCurrentUser()
+  void loadTvCount()
   redirectTimer = setTimeout(() => { if (!disposed) void router.replace('/tv') }, REDIRECT_DELAY_MS)
 }
 
@@ -118,7 +135,7 @@ async function startPairing() {
   phase.value = 'loading'
   pairing.value = null
   try {
-    const started = await tvPairingApi.start()
+    const started = await tvPairingApi.start(tvPairingIdentity())
     if (id !== flowId || disposed) return
     pairing.value = started
     secondsLeft.value = Math.max(0, Math.floor(started.expires_in))
@@ -177,6 +194,7 @@ onMounted(() => {
   document.documentElement.classList.add('tv-mode')
   if (auth.isAuthenticated.value) {
     if (!auth.user.value) void auth.fetchCurrentUser()
+    void loadTvCount()
   } else {
     void startPairing()
   }
@@ -205,7 +223,7 @@ onBeforeUnmount(() => {
       <div class="tv-profile-text">
         <h2 id="tv-profile-name">{{ userName }}</h2>
         <p v-if="auth.user.value?.email" class="tv-muted">{{ auth.user.value.email }}</p>
-        <span class="tv-badge" data-testid="tv-device-badge">Активно ТВ-устройство (1 из {{ TV_DEVICE_LIMIT }})</span>
+        <span class="tv-badge" data-testid="tv-device-badge">Активно ТВ-устройство ({{ tvCount ?? 1 }} из {{ TV_DEVICE_LIMIT }})</span>
       </div>
     </section>
 
@@ -233,6 +251,7 @@ onBeforeUnmount(() => {
       <div class="tv-pairing-text">
         <h2 id="tv-pairing-title">Войдите с телефона</h2>
         <p v-if="phase === 'loading'" class="tv-muted" role="status">Получаем код входа…</p>
+        <p v-else-if="phase === 'limit'" class="tv-error" role="alert" data-testid="tv-auth-limit">К аккаунту уже привязано {{ TV_DEVICE_LIMIT }} телевизора. Отвяжите ненужный в Профиле (Безопасность → Телевизоры) или в KINOSOTA Player и нажмите «Обновить код».</p>
         <p v-else-if="phase === 'error'" class="tv-error" role="alert" data-testid="tv-auth-error">Не удалось получить код входа. Проверьте интернет и обновите код.</p>
         <template v-else>
           <p class="tv-code" data-testid="tv-auth-code" :aria-label="`Код входа ${pairing?.user_code ?? ''}`">{{ userCode }}</p>

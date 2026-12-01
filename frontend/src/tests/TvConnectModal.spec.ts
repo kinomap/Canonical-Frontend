@@ -37,7 +37,7 @@ describe('TvConnectModal.vue', () => {
     for (const platform of MSX_PLATFORMS) expect(step.text()).toContain(platform)
     expect(step.text()).toContain('Settings → Start Parameter')
     expect(step.get('[data-testid="tv-start-parameter"]').text()).toBe(MSX_START_PARAMETER)
-    expect(MSX_START_PARAMETER).toBe('kinosota.devs.surf')
+    expect(MSX_START_PARAMETER).toBe('www.kinosota.devs.surf')
   })
 
   it('explains step 2: the «ВОЙТИ В KINOSOTA» button on the TV', () => {
@@ -101,7 +101,7 @@ describe('TvConnectModal.vue', () => {
     await wrapper.get('[data-testid="tv-copy-parameter"]').trigger('click')
     await Promise.resolve()
     await nextTick()
-    expect(writeText).toHaveBeenCalledWith('kinosota.devs.surf')
+    expect(writeText).toHaveBeenCalledWith('www.kinosota.devs.surf')
     expect(label()).toBe('Скопировано')
 
     vi.advanceTimersByTime(2000)

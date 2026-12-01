@@ -14,6 +14,7 @@ export async function accountApi(path: string, method = 'GET', body?: unknown, o
   throw Object.assign(new Error(tr('Войдите, чтобы продолжить','Sign in to continue')),{status:401,code:'SESSION_EXPIRED'})
  }
  const d=await r.json().catch(()=>({}))
+ if(!r.ok&&d.detail&&typeof d.detail==='object'&&typeof d.detail.message==='string'){const e=new Error(d.detail.message) as Error & {code:string;status:number};e.code=String(d.detail.code||'');e.status=r.status;throw e}
  if(!r.ok){const code=typeof d.detail==='string'?d.detail:'';const messages:Record<string,string>={PAYMENT_METHOD_UNAVAILABLE:tr('Этот способ оплаты временно настраивается. Выберите другой.','This payment method is being set up. Choose another.'),CHAIN_UNAVAILABLE:tr('Сеть оплаты временно недоступна. Средства не отправлены. Повторите позже.','The payment network is temporarily unavailable. No funds were sent. Try again later.'),PAYMENT_ADDRESS_INVALID:tr('Проверьте адрес и выбранную сеть.','Check the address and network.'),PAYMENT_AMOUNT_POOL_EXHAUSTED:tr('Свободные счета временно недоступны. Выберите другой способ.','Invoices are temporarily unavailable. Choose another method.')};const e=new Error(messages[code]||errorText(code)) as Error & {code:string};e.code=typeof d.detail==='string'?d.detail:'';throw e}
  return d
 }

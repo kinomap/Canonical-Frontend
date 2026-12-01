@@ -14,7 +14,10 @@ export interface PairingStart {
 
 export type PairingExchange =
   | { status: 'pending' }
-  | { status: 'authorized'; access_token: string }
+  | { status: 'authorized'; access_token: string; tv_device?: { id: string; name: string } }
+
+/** What a TV tells the server about itself: it takes (or re-uses) one of the account's 2 TV slots. */
+export interface TvPairingIdentity { client_kind: 'tv'; device_id: string; device_name: string }
 
 export class PairingError extends Error {
   constructor(public status: number, public code: string) {
@@ -55,11 +58,11 @@ async function pairingRequest<T>(path: string, body?: unknown): Promise<T> {
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   const data = await response.json().catch(() => ({}))
-  if (!response.ok) throw new PairingError(response.status, typeof data?.detail === 'string' ? data.detail : '')
+  if (!response.ok) throw new PairingError(response.status, typeof data?.detail === 'string' ? data.detail : typeof data?.detail?.code === 'string' ? data.detail.code : '')
   return data as T
 }
 
 export const tvPairingApi = {
-  start: () => pairingRequest<PairingStart>('start'),
+  start: (identity?: TvPairingIdentity) => pairingRequest<PairingStart>('start', identity),
   exchange: (deviceCode: string) => pairingRequest<PairingExchange>('exchange', { device_code: deviceCode }),
 }

@@ -150,6 +150,32 @@ describe('TvAuthView.vue', () => {
     expect(pairing.exchange).toHaveBeenCalledTimes(1)
   })
 
+  it('tells the server which TV this is (stable device id, name) so it takes one of the 2 slots', async () => {
+    await mountAuth()
+    const identity = pairing.start.mock.calls[0][0]
+    expect(identity).toMatchObject({ client_kind: 'tv' })
+    expect(identity.device_id).toMatch(/^[A-Za-z0-9_.:-]{8,128}$/)
+    expect(typeof identity.device_name).toBe('string')
+    expect(localStorage.getItem('kinosota_tv_device_id')).toBe(identity.device_id)
+    wrapper!.unmount()
+    await mountAuth()
+    expect(pairing.start.mock.calls[1][0].device_id).toBe(identity.device_id)
+  })
+
+  it('stops polling and explains the 2-TV limit when both slots belong to other TVs', async () => {
+    pairing.exchange.mockRejectedValueOnce(new PairingError(409, 'TV_DEVICE_LIMIT_REACHED'))
+    await mountAuth()
+    await vi.advanceTimersByTimeAsync(5000)
+    const text = wrapper!.get('[data-testid="tv-auth-limit"]').text()
+    expect(text).toContain('уже привязано 2 телевизора')
+    expect(wrapper!.find('[data-testid="tv-auth-timer"]').exists()).toBe(false)
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(pairing.exchange).toHaveBeenCalledTimes(1)
+    await wrapper!.get('[data-testid="tv-auth-refresh"]').trigger('click')
+    await flushPromises()
+    expect(pairing.start).toHaveBeenCalledTimes(2)
+  })
+
   it('keeps waiting through a network error', async () => {
     pairing.exchange.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValue({ status: 'pending' })
     await mountAuth()
