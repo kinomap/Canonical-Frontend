@@ -1990,6 +1990,8 @@ def test_warm_buffer_serves_the_head_from_ram_and_the_rest_from_the_node(rig, mo
     from kinosota_player import tv_buffer
     monkeypatch.setitem(tv_buffer.WARM_LIMITS, 'film', 64 * 1024)
     monkeypatch.setattr(tv_buffer, 'WARM_READY_BYTES', 32 * 1024)
+    monkeypatch.setattr(tv_buffer, 'WARM_TAIL_BYTES', 16 * 1024)
+    monkeypatch.setattr(tv_buffer, 'WARM_TAIL_AFTER', 16 * 1024)
     bridge, up = rig('tok')
     seen = []
     film_upstream(up, seen)
@@ -1997,31 +1999,117 @@ def test_warm_buffer_serves_the_head_from_ram_and_the_rest_from_the_node(rig, mo
     k = bridge.key
     media_id = bridge.registry.register(NODE + '/stream/film?token=SIGNED')
     path = '/tv/%s/media/%s' % (k, media_id)
+    tail_from = len(FILM) - 16 * 1024
     assert call(bridge, 'POST', '/tv/%s/api/v1/bridge/warm' % k, body={'items': [{'media_id': media_id, 'role': 'film'}]}, headers=TV)[0] == 200
-    state = wait_warm(bridge, media_id, k, 'done')
+    wait_warm(bridge, media_id, k, 'done')
+    state = wait_warm(bridge, media_id, k, 'ready')
     assert state['bytes'] == 64 * 1024 and state['total'] == len(FILM) and state['done'] is True and state['error'] is None
-    assert state['ready'] is True and 'http' not in json.dumps(state) and 'SIGNED' not in json.dumps(state)
+    assert state['ready'] is True and state['tail'] == 16 * 1024 and 'http' not in json.dumps(state) and 'SIGNED' not in json.dumps(state)
     warm_requests = len(seen)
-    assert seen[0].headers['range'] == 'bytes=0-%d' % (64 * 1024 - 1)
+    assert warm_requests == 2 and seen[0].headers['range'] == 'bytes=0-%d' % (64 * 1024 - 1)
+    assert seen[1].headers['range'] == 'bytes=%d-%d' % (tail_from, len(FILM) - 1)   # moov / Cues pre-fetch
     # inside the warmed head: nothing is asked from the node again
     status, headers, body = call(bridge, 'GET', path, headers={'Range': 'bytes=1000-1999'})
     assert status == 206 and body == FILM[1000:2000] and headers['content-range'] == 'bytes 1000-1999/%d' % len(FILM)
     assert len(seen) == warm_requests
-    # whole file: head from RAM, the rest continues from the node right after the head
+    # whole file: head from RAM, the middle from the node right after the head, the tail from RAM again
     status, headers, body = call(bridge, 'GET', path)
     assert status == 200 and body == FILM and int(headers['content-length']) == len(FILM)
-    assert len(seen) == warm_requests + 1 and seen[-1].headers['range'] == 'bytes=%d-' % (64 * 1024)
-    # a range that crosses the end of the head, a seek far beyond it and a tail range
+    assert len(seen) == warm_requests + 1 and seen[-1].headers['range'] == 'bytes=%d-%d' % (64 * 1024, tail_from - 1)
+    # a range that crosses the end of the head, a tail range (RAM) and a seek beyond the end
     status, headers, body = call(bridge, 'GET', path, headers={'Range': 'bytes=65000-70000'})
     assert status == 206 and body == FILM[65000:70001] and headers['content-range'] == 'bytes 65000-70000/%d' % len(FILM)
+    assert seen[-1].headers['range'] == 'bytes=65536-70000'
+    asked = len(seen)
     status, _h, body = call(bridge, 'GET', path, headers={'Range': 'bytes=%d-' % (len(FILM) - 100)})
-    assert status == 206 and body == FILM[-100:]
+    assert status == 206 and body == FILM[-100:] and len(seen) == asked
     assert call(bridge, 'GET', path, headers={'Range': 'bytes=%d-' % (len(FILM) + 5)})[0] == 416
     # RAM goes back with the connections
-    assert bridge.buffer.held_bytes == 64 * 1024
+    assert bridge.buffer.held_bytes == 64 * 1024 + 16 * 1024
     bridge.drop_streams()
     assert bridge.buffer.held_bytes == 0 and bridge.buffer.get(media_id) is None
     assert call(bridge, 'GET', path, headers={'Range': 'bytes=0-9'})[2] == FILM[:10]  # plain proxy again
+
+
+def test_film_and_ad_are_ready_only_at_the_real_threshold_with_the_tail_not_at_3_mib():
+    from kinosota_player import tv_buffer
+    from kinosota_player.tv_buffer import MIB, WarmEntry
+    assert tv_buffer.WARM_LIMITS == {'ad': 16 * MIB, 'film': 16 * MIB} and tv_buffer.WARM_TOTAL_LIMIT == 32 * MIB
+    assert 6 * MIB <= tv_buffer.WARM_READY_BYTES <= 8 * MIB and tv_buffer.WARM_TAIL_BYTES == 512 * 1024
+    for role in ('film', 'ad'):
+        entry = WarmEntry('m' * 12, role, tv_buffer.WARM_LIMITS[role])
+        entry.status, entry.total = 206, 900 * MIB
+        entry.data = bytearray(3 * MIB)
+        assert entry.snapshot()['ready'] is False                        # the old 3 MiB "ready" no longer fools the intro gate
+        entry.data = bytearray(tv_buffer.WARM_READY_BYTES)
+        assert entry.tail_wanted and entry.snapshot()['ready'] is False  # the moov / Cues tail is not in RAM yet
+        entry.tail_done = True
+        assert entry.snapshot()['ready'] is True
+    small = WarmEntry('s' * 12, 'ad', tv_buffer.WARM_LIMITS['ad'])
+    small.status, small.total = 200, 5 * MIB
+    small.data = bytearray(5 * MIB - 1)
+    assert small.snapshot()['ready'] is False
+    small.data = bytearray(5 * MIB)                                      # 100 % of a small pre-roll
+    assert not small.tail_wanted and small.snapshot()['ready'] is True
+
+
+def test_tail_and_head_requests_are_answered_from_ram_without_the_node(rig, monkeypatch):
+    from kinosota_player import tv_buffer
+    monkeypatch.setitem(tv_buffer.WARM_LIMITS, 'film', 64 * 1024)
+    monkeypatch.setattr(tv_buffer, 'WARM_READY_BYTES', 32 * 1024)
+    monkeypatch.setattr(tv_buffer, 'WARM_TAIL_BYTES', 32 * 1024)
+    monkeypatch.setattr(tv_buffer, 'WARM_TAIL_AFTER', 16 * 1024)
+    bridge, up = rig('tok')
+    seen = []
+    film_upstream(up, seen)
+    bridge.start()
+    k = bridge.key
+    media_id = bridge.registry.register(NODE + '/stream/film?token=SIGNED')
+    path = '/tv/%s/media/%s' % (k, media_id)
+    call(bridge, 'POST', '/tv/%s/api/v1/bridge/warm' % k, body={'media_id': media_id, 'role': 'film'}, headers=TV)
+    assert wait_warm(bridge, media_id, k)['tail'] == 32 * 1024
+    asked = len(seen)
+    # AVPlay seeks to the end right after opening (moov / Cues): RAM, no cold request to the node
+    status, headers, body = call(bridge, 'GET', path, headers={'Range': 'bytes=%d-' % (len(FILM) - 32 * 1024)})
+    assert status == 206 and body == FILM[-32 * 1024:] and headers['content-range'] == 'bytes %d-%d/%d' % (len(FILM) - 32 * 1024, len(FILM) - 1, len(FILM))
+    status, _h, body = call(bridge, 'GET', path, headers={'Range': 'bytes=%d-%d' % (len(FILM) - 5000, len(FILM) - 4001)})
+    assert status == 206 and body == FILM[-5000:-4000]
+    # HEAD: size, type and ETag straight from the warm entry
+    status, headers, body = call(bridge, 'HEAD', path)
+    assert status == 200 and body == b'' and int(headers['content-length']) == len(FILM) and headers['accept-ranges'] == 'bytes' and headers['etag'] == '"abc"'
+    status, headers, _b = call(bridge, 'HEAD', path, headers={'Range': 'bytes=100000-'})
+    assert status == 206 and headers['content-range'] == 'bytes 100000-%d/%d' % (len(FILM) - 1, len(FILM))
+    assert len(seen) == asked
+    assert bridge.buffer.held_bytes == 96 * 1024
+    bridge.drop_streams()
+    assert bridge.buffer.held_bytes == 0
+
+
+def test_serve_tail_survives_a_transient_503_right_after_the_warm_head(rig, monkeypatch):
+    from kinosota_player import tv_bridge, tv_buffer
+    monkeypatch.setitem(tv_buffer.WARM_LIMITS, 'film', 64 * 1024)
+    monkeypatch.setattr(tv_buffer, 'WARM_READY_BYTES', 32 * 1024)
+    monkeypatch.setattr(tv_buffer, 'WARM_TAIL_BYTES', 16 * 1024)
+    monkeypatch.setattr(tv_buffer, 'WARM_TAIL_AFTER', 16 * 1024)
+    monkeypatch.setattr(tv_bridge, 'TAIL_RETRY_DELAY', 0.01)
+    bridge, up = rig('tok')
+    flaky = {'left': 2, 'seen': 0}
+
+    def node_hiccup(request):
+        if not request.headers.get('range', '').startswith('bytes=%d-' % (64 * 1024)) or flaky['left'] <= 0:
+            return False
+        flaky['left'] -= 1
+        flaky['seen'] += 1
+        return True
+    up.routes.append((node_hiccup, httpx.Response(503)))
+    film_upstream(up)
+    bridge.start()
+    k = bridge.key
+    media_id = bridge.registry.register(NODE + '/stream/film')
+    call(bridge, 'POST', '/tv/%s/api/v1/bridge/warm' % k, body={'media_id': media_id, 'role': 'film'}, headers=TV)
+    assert wait_warm(bridge, media_id, k)['ready'] is True
+    status, headers, body = call(bridge, 'GET', '/tv/%s/media/%s' % (k, media_id))
+    assert status == 200 and body == FILM and flaky['seen'] == 2   # two 503s on the seam, then the node answered
 
 
 def test_warm_refuses_foreign_ids_roles_and_unpaired_tvs_and_stop_frees_ram(rig):
@@ -2076,6 +2164,54 @@ def test_diag_ring_keeps_event_timings_without_urls(rig):
     assert json.loads(call(bridge, 'POST', '/tv/%s/api/v1/bridge/diag' % k, body={'events': events}, headers=TV)[2]) == {'added': 2}
     out = json.loads(call(bridge, 'GET', '/tv/%s/api/v1/bridge/diag' % k, headers=TV)[2])['events']
     assert [e['e'] for e in out] == ['click_play', 'intro_ev7_frame'] and out[1]['t'] == 1520 and 'SECRET' not in json.dumps(out) and '[url]' in out[1]['d']
+
+
+def test_localize_intro_serves_the_clip_its_poster_and_its_still_from_this_pc(rig, tmp_path):
+    bridge, up = rig('tok')
+    clip, poster, still = tmp_path / 'v8.mp4', tmp_path / 'v8-poster.jpg', tmp_path / 'v8-still.jpg'
+    clip.write_bytes(FILM[:4000])
+    poster.write_bytes(b'\xff\xd8poster')
+    still.write_bytes(b'\xff\xd8still')
+
+    class Intro:
+        def files(self, version):
+            return {'video': clip, 'poster': poster, 'still': still}
+    bridge.intro = Intro()
+    bridge.start()
+    k = bridge.key
+    parsed = {'enabled': True, 'is_custom': True, 'version': 'v8'}
+    data = bridge.localize_intro(parsed, {'enabled': True, 'video_url': '/tv/%s/media/v' % k, 'poster_url': '/tv/%s/media/p' % k, 'still_url': '/tv/%s/media/s' % k})
+    for key in ('video_url', 'poster_url', 'still_url'):
+        assert data[key].startswith('/tv/%s/media/' % k) and len(data[key]) > len('/tv/%s/media/s' % k)
+    assert len({data['video_url'], data['poster_url'], data['still_url']}) == 3
+    before = len(up.requests)
+    status, headers, body = call(bridge, 'GET', data['poster_url'])
+    assert status == 200 and body == b'\xff\xd8poster' and headers['content-type'] == 'image/jpeg'
+    assert call(bridge, 'GET', data['still_url'])[2] == b'\xff\xd8still'
+    assert call(bridge, 'GET', data['video_url'])[2] == FILM[:4000]
+    assert len(up.requests) == before
+    # a missing still keeps the server's link; no poster in the answer: nothing is added
+    still.unlink()
+    again = bridge.localize_intro(parsed, {'video_url': 'x', 'still_url': 'srv-still'})
+    assert again['still_url'] == 'srv-still' and 'poster_url' not in again and again['video_url'] != 'x'
+
+
+def test_copy_tv_log_button_puts_a_clean_timeline_on_the_clipboard_and_in_the_log(window, caplog):
+    import logging
+    make, qt = window
+    w = make('tok')
+    w.tv.diag_button.click()
+    assert 'empty' in w.tv.message.text() or 'пуст' in w.tv.message.text()
+    w.tv_bridge.diag.add([{'t': 1000, 'e': 'intro_open'}, {'t': 2480, 'e': 'intro_ev7_frame', 'd': 'https://tg-node-1.scenrix.com/x?token=SECRET'},
+                          {'t': 7600, 'e': 'veil_fade', 'd': 'token=abc|ms=650'}])
+    with caplog.at_level(logging.INFO, logger='kinosota.tv_diag'):
+        w.tv.diag_button.click()
+    text = QApplication.clipboard().text()
+    lines = text.splitlines()
+    assert lines[0].startswith('KINOSOTA Player 0.3.6') and 'intro_open' in lines[1] and lines[2].split()[0] == '1480'
+    assert 'veil_fade' in lines[3] and lines[3].split()[0] == '6600' and 'ms=650' in lines[3]
+    assert 'SECRET' not in text and 'tg-node' not in text and 'abc' not in text
+    assert '3' in w.tv.message.text() and 'SECRET' not in caplog.text and 'intro_ev7_frame' in caplog.text
 
 
 def test_cached_intro_is_served_from_this_pc_with_range(rig, tmp_path):

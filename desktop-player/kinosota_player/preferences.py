@@ -265,7 +265,7 @@ TEXT.update({
  'Активных подключений:':'Active connections:','Start Parameter для Media Station X':'Start Parameter for Media Station X',
  'Включите ТВ-мост, чтобы получить адрес':'Turn on the TV bridge to get the address',
  'Media Station X → Настройки → Start Parameter. Адрес содержит личный ключ: не публикуйте его.':'Media Station X → Settings → Start Parameter. The address contains your personal key: do not share it.',
- 'Сбросить ключ':'Reset key','Адрес скопирован.':'Address copied.',
+ 'Сбросить ключ':'Reset key','Скопировать лог ТВ':'Copy TV log','Лог ТВ скопирован, событий: %d.':'TV log copied, events: %d.','Лог ТВ пока пуст: запустите фильм на телевизоре и скопируйте снова.':'The TV log is empty: start a film on the TV and copy again.','Адрес скопирован.':'Address copied.',
  'Ключ сброшен: старый адрес больше не работает. Введите новый на телевизоре.':'Key reset: the old address no longer works. Enter the new one on the TV.',
  'Не удалось запустить ТВ-мост: порт недоступен.':'Could not start the TV bridge: the port is unavailable.',
  'Открыть KINOSOTA Player':'Open KINOSOTA Player','Остановить ТВ-мост':'Stop the TV bridge','Выйти из приложения':'Quit',
@@ -293,6 +293,7 @@ TEXT.update({
 
 # 0.3.3: two-phase TV pairing (no ghost TVs), reconnect without a code, honest firewall check, first-run guidance.
 # 0.3.5: Orsay seamless prestart: PC-bridge RAM pre-fetch, intro >= 5 s from its first frame, fade before the decoder stops, no buffering text before the first frame.
+# 0.3.6: Orsay true seamless prestart: honest intro gate (>= 5 s of live clip or the full clip), stepped JS fades on every seam, 8 MiB + tail RAM readiness, HEAD/tail from RAM, "Copy TV log".
 # 0.3.4: tv-lite (Samsung Orsay): ad and film warm-up, rewind cursor, season/episode pickers with next-episode, real file size on the catalogue card.
 # 0.3.2: cross-platform firewall diagnostics, OS rules and clear viewer guidance.
 TEXT.update({

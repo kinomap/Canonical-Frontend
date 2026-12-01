@@ -6,9 +6,15 @@ The Orsay AVPlay has its own HTTP stack with no cache shared with the page, so w
 PC downloads the head of the pre-roll and of the film in the background; when AVPlay asks for it the bridge answers
 from RAM at LAN speed and continues from the node right after the buffered head.
 
-Hard limits: at most one buffer per role, ``ad`` <= 16 MiB, ``film`` <= 8 MiB, 24 MiB in total; every buffer is freed on
-a new warm of the same role, ``clear``, ``drop_streams``, key reset and ``stop``.
+0.3.6: a stage is "ready" only when AVPlay can really start without buffering: at least ``WARM_READY_BYTES`` (8 MiB, or
+the whole head of a smaller file) are in RAM AND, for a file longer than the head, its last ``WARM_TAIL_BYTES`` (the MP4
+``moov`` / MKV ``Cues`` that AVPlay seeks to right after opening) are in RAM too. ``HEAD`` requests and ranges inside the
+head or the tail are answered from RAM without a round trip to the node.
+
+Hard limits: at most one buffer per role, ``ad`` <= 16 MiB, ``film`` <= 16 MiB (+ <= 512 KiB tail each), 32 MiB of heads in
+total; every buffer is freed on a new warm of the same role, ``clear``, ``drop_streams``, key reset and ``stop``.
 """
+import logging
 import re
 import threading
 import time
@@ -17,14 +23,18 @@ from collections import deque
 import httpx
 
 MIB = 1024 * 1024
-WARM_LIMITS = {'ad': 16 * MIB, 'film': 8 * MIB}
-WARM_TOTAL_LIMIT = 24 * MIB
-WARM_READY_BYTES = 3 * MIB          # the TV may start when this much (or the whole file) is in RAM
+KIB = 1024
+WARM_LIMITS = {'ad': 16 * MIB, 'film': 16 * MIB}
+WARM_TOTAL_LIMIT = 32 * MIB
+WARM_READY_BYTES = 8 * MIB          # the TV may start when this much (or the whole head of a smaller file) is in RAM
+WARM_TAIL_BYTES = 512 * KIB         # the end of a long file (MP4 moov / MKV Cues + SeekHead) is kept in RAM as well
+WARM_TAIL_AFTER = 256 * KIB         # the tail is asked for once this much of the head arrived (in parallel with the head)
 WARM_WAIT_LIMIT = 120.0             # a cold torrent is retried for this long
 WARM_RETRY_DELAY = 2.0
 WARM_SERVE_WAIT = 4.0               # AVPlay waits this long for bytes that are still arriving
 WARM_CHUNK = 64 * 1024
 DIAG_LIMIT = 600
+DIAG_LOG = logging.getLogger('kinosota.tv_diag')
 MEDIA_ID_RE = re.compile(r'^[A-Za-z0-9_\-]{8,40}$')
 RANGE_ONE_RE = re.compile(r'^bytes=(\d+)-(\d*)$')
 EVENT_RE = re.compile(r'^[a-z0-9_]{1,40}$')
@@ -47,19 +57,42 @@ class WarmEntry:
         self.cancelled = threading.Event()
         self.response = None
         self.thread = None
+        # the last bytes of a file longer than the head (moov / Cues), fetched by a second, short request
+        self.tail = bytearray()
+        self.tail_start = None
+        self.tail_done = False
+        self.tail_error = None
+        self.tail_response = None
+        self.tail_thread = None
 
     @property
     def target(self):
         """How many head bytes this entry is going to hold when it is done."""
         return min(self.limit, self.total) if self.total else self.limit
 
+    @property
+    def tail_wanted(self):
+        """A ranged file longer than the head: AVPlay will seek to its end right after opening it."""
+        return bool(self.total) and self.status == 206 and self.total > self.limit
+
+    def _ready_locked(self):
+        size = len(self.data)
+        total = self.total
+        if not total or self.status not in (200, 206) or size <= 0:
+            return False
+        if size < min(WARM_READY_BYTES, self.target):
+            return False
+        # the tail is part of "ready" while it is being fetched; a tail that could not be fetched is served by the node
+        return not self.tail_wanted or self.tail_done
+
     def snapshot(self):
         with self.cond:
             size = len(self.data)
-            total = self.total
-            ready = bool(total) and self.status in (200, 206) and size >= min(WARM_READY_BYTES, total) and size > 0
+            ready = self._ready_locked()
             error = None if ready else self.error
-            return {'bytes': size, 'total': total, 'ready': ready, 'done': self.done, 'error': error, 'status': self.status}
+            tail = len(self.tail) if self.tail_done and self.tail_error is None else 0
+            return {'bytes': size, 'total': self.total, 'ready': ready, 'done': self.done, 'error': error, 'status': self.status,
+                    'tail': tail}
 
 
 class MediaBuffer:
@@ -125,21 +158,23 @@ class MediaBuffer:
         total = 0
         for entry in entries:
             with entry.cond:
-                total += len(entry.data)
+                total += len(entry.data) + len(entry.tail)
         return total
 
     @staticmethod
     def _cancel(entry):
         entry.cancelled.set()
-        response = entry.response
-        if response is not None:
-            try:
-                response.close()
-            except Exception:
-                pass
+        for response in (entry.response, entry.tail_response):
+            if response is not None:
+                try:
+                    response.close()
+                except Exception:
+                    pass
         with entry.cond:
             entry.data = bytearray()   # the RAM goes back at once
+            entry.tail = bytearray()
             entry.done = True
+            entry.tail_done = True
             entry.cond.notify_all()
 
     # ----- download thread -----
@@ -212,12 +247,16 @@ class MediaBuffer:
                         break
                     entry.data += chunk[:room]
                     entry.cond.notify_all()
-                    if len(entry.data) >= want:
-                        break
+                    have = len(entry.data)
+                if have >= min(WARM_TAIL_AFTER, want):
+                    self._start_tail(entry, url)
+                if have >= want:
+                    break
             with entry.cond:
                 if len(entry.data) < want and not entry.cancelled.is_set():
                     entry.error = 'short'
                     return 'retry'
+            self._start_tail(entry, url)
             return 'ok'
         except (httpx.HTTPError, httpx.StreamError, OSError):
             with entry.cond:
@@ -225,6 +264,87 @@ class MediaBuffer:
             return 'retry'
         finally:
             entry.response = None
+            try:
+                response.close()
+            except Exception:
+                pass
+
+    # ----- tail (moov / Cues) -----
+    def _start_tail(self, entry, url):
+        """Once per entry: fetch the last WARM_TAIL_BYTES of a ranged file longer than the head, next to the head."""
+        with entry.cond:
+            if entry.tail_thread is not None or entry.cancelled.is_set() or not entry.tail_wanted:
+                return
+            entry.tail_start = max(entry.limit, entry.total - WARM_TAIL_BYTES)
+            entry.tail_thread = threading.Thread(target=self._run_tail, args=(entry, url), name='kinosota-tv-tail-' + entry.role, daemon=True)
+        entry.tail_thread.start()
+
+    def _run_tail(self, entry, url):
+        deadline = self.clock() + WARM_WAIT_LIMIT
+        try:
+            while not entry.cancelled.is_set():
+                outcome = self._attempt_tail(entry, url)
+                if outcome in ('ok', 'fatal') or entry.cancelled.is_set() or self.clock() >= deadline:
+                    break
+                self.sleep(WARM_RETRY_DELAY)
+        finally:
+            with entry.cond:
+                if len(entry.tail) < entry.total - entry.tail_start:
+                    entry.tail = bytearray()          # a partial tail is never served
+                    entry.tail_error = entry.tail_error or 'no_data'
+                entry.tail_done = True
+                entry.cond.notify_all()
+
+    def _attempt_tail(self, entry, url):
+        http = self.bridge._http
+        if http is None:
+            return 'fatal'
+        start, last = entry.tail_start, entry.total - 1
+        headers = {'Accept-Encoding': 'identity', 'Range': 'bytes=%d-%d' % (start, last)}
+        try:
+            response = http.send(http.build_request('GET', url, headers=headers), stream=True)
+        except httpx.HTTPError:
+            with entry.cond:
+                entry.tail_error = 'upstream_unavailable'
+            return 'retry'
+        entry.tail_response = response
+        try:
+            status = response.status_code
+            if status != 206:
+                with entry.cond:
+                    entry.tail_error = 'http_%d' % status
+                transient = status >= 500 or status in (408, 425, 429)
+                return 'retry' if transient else 'fatal'
+            match = re.match(r'^bytes (\d+)-(\d+)/(\d+)$', response.headers.get('content-range', ''))
+            if not match or int(match.group(1)) != start or int(match.group(3)) != entry.total:
+                with entry.cond:
+                    entry.tail_error = 'bad_range'
+                return 'fatal'
+            want = entry.total - start
+            buf = bytearray()
+            for chunk in self._chunks(response):
+                if entry.cancelled.is_set():
+                    return 'fatal'
+                buf += chunk[:want - len(buf)]
+                if len(buf) >= want:
+                    break
+            if len(buf) < want:
+                with entry.cond:
+                    entry.tail_error = 'short'
+                return 'retry'
+            with entry.cond:
+                if entry.cancelled.is_set():
+                    return 'fatal'
+                entry.tail = buf
+                entry.tail_error = None
+                entry.cond.notify_all()
+            return 'ok'
+        except (httpx.HTTPError, httpx.StreamError, OSError):
+            with entry.cond:
+                entry.tail_error = 'interrupted'
+            return 'retry'
+        finally:
+            entry.tail_response = None
             try:
                 response.close()
             except Exception:
@@ -241,8 +361,8 @@ class MediaBuffer:
 
     # ----- serving -----
     @staticmethod
-    def plan(entry, range_header):
-        """(status, start, end) of a request that can start from RAM, else None."""
+    def describe(entry, range_header):
+        """(status, start, end) for any valid single range of a warmed file (``HEAD`` answers), else None."""
         total = entry.total
         if not total or entry.status not in (200, 206) or entry.cancelled.is_set():
             return None
@@ -256,15 +376,41 @@ class MediaBuffer:
         if start >= total:
             return 416, start, end
         end = min(end, total - 1)
-        if end < start or start >= entry.target:
-            return None   # beyond the warmed head: the plain proxy serves it
+        if end < start:
+            return None
         return 206, start, end
+
+    @staticmethod
+    def plan(entry, range_header):
+        """(status, start, end) of a request that can start from RAM (inside the head or the tail), else None."""
+        described = MediaBuffer.describe(entry, range_header)
+        if described is None or described[0] == 416:
+            return described
+        start = described[1]
+        if start < entry.target or MediaBuffer.in_tail(entry, start):
+            return described
+        return None   # between the head and the tail: the plain proxy serves it
+
+    @staticmethod
+    def in_tail(entry, position):
+        """The tail covers ``position`` (it may still be arriving)."""
+        with entry.cond:
+            if entry.tail_start is None or position < entry.tail_start or position >= (entry.total or 0):
+                return False
+            return not (entry.tail_done and entry.tail_error is not None)
 
     @staticmethod
     def wait_for(entry, position, limit=WARM_SERVE_WAIT):
         """True when RAM holds the byte at ``position`` (waiting for the download if it is still running)."""
         end = time.monotonic() + limit
         with entry.cond:
+            if position >= entry.target and entry.tail_start is not None and position >= entry.tail_start:
+                while not entry.tail_done and not entry.cancelled.is_set():
+                    left = end - time.monotonic()
+                    if left <= 0:
+                        break
+                    entry.cond.wait(left)
+                return entry.tail_error is None and position - entry.tail_start < len(entry.tail)
             while len(entry.data) <= position and not entry.done and not entry.cancelled.is_set():
                 left = end - time.monotonic()
                 if left <= 0:
@@ -275,6 +421,9 @@ class MediaBuffer:
     @staticmethod
     def read(entry, position, wanted):
         with entry.cond:
+            if position >= len(entry.data) and entry.tail_start is not None and position >= entry.tail_start:
+                offset = position - entry.tail_start
+                return bytes(entry.tail[offset:offset + wanted])
             return bytes(entry.data[position:position + wanted])
 
 
@@ -289,6 +438,7 @@ class DiagLog:
         if not isinstance(raw, list):
             return 0
         added = 0
+        accepted = []
         with self._lock:
             for item in raw[:100]:
                 if not isinstance(item, dict):
@@ -298,15 +448,50 @@ class DiagLog:
                 if not isinstance(name, str) or not EVENT_RE.match(name) or isinstance(at, bool) or not isinstance(at, (int, float)):
                     continue
                 detail = item.get('d')
-                detail = re.sub(r'https?://\S+', '[url]', str(detail))[:120] if detail is not None else ''
-                self._events.append({'t': int(at), 'e': name, 'd': detail})
+                detail = _clean_detail(detail) if detail is not None else ''
+                event = {'t': int(at), 'e': name, 'd': detail}
+                self._events.append(event)
+                accepted.append(event)
                 added += 1
+        if accepted:
+            DIAG_LOG.info('tv +%d: %s', len(accepted), ' '.join(_compact(e) for e in accepted)[:1500])
         return added
 
     def events(self):
         with self._lock:
             return list(self._events)
 
+    def text(self, header=''):
+        """The timeline as plain text for the clipboard / the PC log: one event per line, ms relative to the first one."""
+        events = self.events()
+        lines = [header] if header else []
+        if not events:
+            lines.append('(no TV events yet: start a film on the TV, then copy again)')
+            return '\n'.join(lines)
+        base = events[0]['t']
+        previous = base
+        for event in events:
+            lines.append('%8d  %+7d  %-22s %s' % (event['t'] - base, event['t'] - previous, event['e'], event['d']))
+            previous = event['t']
+        return '\n'.join(lines)
+
     def clear(self):
         with self._lock:
             self._events.clear()
+
+
+_SECRET_RE = re.compile(r'(?i)(token|key|sig|signature|auth|password|session)=[^&\s|]+')
+_LONG_ID_RE = re.compile(r'[A-Za-z0-9_\-.]{32,}')
+
+
+def _clean_detail(detail):
+    """No URLs, no tokens, no opaque ids in the diagnostics (they are copied to the clipboard and written to the log)."""
+    text = re.sub(r'https?://\S+', '[url]', str(detail))
+    text = re.sub(r'/tv/[^\s|]+', '[url]', text)
+    text = _SECRET_RE.sub(lambda m: m.group(1) + '=[x]', text)
+    text = _LONG_ID_RE.sub('[id]', text)
+    return text[:120]
+
+
+def _compact(event):
+    return '%s@%d%s' % (event['e'], event['t'], ('[' + event['d'] + ']') if event['d'] else '')

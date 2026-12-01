@@ -5,6 +5,7 @@ The TV types the code on the Launcher screen; the server answers with this PC's 
 ``http://192.168.x.x:port/tv/<key>/...`` URL is never shown; the only address shown is ``IP:port`` for the
 fallback block. The account has 2 TV slots for every plan: they are listed here and can be unlinked.
 """
+import logging
 import time
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -13,6 +14,8 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QFrame, QHBoxLayout, QLa
 from .firewall import FirewallStatus, apply_fix, inspect_firewall, open_settings
 from .preferences import translate
 from .tv_bridge import DEFAULT_PORT, MSX_START_PARAMETER, PIN_REFRESH_MARGIN, get_lan_ip
+
+diag_log = logging.getLogger('kinosota.tv_diag')
 
 IP_CHECK_MS = 5000
 DEVICES_REFRESH_MS = 10000
@@ -254,6 +257,12 @@ class TvSection(QWidget):
         self._bind(self.reset_button, 'Сбросить ключ')
         self.reset_button.clicked.connect(self.reset_key)
         actions.addWidget(self.reset_button)
+        self.diag_button = QPushButton()
+        self.diag_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.diag_button.setAccessibleName('Copy TV log')
+        self._bind(self.diag_button, 'Скопировать лог ТВ')
+        self.diag_button.clicked.connect(self.copy_tv_log)
+        actions.addWidget(self.diag_button)
         actions.addStretch(1)
         box.addLayout(actions)
         self.message = _label('', 'hint')
@@ -781,6 +790,17 @@ class TvSection(QWidget):
         if text:
             QApplication.clipboard().setText(text)
             self.message.setText(self.tr_('Адрес скопирован.'))
+
+    def copy_tv_log(self):
+        """``bridge.diag`` (the event timeline the TV player sent) to the clipboard and to the PC log; no URLs, no tokens."""
+        count = len(self.bridge.diag.events())
+        text = self.bridge.diag_text()
+        QApplication.clipboard().setText(text)
+        diag_log.info('TV log copied by the viewer (%d events)\n%s', count, text)
+        if count:
+            self.message.setText(self.tr_('Лог ТВ скопирован, событий: %d.') % count)
+        else:
+            self.message.setText(self.tr_('Лог ТВ пока пуст: запустите фильм на телевизоре и скопируйте снова.'))
 
     def reset_key(self):
         self.bridge.reset_key()
