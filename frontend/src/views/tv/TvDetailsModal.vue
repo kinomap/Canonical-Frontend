@@ -83,10 +83,80 @@ const visibleSources = computed(() => {
   return sortSources(list.filter(source => source.source_id))
 })
 
+// ── The site's watch panel (TorrentWatchPanel): quality chips, language chips, «Аудио», the chosen release line ──
+interface Chip { id: string; label: string; available: boolean; active: boolean }
+const QUALITY_BY_RANK: Record<number, string> = { 4: '2160p', 3: '1080p', 2: '720p', 1: '480p' }
+const LANGUAGES: { code: 'ru' | 'uk' | 'en'; label: string }[] = [{ code: 'ru', label: 'RU' }, { code: 'uk', label: 'UA' }, { code: 'en', label: 'EN' }]
+
+const selectedSource = computed(() => visibleSources.value.find(source => source.source_id === selectedSourceId.value) ?? null)
+const selectedRank = computed(() => (selectedSource.value ? qualityRank(selectedSource.value) : 0))
+
+function withRank(rank: number): TorrentSource[] {
+  return visibleSources.value.filter(source => qualityRank(source) === rank)
+}
+
+const qualityChips = computed<Chip[]>(() => [4, 3, 2, 1].map((rank) => {
+  const pool = withRank(rank)
+  const sample = rank === selectedRank.value ? selectedSource.value : pool[0]
+  const kind = sample?.source_type ?? ''
+  return { id: `q:${rank}`, label: pool.length && kind ? `${QUALITY_BY_RANK[rank]} ${kind}` : QUALITY_BY_RANK[rank], available: pool.length > 0, active: rank === selectedRank.value }
+}))
+
+const languageChips = computed<Chip[]>(() => LANGUAGES.map(language => ({
+  id: `l:${language.code}`,
+  label: language.label,
+  available: visibleSources.value.some(source => source.languages?.includes(language.code)),
+  active: !!selectedSource.value?.languages?.includes(language.code),
+})))
+
+/** The best release for a quality / language wish: ready first, then seeders; a missing wish is relaxed (language first). */
+function pickSource(rank: number | null, language: string | null): TorrentSource | null {
+  const fits = (source: TorrentSource, wantRank: number | null, wantLanguage: string | null) =>
+    (!wantRank || qualityRank(source) === wantRank) && (!wantLanguage || !!source.languages?.includes(language as never))
+  const best = (list: TorrentSource[]) => [...list].sort((a, b) => Number(b.state === 'ready') - Number(a.state === 'ready') || (b.seeders ?? 0) - (a.seeders ?? 0))[0] ?? null
+  return best(visibleSources.value.filter(source => fits(source, rank, language)))
+    ?? best(visibleSources.value.filter(source => fits(source, null, language)))
+    ?? best(visibleSources.value.filter(source => fits(source, rank, null)))
+}
+
+function choose(source: TorrentSource | null, notice?: string) {
+  if (!source?.source_id) return
+  selectedSourceId.value = source.source_id
+  showNotice(notice ?? `Выбрано: ${qualityLabel(source)}`)
+}
+
+/** «Аудио» walks through the other releases of the chosen quality, one voice-over at a time. */
+function cycleAudio() {
+  const pool = withRank(selectedRank.value)
+  if (pool.length < 2) { showNotice('Других звуковых дорожек нет'); return }
+  const at = pool.findIndex(source => source.source_id === selectedSourceId.value)
+  const next = pool[(at + 1) % pool.length]
+  choose(next, `Озвучка: ${voicesLabel(next) || 'оригинал'}`)
+}
+
+const selectedLine = computed(() => {
+  const source = selectedSource.value
+  if (!source) return ''
+  const kind = source.source_type ? ` ${source.source_type}` : ''
+  const size = sizeLabel(source.size_bytes)
+  return `✓ Выбрано: ${qualityLabel(source)}${kind} · ▲ ${source.seeders ?? 0} сид${size ? ` · ${size}` : ''}`
+})
+
+const readyLine = computed(() => {
+  const source = selectedSource.value
+  if (!source) return ''
+  if (typeof source.start_ms === 'number') return `Готово: старт ${source.start_ms} мс`
+  if (source.state === 'ready') return 'Готово к просмотру'
+  if (source.state === 'loading') return `Готовится: ${Math.round((source.progress || 0) * (source.progress > 1 ? 1 : 100))}%`
+  return 'Источник найден'
+})
+
 const rows = computed<TvRow[]>(() => [
   { id: 'actions', size: status.value === 'ready' ? actions.value.length : 0 },
   ...(isSeries.value ? [{ id: 'seasons', size: seasons.value.length }, { id: 'episodes', size: seasonEpisodes.value.length }] : []),
-  ...(isTorrent.value ? [{ id: 'sources', size: visibleSources.value.length }] : []),
+  ...(isTorrent.value && visibleSources.value.length
+    ? [{ id: 'quality', size: qualityChips.value.length }, { id: 'language', size: languageChips.value.length + 1 }]
+    : []),
 ])
 
 const notice = ref('')
@@ -171,9 +241,19 @@ function onSelect(selected: TvSelectTarget) {
   }
   if (selected.rowId === 'seasons') { seasonIndex.value = selected.index; return }
   if (selected.rowId === 'episodes') { const episode = seasonEpisodes.value[selected.index]; if (episode) play({ episode }); return }
-  if (selected.rowId === 'sources') {
-    const source = visibleSources.value[selected.index]
-    if (source?.source_id) { selectedSourceId.value = source.source_id; showNotice(`Выбрана раздача ${qualityLabel(source)}`) }
+  if (selected.rowId === 'quality') {
+    const chip = qualityChips.value[selected.index]
+    if (!chip?.available) { showNotice('Такого качества нет'); return }
+    const language = LANGUAGES.find(item => selectedSource.value?.languages?.includes(item.code))?.code ?? null
+    choose(pickSource(Number(chip.id.slice(2)), language))
+    return
+  }
+  if (selected.rowId === 'language') {
+    if (selected.index >= languageChips.value.length) { cycleAudio(); return }
+    const chip = languageChips.value[selected.index]
+    if (!chip?.available) { showNotice('Озвучка на этом языке не найдена'); return }
+    choose(pickSource(selectedRank.value || null, chip.id.slice(2)))
+    return
   }
 }
 
@@ -332,6 +412,47 @@ defineExpose({ load, play })
               <span>{{ action.label }}</span>
             </button>
           </div>
+          <div v-if="isTorrent" class="tv-details-panel" data-testid="tv-details-panel">
+            <p v-if="selectedLine" class="tv-details-selected" data-testid="tv-details-selected">{{ selectedLine }}</p>
+            <p v-else class="tv-details-muted" data-testid="tv-details-no-sources">Раздачи ещё подбираются: «Смотреть» запустит лучшую доступную.</p>
+            <p v-if="readyLine" class="tv-details-ready" data-testid="tv-details-ready">{{ readyLine }}</p>
+            <template v-if="visibleSources.length">
+              <div class="tv-details-pillrow" data-testid="tv-details-quality">
+                <span class="tv-details-pill-label">КАЧЕСТВО</span>
+                <button
+                  v-for="(chip, index) in qualityChips"
+                  :key="chip.id"
+                  type="button"
+                  class="tv-details-pill"
+                  :class="{ active: chip.active, off: !chip.available, 'tv-focused': nav.isFocused('quality', index) }"
+                  :data-tv-key="`quality:${index}`"
+                  :data-testid="`tv-details-${chip.id.replace(':', '-')}`"
+                  @click="onSelect({ area: 'content', rowId: 'quality', index })"
+                >{{ chip.label }}</button>
+              </div>
+              <div class="tv-details-pillrow" data-testid="tv-details-language">
+                <span class="tv-details-pill-label">ЯЗЫК</span>
+                <button
+                  v-for="(chip, index) in languageChips"
+                  :key="chip.id"
+                  type="button"
+                  class="tv-details-pill"
+                  :class="{ active: chip.active, off: !chip.available, 'tv-focused': nav.isFocused('language', index) }"
+                  :data-tv-key="`language:${index}`"
+                  :data-testid="`tv-details-${chip.id.replace(':', '-')}`"
+                  @click="onSelect({ area: 'content', rowId: 'language', index })"
+                >{{ chip.label }}</button>
+                <button
+                  type="button"
+                  class="tv-details-pill"
+                  :class="{ 'tv-focused': nav.isFocused('language', languageChips.length) }"
+                  :data-tv-key="`language:${languageChips.length}`"
+                  data-testid="tv-details-audio"
+                  @click="onSelect({ area: 'content', rowId: 'language', index: languageChips.length })"
+                >Аудио</button>
+              </div>
+            </template>
+          </div>
         </div>
       </div>
 
@@ -369,27 +490,6 @@ defineExpose({ load, play })
         </button>
       </section>
 
-      <section v-if="isTorrent" class="tv-details-sources" aria-label="Раздачи" data-testid="tv-details-sources">
-        <h2>Раздачи</h2>
-        <p v-if="!visibleSources.length" class="tv-details-muted" data-testid="tv-details-no-sources">Раздачи ещё подбираются: «Смотреть» запустит лучшую доступную.</p>
-        <div class="tv-details-source-list">
-          <button
-            v-for="(source, index) in visibleSources"
-            :key="source.source_id ?? index"
-            type="button"
-            class="tv-details-source"
-            :class="{ active: source.source_id === selectedSourceId, 'tv-focused': nav.isFocused('sources', index) }"
-            :data-tv-key="`sources:${index}`"
-            :data-testid="`tv-details-source-${index}`"
-            @click="onSelect({ area: 'content', rowId: 'sources', index })"
-          >
-            <strong class="tv-details-quality">{{ qualityLabel(source) }}</strong>
-            <span v-if="sizeLabel(source.size_bytes)">{{ sizeLabel(source.size_bytes) }}</span>
-            <span v-if="voicesLabel(source)" class="tv-details-voices">{{ voicesLabel(source) }}</span>
-            <span class="tv-details-seeds"><i class="tv-details-seeds-dot" aria-hidden="true" />{{ source.seeders }} сидов</span>
-          </button>
-        </div>
-      </section>
     </div>
 
     <p v-if="notice" class="tv-details-notice" role="status" aria-live="polite" data-testid="tv-notice">{{ notice }}</p>
@@ -442,7 +542,7 @@ defineExpose({ load, play })
 .tv-details-overview { display: -webkit-box; margin: 0 0 3vh; overflow: hidden; color: #cbd5e1; font-size: clamp(15px, 1vw, 26px); line-height: 1.5; -webkit-line-clamp: 4; -webkit-box-orient: vertical; }
 .tv-details-actions { display: flex; gap: 1.2vw; }
 
-.tv-details-btn, .tv-details-chip, .tv-details-source {
+.tv-details-btn, .tv-details-chip, .tv-details-pill {
   border: 3px solid transparent;
   border-radius: 14px;
   background: rgba(255, 255, 255, 0.09);
@@ -471,16 +571,14 @@ defineExpose({ load, play })
 .tv-details-ep-num { position: absolute; left: 12px; bottom: 8px; font-size: clamp(26px, 2vw, 54px); font-weight: 900; text-shadow: 0 4px 18px rgba(0, 0, 0, 0.8); }
 .tv-details-ep-title { display: block; padding: 1vh 0.4vw 0; font-size: clamp(14px, 0.95vw, 24px); font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-.tv-details-sources { margin-top: 5vh; }
-.tv-details-sources h2 { margin: 0 0 1.6vh; font-size: clamp(20px, 1.5vw, 40px); }
-/* A horizontal strip of release cards: ←/→ walk it like every other row of the remote model. */
-.tv-details-source-list { display: flex; gap: 1.2vw; padding: 1.2vh 0.4vw; overflow-x: auto; scrollbar-width: none; }
-.tv-details-source { flex: none; width: 20vw; display: flex; flex-direction: column; align-items: flex-start; gap: 0.6vh; padding: 1.6vh 1.4vw; font-size: clamp(15px, 1vw, 26px); text-align: left; }
-.tv-details-source.active { background: rgba(244, 212, 94, 0.14); }
-.tv-details-quality { color: #f4d45e; font-size: 1.2em; }
-.tv-details-voices { max-width: 100%; color: #cbd5e1; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tv-details-seeds { color: #4ade80; }
-.tv-details-seeds-dot { display: inline-block; width: 0.55em; height: 0.55em; margin-right: 0.45em; border-radius: 50%; background: #4ade80; box-shadow: 0 0 10px rgba(74, 222, 128, 0.8); }
+.tv-details-panel { margin-top: 2.4vh; }
+.tv-details-selected { margin: 0 0 0.6vh; color: #f4d45e; font-size: clamp(15px, 1vw, 26px); font-weight: 700; }
+.tv-details-ready { margin: 0 0 1.2vh; color: #4ade80; font-size: clamp(13px, 0.85vw, 22px); font-weight: 700; }
+.tv-details-pillrow { display: flex; align-items: center; flex-wrap: wrap; gap: 0.8vw; margin-top: 1.2vh; }
+.tv-details-pill-label { min-width: 7vw; color: #94a3b8; font-size: clamp(12px, 0.8vw, 20px); font-weight: 800; letter-spacing: 0.12em; }
+.tv-details-pill { padding: 0.8vh 1.3vw; font-size: clamp(14px, 0.95vw, 24px); }
+.tv-details-pill.active { background: rgba(244, 212, 94, 0.18); color: #f4d45e; }
+.tv-details-pill.off { opacity: 0.4; text-decoration: line-through; }
 .tv-details-muted { color: #9ca3af; font-size: clamp(15px, 1vw, 26px); }
 
 .tv-details-notice { position: fixed; z-index: 30; right: 4vw; bottom: 8vh; margin: 0; padding: 1.4vh 1.6vw; border-radius: 14px; background: rgba(17, 19, 26, 0.95); color: #fff; font-size: clamp(16px, 1.1vw, 28px); font-weight: 700; }
