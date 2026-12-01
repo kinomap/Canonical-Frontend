@@ -18,6 +18,14 @@ from kinosota_player.app import Window
 from kinosota_player.tv_bridge import TvBridge
 
 
+def _load_linux_metadata():
+    module_path = Path(__file__).parents[1] / 'packaging' / 'linux_metadata.py'
+    spec = importlib.util.spec_from_file_location('linux_metadata', module_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _res(rc=0, stdout='', stderr=''):
     return SimpleNamespace(returncode=rc, stdout=stdout, stderr=stderr)
 
@@ -31,7 +39,7 @@ def test_linux_firewall_states_and_language(tmp_path):
         which=lambda name: '/usr/bin/' + name if name == 'systemctl' else None,
         stamp_path=stamp,
     )
-    assert off.state == 'ready' and not off.can_fix
+    assert off.state == 'prompt' and not off.can_fix  # an inactive UFW is not proof that the port is reachable
 
     # UFW active, not yet stamped, deb helper present -> blocked with 1-click pkexec fix
     ufw_blocked = firewall.inspect_firewall(
@@ -65,7 +73,7 @@ def test_linux_firewall_states_and_language(tmp_path):
         is_file=lambda p: p in ('/usr/bin/pkexec', firewall.LINUX_HELPER),
         stamp_path=stamp,
     )
-    assert stamped.state == 'ready' and stamped.can_fix
+    assert stamped.state == 'prompt' and stamped.can_fix  # the rule exists; only a LAN request proves it works
 
     # firewalld active without rich-rule -> blocked; with rich-rule -> ready
     fwd_only = firewall.inspect_firewall(
@@ -83,7 +91,7 @@ def test_linux_firewall_states_and_language(tmp_path):
         is_file=lambda p: True,
         stamp_path=tmp_path / 'none',
     )
-    assert fwd_ok.state == 'ready'
+    assert fwd_ok.state == 'prompt'
 
     # Verified external LAN request always wins
     verified = firewall.inspect_firewall(18470, external_requests=1, system='Linux', stamp_path=tmp_path / 'none')
@@ -223,7 +231,7 @@ def test_deb_firewall_helper_executes_cleanly(tmp_path):
     assert subprocess.run([str(patched), 'allow', '18470'], env=env).returncode == 0
     assert (stamp_dir / 'allowed-ports').read_text(encoding='utf-8').strip() == '18470'
     calls = log.read_text(encoding='utf-8')
-    assert 'ufw allow in proto tcp from 192.168.0.0/16 to any port 18470' in calls
+    assert 'ufw insert 1 allow in proto tcp from 192.168.0.0/16 to any port 18470' in calls  # first in the chain: nothing above can shadow it
     assert 'fwd --permanent --add-rich-rule=' in calls and 'fwd --reload' in calls
 
     assert subprocess.run([str(patched), 'remove', '18470'], env=env).returncode == 0
@@ -349,3 +357,120 @@ def test_tv_section_firewall_card_fix_flow_and_401_signout():
         w._quitting = True
         w.close()
         qt.processEvents()
+
+
+# ---------------- Linux: the real kernel ruleset (a second firewall that drops what UFW accepts) ----------------
+GUARD_AND_UFW = '''table inet kinosota_operator_guard {
+\tchain input {
+\t\ttype filter hook input priority filter - 10; policy drop;
+\t\tiifname "lo" accept
+\t\tct state established,related accept
+\t\tiifname "wlp2s0" ip saddr 192.168.0.0/24 tcp dport { 80, 8080 } ct state established,new accept comment "MSX_HOME_LAN_TV_V1"
+\t\tiifname "docker*" accept
+\t\tudp dport 51820 accept
+\t\tcounter packets 16310 bytes 4538728 drop
+\t}
+}
+table ip filter {
+\tchain INPUT {
+\t\ttype filter hook input priority filter; policy drop;
+\t\tcounter packets 3433765 bytes 4522119223 jump LIBVIRT_INP
+\t\tcounter packets 3434648 bytes 4522234668 jump ufw-before-input
+\t\tcounter packets 684 bytes 434340 jump ufw-after-input
+\t}
+\tchain LIBVIRT_INP {
+\t\tiifname "virbr0" udp dport 53 counter packets 0 bytes 0 accept
+\t}
+\tchain ufw-before-input {
+\t\tiifname "lo" counter packets 360569 bytes 1650373573 accept
+\t\tct state related,established counter packets 3069279 bytes 2870744979 accept
+\t\tcounter packets 687 bytes 434532 jump ufw-user-input
+\t}
+\tchain ufw-after-input {
+\t\tudp dport 137 counter packets 0 bytes 0 jump ufw-skip-to-policy-input
+\t}
+\tchain ufw-user-input {
+\t\ttcp dport 22 counter packets 0 bytes 0 accept
+\t\ttcp dport 80 counter packets 0 bytes 0 accept
+\t\ttcp dport 8080 counter packets 0 bytes 0 accept
+\t\tip saddr 192.168.0.0/16 tcp dport 18470 counter packets 0 bytes 0 accept
+\t}
+}
+table ip nat {
+\tchain DOCKER {
+\t\tip daddr 172.17.0.2 iifname != "docker0" tcp dport 8081 counter packets 0 bytes 0 dnat to 172.17.0.2:8081
+\t}
+}
+'''
+
+
+def test_the_nft_analysis_finds_the_guard_that_drops_a_port_ufw_accepts():
+    blocked = firewall.analyze_nft_ruleset(GUARD_AND_UFW, 18470)
+    assert [tuple(b[:3]) for b in blocked] == [('inet', 'kinosota_operator_guard', 'input')]
+    assert blocked[0][3] == 'filter - 10'
+    assert firewall.analyze_nft_ruleset(GUARD_AND_UFW, 8080) == []  # the guard lets the MSX home LAN ports in
+    assert firewall.analyze_nft_ruleset(GUARD_AND_UFW, 18471)[0][1] == 'kinosota_operator_guard'
+    opened = GUARD_AND_UFW.replace('{ 80, 8080 }', '{ 80, 8080, 18470-18489 }')
+    assert firewall.analyze_nft_ruleset(opened, 18470) == []
+    # 18489 is inside the guard's new range, but UFW itself has no rule for it: every base chain must accept
+    assert [tuple(b[:2]) for b in firewall.analyze_nft_ruleset(opened, 18489)] == [('ip', 'filter')]
+    assert [tuple(b[:2]) for b in firewall.analyze_nft_ruleset(opened, 18490)] == [('inet', 'kinosota_operator_guard'), ('ip', 'filter')]
+    # UFW alone (no other table): the port it accepts is open, a port it does not accept is a blocker
+    only_ufw = GUARD_AND_UFW[GUARD_AND_UFW.index('table ip filter'):]
+    assert firewall.analyze_nft_ruleset(only_ufw, 18470) == []
+    assert [tuple(b[:3]) for b in firewall.analyze_nft_ruleset(only_ufw, 18475)] == [('ip', 'filter', 'INPUT')]
+    assert firewall.analyze_nft_ruleset('', 18470) == [] and firewall.analyze_nft_ruleset('garbage', 18470) == []
+
+
+def test_policy_accept_and_unconditional_accept_do_not_block():
+    text = 'table ip filter {\n\tchain INPUT {\n\t\ttype filter hook input priority filter; policy accept;\n\t}\n}\n'
+    assert firewall.analyze_nft_ruleset(text, 18470) == []
+    guard = 'table inet g {\n\tchain input {\n\t\ttype filter hook input priority filter - 5; policy drop;\n\t\tcounter packets 1 bytes 2 accept\n\t}\n}\n'
+    assert firewall.analyze_nft_ruleset(guard, 18470) == []
+    tail_drop = 'table inet g {\n\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tct state established accept\n\t\tcounter drop\n\t}\n}\n'
+    assert len(firewall.analyze_nft_ruleset(tail_drop, 18470)) == 1
+
+
+def test_nft_allow_command_is_built_only_from_safe_names_and_ports():
+    blocker = firewall.NftBlocker(('inet', 'kinosota_operator_guard', 'input', 'filter - 10'))
+    command = firewall.nft_allow_command(blocker, 18470)
+    assert command == 'sudo nft insert rule inet kinosota_operator_guard input ip saddr { 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12 } tcp dport 18470 accept'
+    assert firewall.nft_allow_command(firewall.NftBlocker(('inet', 'x; rm -rf /', 'input', 'filter')), 18470) == ''
+    with pytest.raises(ValueError):
+        firewall.nft_allow_command(blocker, 80)
+
+
+def test_linux_full_check_reports_the_blocking_guard_with_a_copyable_command(tmp_path):
+    stamp = tmp_path / 'allowed-ports'
+    stamp.write_text('18470\n', encoding='utf-8')
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(list(argv))
+        if argv[-1] == 'ruleset':
+            return _res(0, GUARD_AND_UFW)
+        return _res(0 if argv[-1] == 'ufw' else 1)
+
+    kw = dict(system='Linux', run=run, which=lambda name: '/usr/bin/' + name if name == 'systemctl' else None,
+              is_file=lambda p: p in ('/usr/bin/pkexec', firewall.LINUX_HELPER), stamp_path=stamp)
+    quick = firewall.inspect_firewall(18470, **kw)
+    assert quick.state == 'prompt' and not any(c[-1] == 'ruleset' for c in calls)  # no password prompt by itself
+    deep = firewall.inspect_firewall(18470, deep=True, **kw)
+    assert deep.state == 'blocked' and 'kinosota_operator_guard' in deep.detail
+    assert deep.manual_command.startswith('sudo nft insert rule inet kinosota_operator_guard input ') and '18470' in deep.manual_command
+    assert ['/usr/bin/pkexec', firewall.LINUX_HELPER, 'ruleset'] in calls
+    # a LAN request that really arrived beats every analysis
+    assert firewall.inspect_firewall(18470, external_requests=1, deep=True, **kw).state == 'ready'
+    # nothing blocks: still not "ready" until a TV or phone reached the bridge
+    clean = GUARD_AND_UFW.replace('{ 80, 8080 }', '{ 80, 8080, 18470 }')
+    ok = firewall.inspect_firewall(18470, deep=True, **dict(kw, run=lambda argv, **k: _res(0, clean) if argv[-1] == 'ruleset' else _res(0 if argv[-1] == 'ufw' else 1)))
+    assert ok.state == 'prompt' and 'kinosota_operator_guard' not in ok.detail
+    # password refused / old helper without the action: falls back to the quick answer
+    refused = firewall.inspect_firewall(18470, deep=True, **dict(kw, run=lambda argv, **k: _res(126) if argv[-1] == 'ruleset' else _res(0 if argv[-1] == 'ufw' else 1)))
+    assert refused.state == 'prompt' and refused.can_fix
+
+
+def test_linux_helper_inserts_the_rule_first_and_can_print_the_ruleset():
+    script = _load_linux_metadata()._firewall_helper_script()
+    assert 'ufw insert 1 allow in proto tcp' in script
+    assert 'ruleset)' in script and 'nft list ruleset' in script

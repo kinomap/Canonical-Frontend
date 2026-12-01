@@ -31,7 +31,7 @@ case "$ACTION" in
         ok=1
         if command -v ufw >/dev/null 2>&1; then
             for net in $LAN_CIDRS; do
-                if LC_ALL=C ufw allow in proto tcp from "$net" to any port "$PORT" comment "KINOSOTA TV Bridge" >/dev/null 2>&1; then
+                if LC_ALL=C ufw insert 1 allow in proto tcp from "$net" to any port "$PORT" comment "KINOSOTA TV Bridge" >/dev/null 2>&1; then
                     applied=1
                 else
                     ok=0
@@ -56,6 +56,11 @@ case "$ACTION" in
             chmod 644 "$STAMP_FILE"
         fi
         ;;
+    ruleset)
+        # Read-only: what the kernel really does with incoming connections (nftables also shows iptables-nft / UFW / other guards).
+        command -v nft >/dev/null 2>&1 || exit 3
+        LC_ALL=C nft list ruleset
+        ;;
     remove)
         if command -v ufw >/dev/null 2>&1; then
             for net in $LAN_CIDRS; do
@@ -79,7 +84,7 @@ case "$ACTION" in
         fi
         ;;
     *)
-        echo "Usage: $0 {allow|remove} PORT" >&2
+        echo "Usage: $0 {allow|remove|ruleset} PORT" >&2
         exit 2
         ;;
 esac
