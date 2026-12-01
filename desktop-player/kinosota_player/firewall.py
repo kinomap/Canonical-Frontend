@@ -1,5 +1,6 @@
 """Cross-platform firewall checks, OS-native allow helpers and clear viewer instructions for the LAN TV bridge."""
 import ctypes
+import dataclasses
 from dataclasses import dataclass
 import base64
 import json
@@ -539,6 +540,15 @@ def _inspect_macos(port, executable, *, external_requests=0, language='ru', run=
     )
 
 
+def _until_reached(status, external_requests, language='ru'):
+    # The OS rules say the port should be open, but only a real request from the home network proves it:
+    # a third-party firewall or antivirus is invisible here. 'ready' is therefore kept for a verified LAN contact.
+    if external_requests > 0 or status.state != 'ready':
+        return status
+    hint = _tr('Но «открыт» подтверждает только реальный запрос из сети: откройте на телефоне в той же Wi-Fi адрес с этого экрана. Если страница не открылась, может мешать сторонний антивирус или файрвол.', language)
+    return dataclasses.replace(status, state='prompt', detail=(status.detail + ' ' + hint).strip())
+
+
 def inspect_firewall(port=DEFAULT_PORT, external_requests=0, system=None, executable=None, language='ru', *,
                      run=_run_quiet, which=shutil.which, is_file=lambda p: Path(p).is_file(),
                      stamp_path=LINUX_STAMP, deep=False):
@@ -547,9 +557,9 @@ def inspect_firewall(port=DEFAULT_PORT, external_requests=0, system=None, execut
     if os_name == 'Linux':
         return _inspect_linux(port, external_requests=external_requests, language=language, run=run, which=which, is_file=is_file, stamp_path=stamp_path, deep=deep)
     if os_name == 'Windows':
-        return _inspect_windows(port, executable, external_requests=external_requests, language=language, run=run, which=which)
+        return _until_reached(_inspect_windows(port, executable, external_requests=external_requests, language=language, run=run, which=which), external_requests, language)
     if os_name == 'Darwin':
-        return _inspect_macos(port, executable, external_requests=external_requests, language=language, run=run, is_file=is_file)
+        return _until_reached(_inspect_macos(port, executable, external_requests=external_requests, language=language, run=run, is_file=is_file), external_requests, language)
     return FirewallStatus(state='unknown', title=_tr('Проверьте настройки сети', language), detail=_tr('Разрешите входящий TCP-порт {port} в домашней сети вручную.', language, port=port))
 
 

@@ -164,7 +164,7 @@ def test_macos_firewall_states_and_osascript_fix(tmp_path):
         is_file=lambda p: p == firewall.MAC_SOCKETFILTERFW,
         run=lambda argv, **kw: _res(0, 'Firewall is disabled. (State = 0)'),
     )
-    assert alf_off.state == 'ready' and alf_off.can_open_settings and 'локальной сети' in alf_off.detail.lower()
+    assert alf_off.state == 'prompt' and alf_off.can_open_settings and 'локальной сети' in alf_off.detail.lower()
 
     alf_on = firewall.inspect_firewall(
         18470, system='Darwin', executable=app_exe,
@@ -474,3 +474,15 @@ def test_linux_helper_inserts_the_rule_first_and_can_print_the_ruleset():
     script = _load_linux_metadata()._firewall_helper_script()
     assert 'ufw insert 1 allow in proto tcp' in script
     assert 'ruleset)' in script and 'nft list ruleset' in script
+
+
+def test_windows_and_macos_say_open_only_after_a_real_lan_request():
+    ready = firewall.FirewallStatus(state='ready', title='ok', detail='Rules allow it.', can_open_settings=True)
+    waiting = firewall._until_reached(ready, 0)
+    assert waiting.state == 'prompt' and waiting.detail.startswith('Rules allow it.') and 'телефоне' in waiting.detail and waiting.can_open_settings
+    assert firewall._until_reached(ready, 1) is ready  # a request from the home network really arrived
+    blocked = firewall.FirewallStatus(state='blocked', title='b', detail='d')
+    assert firewall._until_reached(blocked, 0) is blocked
+    for system in ('Windows', 'Darwin'):
+        status = firewall.inspect_firewall(18470, external_requests=0, system=system, run=lambda argv, **kw: _res(1), which=lambda n: None, is_file=lambda p: False)
+        assert status.state in ('prompt', 'blocked', 'unknown'), system  # never a green light by rules alone
