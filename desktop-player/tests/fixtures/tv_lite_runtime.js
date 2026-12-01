@@ -1,7 +1,7 @@
 'use strict';
 // Runs the packaged tv-lite.js in a fake TV runtime and prints what it did.
 // usage: node tv_lite_runtime.js <tv-lite.js> <authenticated 0|1> [bridge|nobridge] [location hash] [stored|none] [scenario]
-//   scenario: pair | pad | padstd | fail:<CODE>:<STATUS>
+//   scenario: pair | pad | padstd | resume-ok | resume-no | fail:<CODE>:<STATUS>   (argv[8] = location.search)
 // The /cinema/intro request is answered with an intro config; localStorage is seeded with a stale intro cache
 // (links of a previous bridge run) so a read of it would be visible in `introReads`.
 var fs = require('fs');
@@ -12,6 +12,7 @@ var bridgeMode = process.argv[4] !== 'nobridge';
 var hashArg = process.argv[5] || '';
 var preseed = process.argv[6] === 'stored';
 var scenario = process.argv[7] || '';
+var searchArg = process.argv[8] || '';
 var INTRO_KEY = 'kinosota.tv.cinema-intro.v2';
 var TOKEN_KEY = 'kinosota_tv_token';
 var DEVICE_KEY = 'kinosota_tv_device_id';
@@ -57,7 +58,7 @@ XHR.prototype.getResponseHeader = function () { return null; };
 function fakeSetTimeout(fn, ms) { if (typeof fn === 'function' && (!ms || ms <= 50)) queue.push(fn); return queue.length; }
 function flush() { var guard = 0; while (queue.length && guard++ < 2000) { var fn = queue.shift(); try { fn(); } catch (e) {} } }
 
-var loc = { search: '', hash: hashArg, href: 'http://192.168.1.2:18470/tv/KEY/lite/' + hashArg, protocol: 'http:', host: '192.168.1.2:18470', hostname: '192.168.1.2', pathname: '/tv/KEY/lite/', replace: function () {} };
+var loc = { search: searchArg, hash: hashArg, href: 'http://192.168.1.2:18470/tv/KEY/lite/' + hashArg, protocol: 'http:', host: '192.168.1.2:18470', hostname: '192.168.1.2', pathname: '/tv/KEY/lite/', replace: function () {} };
 var store = {};
 var stale = { at: new Date().getTime(), cfg: { enabled: true, video_url: '/tv/OLDKEY/media/stalevideo1', still_url: '/tv/OLDKEY/media/stalestill01', poster_url: '/tv/OLDKEY/media/stalestill01' } };
 store[INTRO_KEY] = JSON.stringify(stale);
@@ -104,6 +105,13 @@ var extra = {};
 try {
   vm.runInContext(src, ctx, { filename: 'tv-lite.js', timeout: 8000 });
   flush();
+  if (scenario.indexOf('resume') === 0) {
+    var resumeReq = null;
+    for (var r0 = 0; r0 < pending.length; r0++) if (/tv-bridge\/resume$/.test(pending[r0].url)) resumeReq = pending[r0];
+    extra.resumeSent = resumeReq ? JSON.parse(resumeReq.body) : null;
+    if (resumeReq) answer(resumeReq, scenario === 'resume-ok' ? 200 : 404, scenario === 'resume-ok' ? { tv_token: TV_TOKEN } : { detail: { code: 'TV_NOT_CONFIRMED' } });
+    flush();
+  }
   var overlayAtBoot = appended.indexOf('lite-pair-overlay') !== -1;
   // Answer the intro config request (the page then stores / reuses it).
   var intro = { enabled: true, video_url: '/tv/KEY/media/freshvideo01', webm_url: null, still_url: '/tv/KEY/media/freshstill001', poster_url: '/tv/KEY/media/freshstill001' };

@@ -1648,3 +1648,26 @@ def test_session_calls_carry_keepalive_and_status_asks_for_this_bridge(rig):
     bridge.session_status()
     assert calls[0][0:2] == ('POST', '/desktop/tv-bridge/session') and calls[0][2]['keepalive'] is True and calls[0][2]['new_pin'] is False
     assert calls[1] == ('GET', '/desktop/tv-bridge/session/status?bridge_id=' + bridge.bridge_id, None)
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_tv_lite_resumes_a_confirmed_token_by_the_launcher_device_id():
+    ok = run_fixture('1', 'bridge', '', 'none', 'resume-ok', '?d=tv-launcher-device-01')
+    assert ok['bootError'] == '' and ok['resumeSent'] == {'device_id': 'tv-launcher-device-01'}
+    assert ok['tvTokenStored'] == TV_TOKEN and ok['pairOverlay'] is False  # no second code
+    assert ok['deviceIdStored'] == 'tv-launcher-device-01'  # one TV, one id
+    no = run_fixture('1', 'bridge', '', 'none', 'resume-no', '?d=tv-launcher-device-01')
+    assert no['tvTokenStored'] == '' and no['pairOverlay'] is True  # nothing confirmed: the code screen
+    direct = run_fixture('1', 'bridge', '', 'none', 'resume-ok', '')
+    assert direct['resumeSent'] is None and direct['pairOverlay'] is True  # IP:port entry never asks the bridge for a token
+    junk = run_fixture('1', 'bridge', '', 'none', 'resume-ok', '?d=bad id!')
+    assert junk['resumeSent'] is None and junk['pairOverlay'] is True
+
+
+def test_a_tv_slot_error_never_opens_the_subscription_dialog():
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    start = source.index('function abortStreamError(')
+    body = source[start:source.index('function beginBackgroundAds(', start)]
+    slot = body.index("slotCode === 'TV_PAIRING_REQUIRED'")
+    assert slot < body.index('openProModal()') and slot < body.index('isProError')
+    assert 'showPairOverlay()' in body[slot:body.index('openProModal()')]
