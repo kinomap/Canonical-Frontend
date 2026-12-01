@@ -37,7 +37,7 @@ vi.mock('@/stores/auth', async () => {
 
 import TvPlayerView from '@/views/tv/TvPlayerView.vue'
 import { MIN_INTRO_MS, introClock, resetIntroConfigForTests } from '@/lib/cinemaIntro'
-import { DECODER_RELEASE_MS } from '@/views/tv/tvNativePlayer'
+import { DECODER_RELEASE_MS, VEIL_MS } from '@/views/tv/tvNativePlayer'
 import { useNodeIntro } from './nodeIntro'
 
 const FILM = 'https://tg-node.scenrix.com/stream/m1.mp4?token=t'
@@ -128,6 +128,42 @@ describe('TV player: KINOSOTA intro -> pre-roll -> film', () => {
     expect(document.querySelectorAll('video')).toHaveLength(1)
   })
 
+  it('the intro fades out to black over VEIL_MS, the pre-roll opens under it and fades in on its first frame; the same into the film', async () => {
+    const veil = () => (wrapper as VueWrapper).find('[data-testid="tv-veil"]').classes()
+    await mountPlayer({ src: 'catalog', kind: 'movie', id: 'm1' })
+    await tick(MIN_INTRO_MS - 100)
+    expect(veil()).not.toContain('on')  // the intro still plays in full
+    await tick(200)
+    expect(veil()).toContain('on')  // the 5 s mark: the picture starts to fade out
+    expect(plays).toHaveLength(1)  // the pre-roll is NOT opened yet: the intro is still on its way down
+    await tick(VEIL_MS + DECODER_RELEASE_MS + 100)
+    expect(plays[1]).toBe(AD)
+    expect(veil()).toContain('on')  // the decoder swap is hidden: black until the pre-roll's first frame
+    el().dispatchEvent(new Event('playing'))
+    await tick(10)
+    expect(veil()).not.toContain('on')  // it fades in
+    el().dispatchEvent(new Event('ended'))  // the pre-roll ends
+    await tick(10)
+    expect(veil()).toContain('on')  // ... fades out
+    expect(plays).toHaveLength(2)
+    await tick(VEIL_MS + DECODER_RELEASE_MS + 100)
+    expect(plays[2]).toBe(FILM)
+    el().dispatchEvent(new Event('playing'))
+    await tick(10)
+    expect(veil()).not.toContain('on')  // the film fades in
+  })
+
+  it('the black never stays: a failed stage lifts it, and it lifts by itself after the safety time', async () => {
+    const veil = () => (wrapper as VueWrapper).find('[data-testid="tv-veil"]').classes()
+    await mountPlayer({ src: 'catalog', kind: 'movie', id: 'm1' })
+    await tick(MIN_INTRO_MS + 200)
+    expect(veil()).toContain('on')
+    await tick(VEIL_MS + DECODER_RELEASE_MS + 100)
+    expect(plays[1]).toBe(AD)  // the ad opened but never delivers a frame
+    await tick(6000)
+    expect(veil()).not.toContain('on')
+  })
+
   it('reads the pre-roll creative while the intro plays and the film while the pre-roll plays (no cold start after either)', async () => {
     const ranges = (url: string) => fetcher.mock.calls.filter(call => call[0] === url).map(call => (call[1] as { headers?: Record<string, string> } | undefined)?.headers?.Range)
     await mountPlayer({ src: 'catalog', kind: 'movie', id: 'm1' })
@@ -135,7 +171,7 @@ describe('TV player: KINOSOTA intro -> pre-roll -> film', () => {
     expect(ranges(AD)).toEqual(['bytes=0-3145727'])  // the creative, 3 MB, while the intro is still on screen
     expect(plays).toHaveLength(1)
     expect(ranges(FILM)).not.toContain('bytes=0-4194303')
-    await tick(MIN_INTRO_MS + DECODER_RELEASE_MS + 100)
+    await tick(MIN_INTRO_MS + DECODER_RELEASE_MS + VEIL_MS + 100)
     expect(plays[1]).toBe(AD)
     expect(ranges(FILM)).toContain('bytes=0-4194303')  // the film's first 4 MB while the ad plays
     expect(ranges(AD)).toHaveLength(1)  // read once, not again
@@ -147,7 +183,7 @@ describe('TV player: KINOSOTA intro -> pre-roll -> film', () => {
     expect(root().classes()).not.toContain('controls-hidden')
     await tick(3700)
     expect(root().classes()).toContain('controls-hidden')  // intro: nothing stays over the picture
-    await tick(MIN_INTRO_MS - 3700 + DECODER_RELEASE_MS + 100)
+    await tick(MIN_INTRO_MS - 3700 + DECODER_RELEASE_MS + VEIL_MS + 100)
     expect(plays[1]).toBe(AD)
     expect(root().classes()).not.toContain('controls-hidden')  // a new stage shows them briefly
     await tick(3700)
@@ -160,14 +196,14 @@ describe('TV player: KINOSOTA intro -> pre-roll -> film', () => {
     el().dispatchEvent(new Event('ended'))
     await tick(MIN_INTRO_MS - 1100)
     expect(plays).toHaveLength(1) // still the intro: neither the ad nor the film yet
-    await tick(100 + DECODER_RELEASE_MS + 50)
+    await tick(100 + DECODER_RELEASE_MS + VEIL_MS + 50)
     expect(plays[1]).toBe(AD)
     expect(has('tv-ad-hud')).toBe(true)
   })
 
   it('after the intro the pre-roll plays, and only then the film starts; the remote cannot seek or pause the ad', async () => {
     await mountPlayer({ src: 'catalog', kind: 'movie', id: 'm1' })
-    await tick(MIN_INTRO_MS + DECODER_RELEASE_MS + 100)
+    await tick(MIN_INTRO_MS + DECODER_RELEASE_MS + VEIL_MS + 100)
     expect(plays[1]).toBe(AD)
     const pauses = vi.mocked(HTMLMediaElement.prototype.pause).mock.calls.length
     press('ArrowRight'); press('Enter'); press(' ')
@@ -176,7 +212,7 @@ describe('TV player: KINOSOTA intro -> pre-roll -> film', () => {
     expect(has('tv-ad-skip')).toBe(false)
     expect(vi.mocked(HTMLMediaElement.prototype.pause).mock.calls.length).toBe(pauses)
     el().dispatchEvent(new Event('ended'))
-    await tick(DECODER_RELEASE_MS + 100)
+    await tick(DECODER_RELEASE_MS + VEIL_MS + 100)
     expect(plays[2]).toBe(FILM)
     expect(has('tv-ad-hud')).toBe(false)
   })
@@ -191,7 +227,7 @@ describe('TV player: KINOSOTA intro -> pre-roll -> film', () => {
   it('PRO / empty plan: straight from the intro to the film with no pre-roll phase', async () => {
     planWith(EMPTY)
     await mountPlayer({ src: 'catalog', kind: 'movie', id: 'm1' })
-    await tick(MIN_INTRO_MS + DECODER_RELEASE_MS + 100)
+    await tick(MIN_INTRO_MS + DECODER_RELEASE_MS + VEIL_MS + 100)
     expect(plays).toEqual([expect.stringContaining('/intro/'), FILM])
     expect(has('tv-ad-hud')).toBe(false)
   })
@@ -206,7 +242,7 @@ describe('TV player: KINOSOTA intro -> pre-roll -> film', () => {
     el().dispatchEvent(new Event('ended'))
     await tick(MIN_INTRO_MS - 500)
     expect(plays).toHaveLength(2) // the muted retry of the intro; no film yet
-    await tick(500 + DECODER_RELEASE_MS + 100)
+    await tick(500 + DECODER_RELEASE_MS + VEIL_MS + 100)
     expect(plays[plays.length - 1]).toBe(FILM)
   })
 
@@ -223,7 +259,7 @@ describe('TV player: KINOSOTA intro -> pre-roll -> film', () => {
     await tick(2000)
     expect(has('tv-wait-film')).toBe(true) // the clip is over (it stalled), the film has not answered
     answered = true
-    await tick(12_000 + DECODER_RELEASE_MS + 200)
+    await tick(12_000 + DECODER_RELEASE_MS + VEIL_MS + 200)
     expect(plays[plays.length - 1]).toBe(FILM)
   })
 

@@ -31,7 +31,7 @@ import {
   formatClock, formatSeekDelta, parseTvPlayTarget, seekStep, tvPlayerQuery, type TvPlayTarget,
 } from './tvPlayback'
 import {
-  DECODER_RELEASE_MS,
+  DECODER_RELEASE_MS, VEIL_MS,
   createHtml5TvAdapter,
   createTizenAvplayAdapter,
   hasTizenAvplay,
@@ -131,6 +131,28 @@ const soundBlocked = ref(false)
 interface AdHud { remaining: number; canSkip: boolean; skipIn: number }
 const adHud = ref<AdHud | null>(null)
 let adPlan: TvAdPlan | null = null
+// Stage hand-over (intro -> pre-roll -> film): the outgoing picture fades to black over VEIL_MS, the next clip opens under the
+// black (the decoder re-initialisation is never seen) and fades in on its first frame: no jerk, no gap, no black flash.
+const VEIL_SAFETY_MS = 6000
+const veilOn = ref(false)
+let veilTimer: ReturnType<typeof setTimeout> | undefined
+let veilSafety: ReturnType<typeof setTimeout> | undefined
+
+function liftVeil() {
+  clearTimeout(veilSafety)
+  veilOn.value = false
+}
+
+function coverStage(next: () => void) {
+  if (released) return
+  clearTimeout(veilTimer)
+  clearTimeout(veilSafety)
+  veilOn.value = true
+  // Whatever happens under the veil (slow node, an error screen), it never stays black.
+  veilSafety = setTimeout(liftVeil, VEIL_SAFETY_MS)
+  veilTimer = setTimeout(() => { if (!released) next() }, VEIL_MS)
+}
+
 // Next-stage warm-up (pre-roll while the intro plays, film while the pre-roll plays): aborted with the player.
 let adWarm: Promise<unknown> | null = null
 let warmAbort: AbortController | null = null
@@ -244,6 +266,8 @@ function onIntroDone() {
 
 function leaveIntro() {
   leavingIntro = true
+  // There is something to fade out of only when the intro really showed a clip or its poster.
+  const hadPicture = introClipPlaying.value || (!!introPoster.value && introPosterOk.value)
   clearIntroTimers()
   waitingFilm.value = false
   introClipPlaying.value = false
@@ -256,7 +280,9 @@ function leaveIntro() {
     errorText.value = 'Не удалось начать воспроизведение. Нажмите OK, чтобы повторить, или «Назад».'
     return
   }
-  void afterIntro()
+  // The intro fades out to black, the next stage opens under it (see coverStage).
+  if (hadPicture) coverStage(() => { void afterIntro() })
+  else void afterIntro()
 }
 
 /** Pre-roll (when planned and prepared) or straight to the film. */
@@ -354,12 +380,14 @@ function finishAd(kind: 'completion' | 'skip' | 'error') {
   currentAd = null
   adHud.value = null
   const finished = stage
-  if (finished === 'preroll') { void startFilm(); return }
-  if (finished === 'midroll') { void resumeFilm(); return }
+  if (finished === 'preroll') { coverStage(() => { void startFilm() }); return }
+  if (finished === 'midroll') { coverStage(() => { void resumeFilm() }); return }
   void nextPostRoll()
 }
 
 function skipAd() { finishAd('skip') }
+
+watch(status, (value) => { if (value === 'error') liftVeil() })
 
 /** A mid-roll is due (also crossed by a forward seek): keep the position, play the ad, reopen the film there. */
 async function runMidRoll() {
@@ -709,8 +737,10 @@ const engineCallbacks: NativePlayerCallbacks = {
       watchIntroClip()
     } else if (stage === 'film') {
       buffering.value = false
+      liftVeil()
       onPlay()
     } else {
+      liftVeil()
       onAdStarted()
     }
   },
@@ -781,6 +811,8 @@ function release() {
   released = true
   loadId++
   warmAbort?.abort()
+  clearTimeout(veilTimer)
+  clearTimeout(veilSafety)
   clearIntroTimers()
   clearTimeout(adWatchdog)
   clearTimeout(hideTimer)
@@ -1056,6 +1088,7 @@ defineExpose({ handle, phase, startFilm })
     :class="{ 'controls-hidden': !controlsVisible && mode === 'playback' && ((phase === 'content' && !paused) || phase === 'intro' || phase === 'ads'), 'tv-native-plane': useNativeAvplay }"
     data-testid="tv-player"
   >
+    <div class="tv-veil" :class="{ on: veilOn }" aria-hidden="true" data-testid="tv-veil" />
     <object
       v-if="useNativeAvplay"
       id="av-player"
@@ -1191,6 +1224,21 @@ defineExpose({ handle, phase, startFilm })
 .tv-player.tv-native-plane,
 .tv-player.tv-native-plane .tv-video {
   background: transparent;
+}
+
+/* Stage hand-over: black over the outgoing picture (and over the native video plane), faded in / out by opacity only. */
+.tv-veil {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  background: #000;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.5s ease;
+}
+
+.tv-veil.on {
+  opacity: 1;
 }
 
 .tv-intro-layer {

@@ -13,6 +13,8 @@ export const TIZEN_DISPLAY_GRID = { width: 1920, height: 1080 } as const
 
 /** TV decoders usually hold one stream: pause between Stop/close of one clip and open() of the next. */
 export const DECODER_RELEASE_MS = 150
+/** Stage hand-over (intro -> pre-roll -> film): the outgoing picture fades to black over this long, the next clip opens under it. */
+export const VEIL_MS = 500
 
 /** Remote keys the /tv portal handles itself on Tizen (registerKeyBatch, registerKey on Tizen 2.x–3.x). */
 export const TIZEN_MEDIA_KEYS = ['MediaPlay', 'MediaPause', 'MediaPlayPause', 'MediaStop', 'MediaFastForward', 'MediaRewind', 'Return', 'Exit'] as const
