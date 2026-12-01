@@ -5647,6 +5647,10 @@
     var pairBusy = false;
     var pairPin = '';
     var ORSAY_PIN_KEYS = { 101: '1', 98: '2', 6: '3', 9: '5', 10: '6', 12: '7', 14: '9', 17: '0' };
+    /* On-screen keypad (3 columns x 4 rows) for remotes without digits; Orsay KEY_4 / KEY_8 collide with Backspace / Enter. */
+    var PAD_KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'back', '0', 'ok'];
+    var PAD_LABELS = { back: 'Стереть', ok: 'OK' };
+    var pairFocus = -1;
 
     function setPairStatus(text) {
         var node = document.getElementById('lite-pair-status');
@@ -5663,6 +5667,42 @@
         node.appendChild(document.createTextNode(out.join(' ')));
     }
 
+    function renderPad() {
+        for (var i = 0; i < PAD_KEYS.length; i++) {
+            var key = document.getElementById('lite-pair-key-' + i);
+            if (!key) continue;
+            var on = i === pairFocus;
+            key.style.background = on ? '#00d2ff' : '#16253a';
+            key.style.color = on ? '#060d16' : '#e2e8f0';
+        }
+    }
+
+    function padPress(index) {
+        var key = PAD_KEYS[index];
+        if (pairBusy) return;
+        if (key === 'back') { pairPin = pairPin.slice(0, -1); renderPairPin(); setPairStatus(''); }
+        else if (key === 'ok') pairNow();
+        else if (pairPin.length < 6) { pairPin += key; renderPairPin(); setPairStatus(''); }
+    }
+
+    function padMove(dx, dy) {
+        if (pairFocus < 0) pairFocus = 4;
+        else {
+            var col = Math.max(0, Math.min(2, (pairFocus % 3) + dx));
+            var row = Math.max(0, Math.min(3, Math.floor(pairFocus / 3) + dy));
+            pairFocus = row * 3 + col;
+        }
+        renderPad();
+    }
+
+    function padDirection(code, orsay) {
+        if (code === 37 || (orsay && code === 4)) return [-1, 0];
+        if (code === 39 || (orsay && code === 5)) return [1, 0];
+        if (code === 38 || code === 29460) return [0, -1];
+        if (code === 40 || code === 29461) return [0, 1];
+        return null;
+    }
+
     function closePairOverlay() {
         if (!pairOverlay) return;
         document.removeEventListener('keydown', onPairKey, true);
@@ -5670,6 +5710,7 @@
         pairOverlay = null;
         pairBusy = false;
         pairPin = '';
+        pairFocus = -1;
     }
 
     function pairNow() {
@@ -5698,6 +5739,11 @@
         });
     }
 
+    function isOrsayTv() {
+        var ua = String((window.navigator && window.navigator.userAgent) || '').toLowerCase();
+        return ua.indexOf('maple') !== -1 || ua.indexOf('smarthub') !== -1;
+    }
+
     function pairDigit(e) {
         var key = e.key;
         if (key && key.length === 1 && key >= '0' && key <= '9') return key;
@@ -5715,10 +5761,15 @@
         var digit = pairDigit(e);
         if (digit) {
             if (!pairBusy && pairPin.length < 6) { pairPin += digit; renderPairPin(); setPairStatus(''); }
+        } else if (padDirection(code, isOrsayTv())) {
+            var dir = padDirection(code, isOrsayTv());
+            padMove(dir[0], dir[1]);
         } else if (code === 8 || e.key === 'Backspace') {
             if (!pairBusy) { pairPin = pairPin.slice(0, -1); renderPairPin(); setPairStatus(''); }
-        } else if (code === 13 || code === 29443 || code === 195 || code === 23 || code === 66) pairNow();
-        else if (code === 27 || code === 10009 || code === 461 || code === 196 || code === 145 || code === 88 || code === 45 || code === 4) closePairOverlay();
+        } else if (code === 13 || code === 29443 || code === 195 || code === 23 || code === 66) {
+            /* OK presses the highlighted key once the arrows were used; before that it sends a code typed on the remote. */
+            if (pairFocus >= 0) padPress(pairFocus); else pairNow();
+        } else if (code === 27 || code === 10009 || code === 461 || code === 196 || code === 145 || code === 88 || code === 45 || (code === 4 && !isOrsayTv())) closePairOverlay();
         if (e.preventDefault) e.preventDefault();
         if (e.stopPropagation) e.stopPropagation();
     }
@@ -5729,26 +5780,38 @@
         if (!BRIDGE || pairOverlay || !document.body) return;
         var box = document.createElement('div');
         box.id = 'lite-pair-overlay';
-        box.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;z-index:99999;background:#060d16;color:#e2e8f0;text-align:center;padding:90px 80px;font-size:30px;line-height:1.4;font-family:Arial,sans-serif;';
+        box.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;z-index:99999;background:#060d16;color:#e2e8f0;text-align:center;padding:24px 60px;font-size:22px;line-height:1.3;font-family:Arial,sans-serif;';
         var title = document.createElement('div');
-        title.style.cssText = 'font-size:44px;font-weight:bold;color:#00d2ff;margin-bottom:24px;';
+        title.style.cssText = 'font-size:34px;font-weight:bold;color:#00d2ff;margin-bottom:8px;';
         title.appendChild(document.createTextNode('KINOSOTA'));
         var text = document.createElement('div');
         text.id = 'lite-pair-text';
-        text.appendChild(document.createTextNode('Введите 6-значный код из окна KINOSOTA Player на компьютере (раздел «ТВ») и нажмите OK.'));
+        text.appendChild(document.createTextNode('Введите 6-значный код из окна KINOSOTA Player (раздел «ТВ»): цифрами пульта или стрелками и OK.'));
         var pin = document.createElement('div');
         pin.id = 'lite-pair-pin';
-        pin.style.cssText = 'font-size:64px;letter-spacing:10px;font-weight:bold;margin:30px 0;';
+        pin.style.cssText = 'font-size:48px;letter-spacing:8px;font-weight:bold;margin:10px 0;';
         var status = document.createElement('div');
         status.id = 'lite-pair-status';
-        status.style.cssText = 'min-height:40px;color:#94a3b8;';
+        status.style.cssText = 'min-height:28px;color:#94a3b8;';
+        var pad = document.createElement('div');
+        pad.id = 'lite-pair-pad';
+        pad.style.cssText = 'width:408px;margin:6px auto 0;';
+        for (var i = 0; i < PAD_KEYS.length; i++) {
+            var cell = document.createElement('div');
+            cell.id = 'lite-pair-key-' + i;
+            cell.style.cssText = 'display:inline-block;width:124px;height:48px;line-height:48px;margin:4px;border-radius:8px;font-size:26px;font-weight:bold;background:#16253a;color:#e2e8f0;';
+            cell.appendChild(document.createTextNode(PAD_LABELS[PAD_KEYS[i]] || PAD_KEYS[i]));
+            pad.appendChild(cell);
+        }
         box.appendChild(title);
         box.appendChild(text);
         box.appendChild(pin);
         box.appendChild(status);
+        box.appendChild(pad);
         document.body.appendChild(box);
         pairOverlay = box;
         pairPin = '';
+        pairFocus = -1;
         renderPairPin();
         document.addEventListener('keydown', onPairKey, true);
     }

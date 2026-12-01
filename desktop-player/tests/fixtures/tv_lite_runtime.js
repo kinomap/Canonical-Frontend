@@ -1,7 +1,7 @@
 'use strict';
 // Runs the packaged tv-lite.js in a fake TV runtime and prints what it did.
 // usage: node tv_lite_runtime.js <tv-lite.js> <authenticated 0|1> [bridge|nobridge] [location hash] [stored|none] [scenario]
-//   scenario: pair | fail:<CODE>:<STATUS>
+//   scenario: pair | pad | padstd | fail:<CODE>:<STATUS>
 // The /cinema/intro request is answered with an intro config; localStorage is seeded with a stale intro cache
 // (links of a previous bridge run) so a read of it would be visible in `introReads`.
 var fs = require('fs');
@@ -112,6 +112,33 @@ try {
   }
   flush();
   extra.pairOverlay = overlayAtBoot;
+  if (scenario === 'pad' || scenario === 'padstd') {
+    // Only the arrows and OK: the on-screen keypad (3x4: 1-9, Стереть, 0, OK) types 4 8 2 9 1 7 and sends it.
+    var std = scenario === 'padstd';
+    var codes = std ? { left: 37, right: 39, up: 38, down: 40, ok: 13 } : { left: 4, right: 5, up: 29460, down: 29461, ok: 29443 };
+    var padPress = function (code) { docListeners.filter(function (l) { return l.type === 'keydown' && l.capture; }).forEach(function (l) { l.fn({ keyCode: code, which: code, preventDefault: function () {}, stopPropagation: function () {} }); }); };
+    var walk = function (moves) { moves.split(' ').forEach(function (m) { padPress(codes[m]); }); };
+    walk('down');  // the first arrow only lights the keypad on 5
+    walk('left ok');                // 4
+    walk('down right ok');          // 8
+    walk('up up ok');               // 2
+    walk('right down down ok');     // 9
+    walk('left left up up ok');     // 1
+    walk('down down ok');          // 7
+    walk('down right right');       // the OK key
+    padPress(codes.down); padPress(codes.right); padPress(codes.right); // edges are clamped
+    extra.padSentBeforeOk = pending.filter(function (p) { return /local-pair$/.test(p.url); }).length;
+    padPress(codes.ok);
+    var padReq = null;
+    for (var q = 0; q < pending.length; q++) if (/local-pair$/.test(pending[q].url)) padReq = pending[q];
+    if (padReq) {
+      extra.localPair = { url: padReq.url, pin: JSON.parse(padReq.body).pin };
+      answer(padReq, 200, { ok: true, tv_token: TV_TOKEN, device: { id: 'x' } });
+      flush();
+    }
+    extra.padShown = appended.indexOf('lite-pair-pad') !== -1 && appended.indexOf('lite-pair-key-11') !== -1;
+    extra.pairOverlayAfter = appended.indexOf('lite-pair-overlay') !== -1 && removed.indexOf('lite-pair-overlay') === -1;
+  }
   if (scenario === 'pair') {
     // The viewer types the code from the Player window and presses OK.
     function press(code, key) { docListeners.filter(function (l) { return l.type === 'keydown' && l.capture; }).forEach(function (l) { l.fn({ keyCode: code, which: code, key: key, preventDefault: function () {}, stopPropagation: function () {} }); }); }

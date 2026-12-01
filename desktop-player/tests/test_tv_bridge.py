@@ -1516,6 +1516,17 @@ def test_tv_lite_asks_to_bind_a_tv_that_opened_the_bridge_by_ip_and_port():
 
 
 @pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+@pytest.mark.parametrize('scenario', ['pad', 'padstd'])
+def test_tv_lite_takes_the_code_from_the_on_screen_keypad_with_arrows_and_ok(scenario):
+    """A remote without digits (or Orsay KEY_4 / KEY_8, which collide with Backspace / Enter) still gets the code in."""
+    report = run_fixture('1', 'bridge', '', 'none', scenario)
+    assert report['bootError'] == '' and report['pairOverlay'] is True and report['padShown'] is True
+    assert report['padSentBeforeOk'] == 0  # arrows alone never send anything
+    assert report['localPair']['pin'] == '482917' and report['localPair']['url'] == '/tv/KEY/api/v1/desktop/tv-bridge/local-pair'
+    assert report['tvTokenStored'] == TV_TOKEN and report['pairOverlayAfter'] is False
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
 @pytest.mark.parametrize('code,status,needle', [
     ('TV_DEVICE_LIMIT_REACHED', 409, '2 телевизора'), ('TV_DEVICE_REVOKED', 401, 'отвязан'),
     ('TV_PAIRING_REQUIRED', 403, 'не привязан'), ('CONCURRENT_STREAM_LIMIT', 409, 'одновременных')])
