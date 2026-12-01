@@ -272,3 +272,21 @@ TEXT.update({
  'ТВ-мост продолжает работать в трее.':'The TV bridge keeps running in the tray.',
  'ТВ-мост: запущен':'TV bridge: running','ТВ-мост: остановлен':'TV bridge: stopped','подключений':'connections',
 })
+
+# 0.3.1: short Start Parameter + 6-digit code for old TVs, linked TVs (2 per account).
+TEXT.update({
+ 'Компьютер и телевизор должны быть в одной домашней сети Wi-Fi / LAN. Приложение должно оставаться запущенным: при закрытии окна оно сворачивается в трей, пока мост включён.':'The computer and the TV must be on the same home Wi-Fi / LAN network. The app must stay running: closing the window minimises it to the tray while the bridge is on.',
+ 'Включите «ТВ-мост». На телевизоре: Media Station X → Настройки → Start Parameter → www.kinosota.devs.surf, затем откройте KINOSOTA.':'Turn on the TV bridge. On the TV: Media Station X → Settings → Start Parameter → www.kinosota.devs.surf, then open KINOSOTA.',
+ 'Введите на телевизоре 6-значный код с этого экрана. Повторный вход в аккаунт не нужен: используется ваш вход в плеере.':'Enter the 6-digit code from this screen on the TV. No second sign-in is needed: your sign-in in the player is used.',
+ 'Код для телевизора':'Code for the TV','Новый код':'New code','Код действует ещё':'Code valid for',
+ 'Включите ТВ-мост, чтобы получить код':'Turn on the TV bridge to get a code',
+ 'Прямой локальный адрес для MSX (без /)':'Direct local address for MSX (no /)',
+ 'Введите это в Media Station X → Start Parameter, если не получается по коду. Телевизор привяжется к аккаунту одним подтверждением на экране.':'Enter this in Media Station X → Start Parameter if the code does not work. The TV is linked to the account with one confirmation on its screen.',
+ 'Привязанные ТВ':'Linked TVs','из':'of','Отвязать':'Unlink','Телевизор отвязан.':'TV unlinked.',
+ 'Не удалось отвязать телевизор.':'Could not unlink the TV.',
+ 'Одинаково для всех тарифов. Компьютер и браузер место не занимают. Лишний телевизор можно отвязать прямо здесь.':'The same for every plan. Your computer and browser do not take a slot. You can unlink an extra TV right here.',
+ 'Старый ТВ через ПК-мост':'Older TV via PC bridge','ТВ':'TV',
+ 'Войдите в аккаунт в KINOSOTA Player: без этого код не выдаётся.':'Sign in to KINOSOTA Player: no code is issued without it.',
+ 'Не удалось получить код. Проверьте соединение и нажмите «Новый код».':'Could not get a code. Check the connection and press “New code”.',
+ 'Ключ сброшен: старый адрес больше не работает. Введите новый код на телевизоре.':'Key reset: the old address no longer works. Enter the new code on the TV.',
+})

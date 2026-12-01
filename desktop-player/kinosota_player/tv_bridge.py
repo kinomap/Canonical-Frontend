@@ -22,6 +22,9 @@ import httpx
 from . import __version__
 
 DEFAULT_PORT = 18470
+# One short host for every TV (Media Station X adds /msx/start.json itself); the Launcher there serves the code screen.
+MSX_START_PARAMETER = 'www.kinosota.devs.surf'
+PIN_REFRESH_MARGIN = 5
 PORT_SCAN = 20
 CHUNK = 64 * 1024
 MEDIA_REGISTRY_LIMIT = 2000
@@ -35,10 +38,15 @@ ASSET_TYPES = {
     'tv-lite.css': 'text/css; charset=utf-8', 'kinosota-icon.svg': 'image/svg+xml',
 }
 # The only API areas the TV portal needs. Everything else (auth, pairing, billing, admin ...) is not reachable.
-ALLOWED_API = ('movies', 'series', 'torrents', 'search', 'genres', 'playback', 'series_playback', 'cinema', 'ads', 'account/library', 'poster')
+ALLOWED_API = ('movies', 'series', 'torrents', 'search', 'genres', 'playback', 'series_playback', 'cinema', 'ads', 'account/library', 'poster', 'desktop/tv-bridge/local-pair')
 # Without a signed-in player session these answer 401 right here and nothing is sent to the server.
-PROTECTED_API = ('playback', 'series_playback', 'account', 'ads', 'torrents/playback-ticket', 'torrents/sources')
+PROTECTED_API = ('playback', 'series_playback', 'account', 'ads', 'torrents/playback-ticket', 'torrents/sources', 'desktop/tv-bridge/local-pair')
 TV_POST_PATHS = ('playback/start', 'series_playback/start', 'torrents/playback-ticket')
+# Watching needs a TV slot of the account (max 2 TVs): the TV's token (X-TV-Token) is required here and handed to the
+# server as X-TV-Device-Token; without it the bridge answers 403 itself and nothing is started.
+TV_TOKEN_RE = re.compile(r'^[A-Za-z0-9_.\-]{20,2048}$')
+PAIRING_REQUIRED = {'code': 'TV_PAIRING_REQUIRED', 'message': 'Этот телевизор не привязан к аккаунту. Подключите его по коду из KINOSOTA Player.'}
+MSX_PATHS = ('/msx/start.json', '/msx/content.json')
 SECRET_KEYS = {'access_token', 'refresh_token', 'password'}
 RANGE_RE = re.compile(r'^bytes=\d*-\d*(,\d*-\d*){0,4}$')
 HOST_RE = re.compile(r'^[A-Za-z0-9.\-]{1,253}(:\d{1,5})?$|^\[[0-9A-Fa-f:]{2,45}\](:\d{1,5})?$')
@@ -384,9 +392,38 @@ class TvBridge:
     def authenticated(self):
         return bool(getattr(self.api, 'token', ''))
 
-    def start_parameter(self, host=None):
-        host = host or '%s:%s' % (get_lan_ip(), self.port or self.preferred_port())
-        return 'http://%s/tv/%s/start.json' % (host, self.key)
+    def start_parameter(self):
+        """What the viewer types into Media Station X: the same short host for every TV."""
+        return MSX_START_PARAMETER
+
+    def direct_address(self, ip=None):
+        """Fallback for MSX: ``IP:port`` (no slashes); the bridge answers /msx/start.json itself."""
+        return '%s:%s' % (ip or get_lan_ip(), self.port or self.preferred_port())
+
+    @property
+    def bridge_id(self):
+        """Stable id of this PC bridge at the server (survives key resets; not secret)."""
+        stored = self._load('tv_bridge_id')
+        if not re.match(r'^[A-Za-z0-9_-]{8,64}$', stored or ''):
+            stored = secrets.token_urlsafe(16)
+            self._save('tv_bridge_id', stored)
+        return stored
+
+    # ----- server side (small JSON through the player's own session; never media) -----
+    def register_session(self, lan_ip, new_pin=False):
+        """{pin, expires_in}. Re-sent when the LAN address changes: the PIN stays, the address is updated."""
+        return self.api.request('POST', '/desktop/tv-bridge/session', {
+            'lan_ip': lan_ip, 'port': self.port, 'bridge_id': self.bridge_id, 'bridge_key': self.key,
+            'tls_mode': False, 'new_pin': bool(new_pin)})
+
+    def close_session(self):
+        return self.api.request('DELETE', '/desktop/tv-bridge/session?bridge_id=' + self.bridge_id)
+
+    def list_tv_devices(self):
+        return self.api.request('GET', '/account/tv-devices')
+
+    def revoke_tv_device(self, device_id):
+        return self.api.request('DELETE', '/account/tv-devices/' + quote(str(device_id), safe='-'))
 
 
 # ----- JSON rewriting: nothing upstream-specific may reach the TV -----
@@ -521,13 +558,15 @@ def _make_handler(bridge):
             self._dispatch()
 
         def do_OPTIONS(self):
-            route = self._route()
-            if route is None:
+            if not self._client_ok() or (urlsplit(self.path).path not in MSX_PATHS and self._route() is None):
                 return self._not_found()
             self._send(204, b'', 'text/plain; charset=utf-8', {'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type'})
 
         def _dispatch(self):
             try:
+                if urlsplit(self.path).path in MSX_PATHS and self.command in ('GET', 'HEAD') and self._client_ok():
+                    # MSX Start Parameter "IP:port": Media Station X asks http://IP:port/msx/start.json (no key in the URL).
+                    return self._start_json() if urlsplit(self.path).path == MSX_PATHS[0] else self._content_json()
                 route = self._route()
                 if route is None:
                     return self._not_found()
@@ -600,6 +639,12 @@ def _make_handler(bridge):
             token = getattr(bridge.api, 'token', '') or ''
             if _protected(path) and not token:
                 return self._send(401, {'detail': 'Sign in to KINOSOTA Player on the PC'})
+            if path.startswith('desktop/') and self.command != 'POST':
+                return self._not_found()
+            tv_token = (self.headers.get('X-TV-Token') or '').strip()
+            tv_token = tv_token if TV_TOKEN_RE.match(tv_token) else ''
+            if self.command == 'POST' and path in TV_POST_PATHS and not tv_token:
+                return self._send(403, {'detail': dict(PAIRING_REQUIRED)})
             body = None
             if self.command in ('POST', 'PUT'):
                 raw = self._body()
@@ -608,6 +653,8 @@ def _make_handler(bridge):
                 body = raw
                 if self.command == 'POST' and path in TV_POST_PATHS:
                     body = self._tv_body(raw)
+                elif path == 'desktop/tv-bridge/local-pair':
+                    body = self._pair_body(raw)
             if self.command == 'GET' and re.fullmatch(r'movies/(?!home$)[^/]+', path):
                 items = dict(parse_qsl(query, keep_blank_values=True))
                 items['tv'] = '1'
@@ -619,6 +666,8 @@ def _make_handler(bridge):
                 headers['Content-Type'] = 'application/json'
             if token:
                 headers['Authorization'] = 'Bearer ' + token  # added here, on the PC; never taken from the TV, never sent back
+            if tv_token:
+                headers['X-TV-Device-Token'] = tv_token  # the TV's own slot token (not an account session)
             origin = str(bridge.api.origin).rstrip('/')
             url = origin + '/api/v1/' + quote(path, safe='/-_.~') + ('?' + query if query else '')
             http = bridge._http
@@ -643,6 +692,16 @@ def _make_handler(bridge):
             if kind.lower().startswith('image/'):
                 return self._send(reply.status_code, content, kind.split(';')[0].strip().lower())
             self._send(reply.status_code, b'', 'text/plain; charset=utf-8')
+
+        @staticmethod
+        def _pair_body(raw):
+            try:
+                data = json.loads(raw.decode('utf-8')) if raw else {}
+            except ValueError:
+                data = {}
+            data = data if isinstance(data, dict) else {}
+            return json.dumps({'device_id': str(data.get('device_id') or '')[:128], 'device_name': str(data.get('device_name') or '')[:120] or None,
+                               'bridge_id': bridge.bridge_id}).encode('utf-8')
 
         @staticmethod
         def _tv_body(raw):

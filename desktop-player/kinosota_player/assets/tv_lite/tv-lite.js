@@ -12,6 +12,12 @@
        The account token never reaches this page: the bridge adds it on the PC, media goes through /media/<id>. */
     var BRIDGE = (window.KINOSOTA_TV_BRIDGE && typeof window.KINOSOTA_TV_BRIDGE === 'object') ? window.KINOSOTA_TV_BRIDGE : null;
     var BRIDGE_TOKEN = 'bridge-session';
+    /* TV slot (the account allows 2 TVs): the code screen of the Launcher hands over #tv_token=..., a TV that opened the
+       bridge by IP:port asks for its slot with one confirmation. The token is sent as X-TV-Token to the bridge only. */
+    var TV_TOKEN_KEY = 'kinosota_tv_token';
+    var TV_DEVICE_KEY = 'kinosota_tv_device_id';
+    var tvToken = '';
+    var tvMemoryDeviceId = '';
     var API_BASE = BRIDGE ? String(BRIDGE.apiBase) : '/api/v1';
     var LAUNCHER_URL = 'http://www.kinosota.devs.surf/';
     var TOKEN_KEY = 'tg_stream_access_token';
@@ -406,6 +412,7 @@
             if (body !== undefined) xhr.setRequestHeader('Content-Type', 'application/json');
             var token = readToken();
             if (token && !BRIDGE) xhr.setRequestHeader('Authorization', 'Bearer ' + token);
+            if (BRIDGE && tvToken) xhr.setRequestHeader('X-TV-Token', tvToken);
             xhr.onreadystatechange = function () {
                 if (xhr.readyState !== 4 || finished) return;
                 finished = true;
@@ -2822,6 +2829,11 @@
 
     function failText(error) {
         var status = error && error.status;
+        var tvCode = tvErrorCode(error);
+        if (tvCode === 'TV_DEVICE_LIMIT_REACHED') return 'К аккаунту уже привязано 2 телевизора. Отвяжите один в Профиле или в KINOSOTA Player.';
+        if (tvCode === 'TV_DEVICE_REVOKED') { forgetTvToken(); return 'Этот телевизор отвязан от аккаунта. Подключите его заново по коду из KINOSOTA Player.'; }
+        if (tvCode === 'TV_PAIRING_REQUIRED') return 'Телевизор не привязан к аккаунту. Нажмите OK, чтобы привязать.';
+        if (tvCode === 'CONCURRENT_STREAM_LIMIT') return 'Превышен лимит одновременных просмотров на аккаунте. Остановите другой просмотр.';
         if (BRIDGE && status === 401) return 'Войдите в аккаунт в KINOSOTA Player на ПК и повторите.';
         if (status === 401 || status === 403) return 'Для просмотра нужен вход в аккаунт KINOSOTA.';
         if (tvMediaDetail(error)) return 'Этот файл не поддерживается телевизором. Выберите другой источник.';
@@ -4998,7 +5010,10 @@
     }
 
     function openAuthModal(onSuccessPlayCard) {
-        if (BRIDGE) { toast('Вход выполняется в KINOSOTA Player на ПК'); return; }
+        if (BRIDGE) {
+            if (BRIDGE.authenticated && !tvToken) showPairOverlay(); else toast('Вход выполняется в KINOSOTA Player на ПК');
+            return;
+        }
         state.mode = 'auth';
         state.authFocus = 'cancel';
         state.pendingPlayCard = onSuccessPlayCard || null;
@@ -5577,8 +5592,127 @@
         engine: function () { return nativeSession.kind; }
     };
 
+    /* ---- TV slot (bridge mode only) ---- */
+    function tvErrorCode(error) {
+        var detail = error && error.data && error.data.detail;
+        return detail && typeof detail === 'object' && typeof detail.code === 'string' ? detail.code : '';
+    }
+
+    function storeTvToken(token) {
+        tvToken = String(token || '');
+        try {
+            if (window.localStorage) {
+                if (tvToken) window.localStorage.setItem(TV_TOKEN_KEY, tvToken); else window.localStorage.removeItem(TV_TOKEN_KEY);
+            }
+        } catch (e) {}
+    }
+
+    function forgetTvToken() { storeTvToken(''); }
+
+    /* The Launcher passes the token in the URL fragment (never in a server log); keep it and clear the address bar. */
+    function captureTvToken() {
+        if (!BRIDGE) return;
+        var hash = String((window.location && window.location.hash) || '');
+        var match = hash.match(/[#&]tv_token=([^&]+)/);
+        if (match && match[1]) {
+            var decoded = '';
+            try { decoded = decodeURIComponent(match[1]); } catch (e) { decoded = ''; }
+            if (/^[A-Za-z0-9_.\-]{20,2048}$/.test(decoded)) storeTvToken(decoded);
+            try {
+                if (window.history && window.history.replaceState) window.history.replaceState(null, '', window.location.pathname + window.location.search);
+                else window.location.hash = '';
+            } catch (e2) {}
+        } else {
+            try { tvToken = (window.localStorage && window.localStorage.getItem(TV_TOKEN_KEY)) || ''; } catch (e3) { tvToken = ''; }
+        }
+    }
+
+    function tvDeviceId() {
+        var id = '';
+        try { id = (window.localStorage && window.localStorage.getItem(TV_DEVICE_KEY)) || ''; } catch (e) { id = ''; }
+        if (/^[A-Za-z0-9_.:-]{8,128}$/.test(id)) return id;
+        id = tvMemoryDeviceId;
+        if (!id) {
+            id = 'tv-';
+            while (id.length < 31) id += Math.floor(Math.random() * 16).toString(16);
+            tvMemoryDeviceId = id;
+        }
+        try { if (window.localStorage) window.localStorage.setItem(TV_DEVICE_KEY, id); } catch (e2) {}
+        return id;
+    }
+
+    var pairOverlay = null;
+    var pairBusy = false;
+
+    function setPairStatus(text) {
+        var node = document.getElementById('lite-pair-status');
+        if (node) node.innerHTML = '';
+        if (node && text) node.appendChild(document.createTextNode(text));
+    }
+
+    function closePairOverlay() {
+        if (!pairOverlay) return;
+        document.removeEventListener('keydown', onPairKey, true);
+        try { pairOverlay.parentNode.removeChild(pairOverlay); } catch (e) {}
+        pairOverlay = null;
+        pairBusy = false;
+    }
+
+    function pairNow() {
+        if (pairBusy) return;
+        pairBusy = true;
+        setPairStatus('Привязываем…');
+        var ua = String((window.navigator && window.navigator.userAgent) || '').toLowerCase();
+        var name = (ua.indexOf('maple') !== -1 || ua.indexOf('smarthub') !== -1) ? 'Samsung Orsay TV' : 'Smart TV';
+        request('POST', '/desktop/tv-bridge/local-pair', { device_id: tvDeviceId(), device_name: name }).then(function (data) {
+            pairBusy = false;
+            if (data && typeof data.tv_token === 'string') {
+                storeTvToken(data.tv_token);
+                closePairOverlay();
+                toast('Телевизор привязан к аккаунту');
+            } else {
+                setPairStatus('Не удалось привязать телевизор. Нажмите OK, чтобы повторить.');
+            }
+        }, function (error) {
+            pairBusy = false;
+            setPairStatus(failText(error));
+        });
+    }
+
+    function onPairKey(e) {
+        var code = e.keyCode || e.which || 0;
+        if (code === 13 || code === 29443 || code === 195 || code === 23 || code === 66) pairNow();
+        else if (code === 27 || code === 8 || code === 10009 || code === 461 || code === 196 || code === 145 || code === 88 || code === 45 || code === 4) closePairOverlay();
+        if (e.preventDefault) e.preventDefault();
+        if (e.stopPropagation) e.stopPropagation();
+    }
+
+    /* A TV that opened the bridge by IP:port has no token yet: one confirmation binds exactly this TV (2 TVs per account). */
+    function showPairOverlay() {
+        if (!BRIDGE || pairOverlay || !document.body) return;
+        var box = document.createElement('div');
+        box.id = 'lite-pair-overlay';
+        box.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;z-index:99999;background:#060d16;color:#e2e8f0;text-align:center;padding:110px 90px;font-size:30px;line-height:1.4;font-family:Arial,sans-serif;';
+        var title = document.createElement('div');
+        title.style.cssText = 'font-size:44px;font-weight:bold;color:#00d2ff;margin-bottom:30px;';
+        title.appendChild(document.createTextNode('KINOSOTA'));
+        var text = document.createElement('div');
+        text.id = 'lite-pair-text';
+        text.appendChild(document.createTextNode('Привязать этот телевизор к вашему аккаунту? В аккаунте может быть не более 2 телевизоров. Нажмите OK.'));
+        var status = document.createElement('div');
+        status.id = 'lite-pair-status';
+        status.style.cssText = 'margin-top:30px;min-height:40px;color:#94a3b8;';
+        box.appendChild(title);
+        box.appendChild(text);
+        box.appendChild(status);
+        document.body.appendChild(box);
+        pairOverlay = box;
+        document.addEventListener('keydown', onPairKey, true);
+    }
+
     function boot() {
         if (window.KinosotaLite && window.KinosotaLite.destroy) window.KinosotaLite.destroy();
+        captureTvToken();
         var match = (window.location.search || '').match(/[?&]token=([^&]+)/);
         if (match && match[1] && !BRIDGE) {
             try { window.localStorage.setItem(TOKEN_KEY, decodeURIComponent(match[1])); } catch (e) {}
@@ -5590,6 +5724,7 @@
         fitScreen();
         bindVideo();
         document.addEventListener('keydown', onKeyDown, false);
+        if (BRIDGE && BRIDGE.authenticated && !tvToken) showPairOverlay();
         document.addEventListener('mousemove', onPointerMove, false);
         document.addEventListener('click', onPointerClick, false);
         document.addEventListener('mousewheel', onPointerWheel, false);
@@ -5650,6 +5785,7 @@
         adapter: adapter,
         debug: { log: debugLog, open: debugOpen, close: debugClose, lines: function () { return debugState.lines; } },
         normalizeTvUrl: normalizeTvUrl,
+        failText: failText,
         pointer: pointer,
         filterQuery: filterQuery,
         passesFilters: passesFilters,
