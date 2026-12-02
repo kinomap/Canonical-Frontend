@@ -295,6 +295,17 @@ TEXT.update({
     'Отвязываем телевизор…': 'Unlinking the TV…',
 })
 
+# 0.3.9 «ТВ»: pure UI polish strings (tabs, headers, direct-setup card, empty-state copy).
+TEXT.update({
+    'Подключите телевизор по коду за минуту — современные ТВ работают напрямую, старые через ПК-мост.':
+        'Connect your TV with a quick code — modern TVs stream directly, older ones go through the PC bridge.',
+    'Прямое подключение без компьютера': 'Direct connection without a PC',
+    'Без ПК': 'No PC needed',
+    'Пока нет привязанных телевизоров. После ввода кода он появится в этом списке.':
+        'No linked TVs yet. Once you enter a code on the TV, it appears here.',
+    'Секретный ключ и лог:': 'Key & diagnostics:',
+})
+
 
 def translate(text, language):
     if language != 'en': return text
