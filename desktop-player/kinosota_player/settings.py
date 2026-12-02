@@ -129,9 +129,16 @@ class SettingsDrawer(QWidget):
         width=min(920,self.width()-32);return QRect(self.width()-width-16,16,width,self.height()-32)
     def present(self):
         self.return_focus=QApplication.focusWidget();self.setGeometry(self.parentWidget().rect());self.show();self.raise_();self.parentWidget().installEventFilter(self);QApplication.instance().installEventFilter(self);target=self.target();self.animation.stop();self.animation.setStartValue(QRect(self.width(),16,target.width(),target.height()));self.animation.setEndValue(target);self.animation.start();self.close_button.setFocus()
+    def detach(self):
+        """Remove window and application event filters on teardown even when an update lock kept the drawer open."""
+        self.animation.stop()
+        app=QApplication.instance()
+        if app is not None:app.removeEventFilter(self)
+        parent=self.parentWidget()
+        if parent is not None:parent.removeEventFilter(self)
     def dismiss(self):
         if not self.isVisible() or getattr(self.updater,'is_locked',False):return
-        self.animation.stop();self.hide();QApplication.instance().removeEventFilter(self);self.parentWidget().removeEventFilter(self)
+        self.hide();self.detach()
         if getattr(self,'return_focus',None):self.return_focus.setFocus()
     def resizeEvent(self,event):
         self.animation.stop();self.panel.setGeometry(self.target());self.rail.setFixedWidth(176 if self.width()<900 else 210);super().resizeEvent(event)

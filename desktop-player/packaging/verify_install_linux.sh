@@ -10,6 +10,25 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$pkg"
 [ -f /usr/share/icons/hicolor/512x512/apps/kinosota-player.png ]
 desktop-file-validate /usr/share/applications/kinosota-player.desktop
 [ -z "$(find /opt/kinosota-player -perm /6000 -type f -print)" ]
+# 0.3.8 TV bridge: read-only check (polkit, no password) + the password-only firewall helper
+policy=/usr/share/polkit-1/actions/com.kinosota.player.tvbridge-check.policy
+[ -x /usr/libexec/kinosota-tv-bridge-check ]
+[ -x /usr/libexec/kinosota-tv-bridge-firewall ]
+[ -f "$policy" ]
+[ "$(stat -c '%a %U' /usr/libexec/kinosota-tv-bridge-check)" = '755 root' ]
+[ "$(stat -c '%a %U' "$policy")" = '644 root' ]
+grep -q '<allow_active>yes</allow_active>' "$policy"
+grep -q '<allow_any>no</allow_any>' "$policy"
+grep -q '<allow_inactive>no</allow_inactive>' "$policy"
+grep -q 'org.freedesktop.policykit.exec.path">/usr/libexec/kinosota-tv-bridge-check<' "$policy"
+if grep -q 'kinosota-tv-bridge-firewall' "$policy"; then echo "TV bridge check guard failed: grep" >&2; exit 1; fi
+if command -v xmllint >/dev/null 2>&1; then xmllint --noout "$policy"; fi
+check_json=$(/usr/libexec/kinosota-tv-bridge-check 18470)
+printf '%s' "$check_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["version"]==2 and d["port"]==18470 and set(d)=={"version","port","ufw","firewalld","nft","iptables_legacy"}, d'
+if printf '%s' "$check_json" | grep -q 'hook input'; then echo "TV bridge check guard failed: printf" >&2; exit 1; fi
+if /usr/libexec/kinosota-tv-bridge-check 80 >/dev/null 2>&1; then echo "TV bridge check guard failed: kinosota-tv-bridge-check" >&2; exit 1; fi
+if /usr/libexec/kinosota-tv-bridge-check '18470;id' >/dev/null 2>&1; then echo "TV bridge check guard failed: kinosota-tv-bridge-check" >&2; exit 1; fi
+if /usr/libexec/kinosota-tv-bridge-check 18470 extra >/dev/null 2>&1; then echo "TV bridge check guard failed: kinosota-tv-bridge-check" >&2; exit 1; fi
 useradd --create-home --uid 1500 viewer
 su -s /bin/sh viewer -c 'kinosota-player --version'
 su -s /bin/sh viewer -c 'QT_QPA_PLATFORM=offscreen timeout 25 kinosota-player --smoke-test'
@@ -61,4 +80,7 @@ DEBIAN_FRONTEND=noninteractive apt-get purge -y kinosota-player
 [ ! -e /usr/share/applications/kinosota-player.desktop ]
 [ ! -e /usr/share/icons/hicolor/512x512/apps/kinosota-player.png ]
 [ ! -e /usr/share/metainfo/com.kinosota.Player.metainfo.xml ]
+[ ! -e /usr/libexec/kinosota-tv-bridge-check ]
+[ ! -e /usr/libexec/kinosota-tv-bridge-firewall ]
+[ ! -e /usr/share/polkit-1/actions/com.kinosota.player.tvbridge-check.policy ]
 echo 'INSTALL_GUI_ICON_UNINSTALL_PASS'

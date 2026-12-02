@@ -435,3 +435,33 @@ QLabel#updateLockTitle{color:#ffffff;font-size:22px;font-weight:800;}
 QLabel#updateLockStatus{color:#f3f5f7;font-size:15px;font-weight:600;}
 QLabel#updateLockHint{color:#aab5bf;font-size:13px;}
 """
+
+# 0.3.8 «ТВ»: three high-contrast cards (bridge & code, network & access, linked TVs). Every colour here is
+# opaque or an integer-alpha rgba so the text never fades into the dark background.
+PREMIUM_STYLE += '''
+QFrame#tvCard{background:#0f171d;border:1px solid rgba(255,255,255,30);border-radius:16px;}
+QLabel#tvCardTitle{font-size:16px;font-weight:700;color:#f5f6f7;}
+QLabel#tvText{font-size:14px;color:#f5f6f7;}
+QLabel#tvText[tone="ready"]{color:#5ef0a0;font-weight:700;} QLabel#tvText[tone="error"]{color:#ff8f8f;font-weight:700;}
+QLabel#tvText[tone="active"]{color:#ffd24d;font-weight:700;} QLabel#tvText[tone="muted"]{color:#e3e8ec;font-weight:700;}
+QLabel#tvMuted{font-size:13px;color:#c4ced8;}
+QLabel#tvMuted[tone="ready"]{color:#7ef0b0;} QLabel#tvMuted[tone="error"]{color:#ff9b9b;} QLabel#tvMuted[tone="active"]{color:#ffd24d;}
+QLabel#tvCheckName{font-size:13px;font-weight:700;color:#c4ced8;min-width:110px;}
+QLabel#tvCheckIcon{font-size:15px;font-weight:800;color:#aab5bf;}
+QLabel#tvCheckIcon[tone="ready"]{color:#3ddc84;} QLabel#tvCheckIcon[tone="error"]{color:#ff6b6b;} QLabel#tvCheckIcon[tone="active"]{color:#ffd24d;}
+QLabel#tvBadge{font-size:13px;font-weight:700;padding:3px 12px;border-radius:11px;background:#1d2830;color:#c4ced8;}
+QLabel#tvBadge[tone="ready"]{background:#123a26;color:#5ef0a0;}
+QLabel#tvBadge[tone="active"]{background:#3a3010;color:#ffd24d;}
+QLabel#tvBadge[tone="error"]{background:#40171b;color:#ff8f8f;}
+QLabel#tvBadge[tone="muted"]{background:#1d2830;color:#c4ced8;}
+QLabel#tvPin{font-size:34px;font-weight:800;color:#ffd24d;letter-spacing:2px;}
+QPushButton#tvBtn{padding:8px 16px;border:1px solid rgba(255,255,255,45);border-radius:10px;background:rgba(255,255,255,10);color:#f3f5f7;min-height:20px;}
+QPushButton#tvBtn:hover{border-color:#ffd24d;background:rgba(255,255,255,20);}
+QPushButton#tvBtn:focus{border:1px solid rgba(255,194,26,160);}
+QPushButton#tvBtn:disabled{color:#9aa4ae;background:rgba(255,255,255,14);border-color:rgba(255,255,255,20);}
+QPushButton#primary:disabled{color:#9aa4ae;background:rgba(255,255,255,14);border-color:rgba(255,255,255,20);}
+QCheckBox#bridgeSwitch{font-size:15px;font-weight:700;spacing:10px;color:#f5f6f7;}
+QCheckBox#bridgeSwitch::indicator{width:46px;height:26px;border-radius:13px;border:1px solid #778391;background:#2a333b;image:none;}
+QCheckBox#bridgeSwitch::indicator:checked{background:#ffd400;border-color:#ffd400;image:none;}
+QCheckBox#bridgeSwitch::indicator:hover{border-color:#ffd400;}
+'''

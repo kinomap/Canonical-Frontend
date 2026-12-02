@@ -167,7 +167,7 @@ class Window(QMainWindow):
         self.series.playRequested.connect(self.play_episode);self.series.backdropChanged.connect(self.show_series_art);self.pages.addWidget(self.series)
         # 0.3.0: «ТВ» page (index 4): the local LAN HTTP bridge (off until the viewer turns it on), tray and sleep lock.
         self.tv_bridge=TvBridge(self.api,self.preferences,intro=shared_intro());self.sleep=SleepInhibitor();self._quitting=False;self.tray=None;self._tray_told=False;self._in_tray=False
-        self.tv=TvSection(self.tv_bridge,self.language,run=lambda fn,done=None,fail=None:self.work(fn,done,fail or (lambda error:None)),auth_failed=self.show_error);self.tv.bridgeToggled.connect(self.on_tv_bridge_toggled);self.pages.addWidget(self.tv)
+        self.tv=TvSection(self.tv_bridge,self.language,run=lambda fn,done=None,fail=None:self.work(fn,done,fail or (lambda error:None)),auth_failed=self.show_error);self.tv.bridgeToggled.connect(self.on_tv_bridge_toggled);self.tv.tray_available=self.tray_available;self.pages.addWidget(self.tv)
     def page_changed(self,index):
         if index!=2:self.torrents.poll.stop()  # Detail progress polling only while it is on screen.
         if index==TV_PAGE and hasattr(self,'tv'):self.tv.refresh();self.tv.refresh_devices();self.tv.refresh_firewall()
@@ -328,7 +328,7 @@ class Window(QMainWindow):
         self.pair_timer.stop();self.pair=None;self.pair_label.clear();self.section=self.catalog_section;self.pages.setCurrentIndex(1);self.backdrop.set_catalog(True)
         self.account=dict(account);self.drawer.update_account(self.account);self.set_avatar(account.get('username',''));self.message.setText('Вход выполнен. Выберите фильм.')
         if self.remember.isChecked() and not self.vault.save(self.api.token):self.message.setText('Вход выполнен. Защищённое хранилище недоступно: сессия останется только в памяти.')
-        self.update_nav();self.tv.session_changed();self.new_search()
+        self.update_nav();self.tv.session_changed();self.tv.autostart_if_enabled();self.new_search()
         if not self.genres:self.load_genres()
         if self.pending_launch:self.redeem_launch()
         self.updater.signed_in=True;QTimer.singleShot(1500,lambda:self.updater.check(quiet=True))  # Quiet: errors stay unspoken.
@@ -977,6 +977,7 @@ class Window(QMainWindow):
             self.sleep.release();self.hide_tray()
             if self._in_tray and not self.closed:self.show_from_tray()
     def stop_tv_bridge(self):
+        self.tv_bridge.remember_enabled(False)  # «Остановить» in the tray is the viewer's choice: no autostart next time
         self.tv_bridge.stop();self.tv.refresh();self.on_tv_bridge_toggled(False)
     def sync_tv(self):
         """Once a second: the PC may sleep unless a TV is really playing; keep the TV page and the tray fresh."""
@@ -1001,7 +1002,7 @@ class Window(QMainWindow):
         if hasattr(self,'update_lock'):self.update_lock.hide_lock()
         if not self.remember.isChecked():self.vault.clear()
         if hasattr(self,'splash'):self.splash.dismiss()
-        self.updater.shutdown();self.search.removeEventFilter(self);self.suggest.dismiss();self.drawer.dismiss();self.torrents.shutdown();self.series.shutdown();self.filters.genre_timer.stop()
+        self.updater.shutdown();self.search.removeEventFilter(self);self.suggest.dismiss();self.drawer.dismiss();self.drawer.detach();self.torrents.shutdown();self.series.shutdown();self.filters.genre_timer.stop()
         self.search_timer.stop();self.results.posters.clear();self.closed=True;self.pair_timer.stop();self.process_timer.stop();self.stop();self.pool.waitForDone(25000);self.engine.stop();self.api.close()
         if self.cinema is not None:self.splash.dismiss();self.cinema.shutdown()
         self._dispose_retired_cinemas()

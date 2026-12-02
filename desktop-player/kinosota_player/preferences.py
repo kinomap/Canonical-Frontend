@@ -161,6 +161,141 @@ TEXT.update({
  'Запуск отменён.':'Launch cancelled.',
 })
 
+# 0.3.8 «ТВ»: managed bridge — three cards, one honest verdict from the rules, the live HTTP probe and the network.
+TEXT.update({
+    'Мост и JSON': 'Bridge & JSON', 'Файрвол ОС': 'OS firewall', 'Связь с ТВ': 'Link to the TV',
+    'Обнаружен VPN ({names}) — если ТВ не видит ПК, разрешите доступ к локальной сети в VPN или отключите его на время просмотра.':
+        'VPN detected ({names}) — if the TV cannot see the PC, allow local network access in the VPN or turn it off while watching.',
+    'Не проверено': 'Not checked', 'Мост готов к работе · порт {port} открыт': 'Bridge is ready · port {port} is open',
+    'Настройки ОС': 'OS settings', 'Открыть доступ в Windows': 'Open access in Windows', 'Открыть доступ для ТВ': 'Open access for the TV',
+    'Разрешить в macOS': 'Allow in macOS',
+    'Брандмауэр macOS блокирует KINOSOTA Player': 'The macOS firewall blocks KINOSOTA Player',
+    'KINOSOTA Player нет в списке разрешённых брандмауэра macOS': 'KINOSOTA Player is not in the macOS firewall allow list',
+    'Мост выключен — порт {port} не прослушивается': 'Bridge is off — port {port} is not listening',
+    'ТВ-мост выключен — порт {port} не прослушивается': 'TV bridge is off — port {port} is not listening',
+    'Телевизор уже подключался к мосту': 'A TV has already connected to the bridge',
+    'Запрос из домашней сети дошёл до моста: файрвол пропускает подключения.': 'A request from the home network reached the bridge: the firewall lets connections through.',
+    'nftables: запретов нет': 'nftables: nothing blocks it',
+    'Нажмите «Открыть доступ для ТВ» и подтвердите системный пароль: плеер разрешит TCP {port} только для домашней сети и сразу перепроверит правила.':
+        'Click «Open access for the TV» and confirm the system password: the player allows TCP {port} for the home network only and re-checks the rules right away.',
+    'Правило в отдельной защите nftables действует до её перезапуска: чтобы сохранить его навсегда, добавьте такое же разрешение в её конфигурацию.':
+        'The rule in a separate nftables guard lasts until it restarts: to keep it, add the same allow rule to its configuration.',
+    'То, что плеер не меняет сам, разрешите командой в терминале:': 'Allow what the player does not change itself with a terminal command:',
+    'Порт {port} блокирует: {names}': 'Port {port} is blocked by: {names}',
+    'Телевизор не сможет подключиться к мосту, пока TCP {port} из домашней сети запрещён.': 'The TV cannot connect to the bridge while TCP {port} from the home network is blocked.',
+    'Правила файрвола не проверены': 'Firewall rules not checked',
+    'Без системного помощника KINOSOTA (пакет .deb) плеер не может прочитать правила файрвола Linux, поэтому не обещает, что порт {port} открыт.':
+        'Without the KINOSOTA system helper (.deb package) the player cannot read the Linux firewall rules, so it does not promise that port {port} is open.',
+    'Нет разрешающего правила для порта {port}': 'No allow rule for port {port}',
+    'Брандмауэр Windows молча отбрасывает входящие подключения без правила: ТВ не подключится.': 'Windows Firewall silently drops incoming connections without a rule: the TV will not connect.',
+    'Правила Брандмауэра Windows не проверены': 'Windows Firewall rules not checked',
+    'Не удалось прочитать правила брандмауэра. Создайте правило для порта {port}, чтобы ТВ мог подключиться.': 'Could not read the firewall rules. Create a rule for port {port} so the TV can connect.',
+    'Без разрешения брандмауэр macOS не пустит ТВ к порту {port}.': 'Without permission the macOS firewall will not let the TV reach port {port}.',
+    'порт {preferred} был занят': 'port {preferred} was busy',
+    'Телевизор уже подключался из домашней сети': 'A TV has already connected from the home network',
+    'Телевизор в вашей Wi-Fi / LAN может подключиться к {ip}:{port}.': 'A TV on your Wi-Fi / LAN can connect to {ip}:{port}.',
+    'UFW разрешает порт': 'UFW allows the port', 'firewalld разрешает порт': 'firewalld allows the port',
+    'Правила nftables не прочитаны': 'nftables rules not read',
+    'Системный помощник не смог прочитать nftables, поэтому плеер не может гарантировать, что порт {port} открыт.':
+        'The system helper could not read nftables, so the player cannot guarantee that port {port} is open.',
+    'Файрвол Linux пропускает порт {port}': 'The Linux firewall lets port {port} through',
+    'Система не разрешила проверку без пароля, поэтому плеер не обещает, что порт {port} открыт.':
+        'The system did not allow the check without a password, so the player does not promise that port {port} is open.',
+    'Установите плеер из пакета .deb: тогда проверка станет автоматической.': 'Install the player from the .deb package: then the check becomes automatic.',
+    'Или проверьте и разрешите TCP {port} из домашней сети вручную:': 'Or check and allow TCP {port} from the home network manually:',
+    'Брандмауэр Windows отключён для текущей сети': 'Windows Firewall is off for the current network',
+    'Входящие подключения от ТВ не блокируются.': 'Incoming connections from the TV are not blocked.',
+    'В Windows включено «Блокировать все входящие подключения»': 'Windows has «Block all incoming connections» turned on',
+    'Для профиля сети «{profile}» Windows игнорирует любые разрешающие правила, поэтому ТВ не подключится.':
+        'For the «{profile}» network profile Windows ignores every allow rule, so the TV will not connect.',
+    'Локальные правила брандмауэра отключены политикой': 'Local firewall rules are disabled by policy',
+    'Групповая политика запрещает локальные правила (профиль «{profile}»): разрешение KINOSOTA не будет действовать.':
+        'Group Policy forbids local rules (profile «{profile}»): the KINOSOTA permission will not apply.',
+    'Найдено запрещающее правило для программы или порта {port} (обычно после «Отмена» в окне Windows). Запрет сильнее любого разрешения.':
+        'A block rule for the program or port {port} was found (usually after «Cancel» in the Windows prompt). A block beats any allow.',
+    'Брандмауэр Windows пропускает порт {port}': 'Windows Firewall lets port {port} through',
+    'Разрешающее правило для локальной подсети действует в текущем профиле сети.': 'The allow rule for the local subnet applies to the current network profile.',
+    'Входящие подключения в текущем профиле разрешены по умолчанию.': 'Incoming connections are allowed by default in the current profile.',
+    'Разрешение дано только для «Частной сети», поэтому текущая сеть блокирует ТВ.': 'Permission was given for «Private network» only, so the current network blocks the TV.',
+    'Нажмите «Открыть доступ в Windows» и подтвердите запрос администратора (UAC): правило действует только для локальной подсети.':
+        'Click «Open access in Windows» and confirm the administrator prompt (UAC): the rule applies to the local subnet only.',
+    'Нажмите «Открыть доступ в Windows» и подтвердите запрос администратора (UAC).': 'Click «Open access in Windows» and confirm the administrator prompt (UAC).',
+    'Брандмауэр macOS выключен': 'The macOS firewall is off', 'Брандмауэр macOS не проверен': 'The macOS firewall was not checked',
+    'Не удалось прочитать состояние брандмауэра macOS.': 'Could not read the macOS firewall state.',
+    'В macOS включено «Блокировать все входящие подключения»': 'macOS has «Block all incoming connections» turned on',
+    'В этом режиме macOS не пускает ТВ ни к одному приложению, разрешения не действуют.': 'In this mode macOS lets the TV reach no app at all; permissions do not apply.',
+    'Брандмауэр macOS включён': 'The macOS firewall is on',
+    'Плеер запущен не из приложения .app, поэтому его разрешение не проверить.': 'The player was not started from the .app, so its permission cannot be checked.',
+    'Брандмауэр macOS пропускает KINOSOTA Player': 'The macOS firewall lets KINOSOTA Player through',
+    'Входящие подключения для приложения разрешены.': 'Incoming connections are allowed for the app.',
+    'Нажмите «Разрешить в macOS» и подтвердите пароль системы: плеер добавит себя в разрешённые приложения.':
+        'Click «Allow in macOS» and confirm the system password: the player adds itself to the allowed apps.',
+    'Правила обновлены, но порт {port} всё ещё блокирует: {names}': 'Rules updated, but port {port} is still blocked by: {names}',
+    'Включите мост: плеер сразу проверит порт, сеть и файрвол.': 'Turn on the bridge: the player checks the port, network and firewall right away.',
+    'Порт {port} слушается ({ip}) — локальный JSON отвечает': 'Port {port} is listening ({ip}) — local JSON answers',
+    'На порту {port} отвечает другая программа': 'Another program answers on port {port}',
+    'Ошибка ответа: мост не отвечает на 127.0.0.1:{port}': 'Response error: the bridge does not answer on 127.0.0.1:{port}',
+    'Компьютер не подключён к домашней сети Wi-Fi / LAN': 'The computer is not connected to a home Wi-Fi / LAN',
+    'Запрос из домашней сети уже дошёл до моста.': 'A request from the home network has already reached the bridge.',
+    'Подключите компьютер к тому же Wi-Fi или роутеру, что и телевизор.': 'Connect the computer to the same Wi-Fi or router as the TV.',
+    'Проблема с подсетью/VPN: адрес {ip} не в домашней сети': 'Subnet/VPN problem: address {ip} is not on the home network',
+    'Телевизор не увидит компьютер по этому адресу. Отключите VPN или подключите компьютер к домашнему Wi-Fi напрямую.':
+        'The TV will not see the computer at this address. Turn off the VPN or connect the computer to the home Wi-Fi directly.',
+    'Входящие подключения из сети к {ip}:{port} блокируются': 'Incoming connections from the network to {ip}:{port} are blocked',
+    'Мост отвечает на 127.0.0.1, но не по адресу в домашней сети: входящие подключения режет файрвол, сетевой адаптер или локальный маршрут.':
+        'The bridge answers on 127.0.0.1 but not on the home-network address: a firewall, network adapter or local route cuts incoming connections.',
+    'Ни одно правило не блокирует порт {port}.': 'No rule blocks port {port}.',
+    'Откройте «Настройки ОС» → «Брандмауэр и защита сети» → активная сеть и снимите галочку «Блокирует все входящие подключения».':
+        'Open «OS settings» → «Firewall & network protection» → the active network and clear «Blocks all incoming connections».',
+    'Если параметр недоступен, его задаёт политика организации: обратитесь к администратору.': 'If the option is unavailable, an organization policy sets it: contact your administrator.',
+    'Попросите администратора разрешить входящий TCP {port} из локальной подсети для kinosota-player.exe.': 'Ask the administrator to allow inbound TCP {port} from the local subnet for kinosota-player.exe.',
+    'Нажмите «Открыть доступ в Windows» и подтвердите запрос администратора (UAC): плеер уберёт запрет и разрешит порт только для локальной подсети.':
+        'Click «Open access in Windows» and confirm the administrator prompt (UAC): the player removes the block and allows the port for the local subnet only.',
+    'Или откройте «Настройки ОС» → «Разрешение взаимодействия с приложением» и отметьте kinosota-player.exe для «Частной» и «Публичной» сети.':
+        'Or open «OS settings» → «Allow an app through firewall» and tick kinosota-player.exe for «Private» and «Public» networks.',
+    'Нажмите «Открыть доступ в Windows»: разрешение для локальной подсети добавится для всех профилей.': 'Click «Open access in Windows»: the local-subnet permission is added for all profiles.',
+    'Либо переключите профиль этой сети Wi-Fi в Windows на «Частная».': 'Or switch this Wi-Fi network profile in Windows to «Private».',
+    'Откройте «Системные настройки» → «Сеть» → «Брандмауэр» → «Параметры» и выключите «Блокировать все входящие подключения».':
+        'Open «System Settings» → «Network» → «Firewall» → «Options» and turn off «Block all incoming connections».',
+    'Если ТВ не подключается в macOS 15+, откройте «Конфиденциальность и безопасность» → «Локальная сеть» и включите KINOSOTA Player.':
+        'If the TV does not connect on macOS 15+, open «Privacy & Security» → «Local Network» and turn on KINOSOTA Player.',
+    'Порт {port} открыт для домашней сети: правила перепроверены.': 'Port {port} is open for the home network: rules re-checked.',
+    'Брандмауэр macOS всё ещё блокирует KINOSOTA Player. Разрешите его в «Системных настройках» → «Сеть» → «Брандмауэр».':
+        'The macOS firewall still blocks KINOSOTA Player. Allow it in «System Settings» → «Network» → «Firewall».',
+    'Адрес {ip}{where} принадлежит {label}': 'Address {ip}{where} belongs to {label}',
+    'Порт {port} занят другой программой': 'Port {port} is used by another program', 'Мост не отвечает на порту {port}': 'The bridge does not answer on port {port}',
+    'На порту отвечает не KINOSOTA. Закройте программу, которая его заняла, и перезапустите мост.': 'Something other than KINOSOTA answers on the port. Close the program that took it and restart the bridge.',
+    'Мост запущен, но не отвечает даже на этом компьютере. Выключите и снова включите мост.': 'The bridge is running but does not answer even on this computer. Turn the bridge off and on again.',
+    'виртуальному адаптеру': 'a virtual adapter', 'не домашней сети': 'a non-home network',
+    'Готов к подключению телевизора в вашей Wi-Fi / LAN ({ip}{where})': 'Ready for a TV on your Wi-Fi / LAN ({ip}{where})',
+    'Нет ответа по адресу {ip}:{port}': 'No answer at {ip}:{port}',
+    'Проверьте, что сеть в системе включена, и нажмите «Проверить».': 'Make sure the network is on in the system and click «Check».',
+    '1. Компьютер и телевизор — в одной сети Wi-Fi / LAN, плеер запущен.': '1. The computer and the TV are on the same Wi-Fi / LAN, the player is running.',
+    '2. На ТВ: Media Station X → Настройки → Start Parameter → www.kinosota.devs.surf.': '2. On the TV: Media Station X → Settings → Start Parameter → www.kinosota.devs.surf.',
+    '3. Откройте KINOSOTA на ТВ и введите код слева.': '3. Open KINOSOTA on the TV and enter the code on the left.',
+    'Мост выключен': 'Bridge off', 'Проверка…': 'Checking…', 'Доступ из сети закрыт': 'Network access closed',
+    'Проблема с подсетью/VPN': 'Subnet/VPN problem', 'Порт занят': 'Port busy', 'Нужна проверка': 'Needs a check',
+    'ТВ-мост': 'TV bridge',
+    'Компьютер раздаёт каталог телевизору по домашней сети. Плеер должен оставаться запущенным.': 'The computer serves the catalogue to the TV over the home network. Keep the player running.',
+    'Сеть и доступ для ТВ': 'Network & access for the TV', 'ПК-мост и код для ТВ': 'PC bridge & TV code',
+    'Шаг 1. Включите «ТВ-мост».': 'Step 1. Turn on «TV bridge».',
+    'В системе нет трея: если закрыть окно плеера, ТВ-мост остановится. Сверните окно, а не закрывайте его.':
+        'There is no system tray: closing the player window stops the TV bridge. Minimize the window instead of closing it.',
+    'Проверяем мост, сеть и файрвол…': 'Checking the bridge, network and firewall…',
+    'Прямой адрес (если код не сработал)': 'Direct address (if the code did not work)',
+    'Последнее подключение:': 'Last connection:',
+    'Шаг 2. Устраните проблему в блоке «Сеть и доступ для ТВ» ниже, затем нажмите «Проверить».': 'Step 2. Fix the problem in «Network & access for the TV» below, then click «Check».',
+    'Проверяем…': 'Checking…', 'Подключений:': 'Connections:', 'Работает': 'Running',
+    'Готово: ТВ привязан. В следующий раз код не нужен: просто откройте KINOSOTA в Media Station X, плеер должен быть запущен.':
+        'Done: the TV is linked. Next time no code is needed: just open KINOSOTA in Media Station X while the player is running.',
+    'Шаг 2. На телевизоре: Media Station X → Start Parameter → www.kinosota.devs.surf → введите код с этого экрана.':
+        'Step 2. On the TV: Media Station X → Start Parameter → www.kinosota.devs.surf → enter the code from this screen.',
+    'Закройте программу, которая заняла порт, и включите мост снова.': 'Close the program that took the port and turn the bridge on again.',
+    'Отвязываем…': 'Unlinking…',
+    'Отвязываем телевизор…': 'Unlinking the TV…',
+})
+
+
 def translate(text, language):
     if language != 'en': return text
     if text in TEXT: return TEXT[text]

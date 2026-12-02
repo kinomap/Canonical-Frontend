@@ -23,3 +23,27 @@ def never_ask_for_the_system_password(monkeypatch):
         return real(argv, *args, **kwargs)
 
     monkeypatch.setattr(subprocess, 'run', guarded)
+
+
+@pytest.fixture(autouse=True)
+def quiet_bridge_self_check(monkeypatch, request):
+    """0.3.8: the TV section probes LAN_IP:port over HTTP and reads the network adapters. A fake home address in a test
+    would wait for a timeout there, so by default the self-check answers «all fine» on a physical home adapter.
+    Tests of the probe itself opt out with ``@pytest.mark.real_bridge_probe``."""
+    if request.node.get_closest_marker('real_bridge_probe'):
+        return
+    from kinosota_player import tv_bridge
+
+    def probe(port, lan_ip='', *, timeout=1.5, transport=None, **_):
+        return {'port': port, 'lan_ip': lan_ip, 'loopback': 'ok', 'lan': 'ok' if lan_ip else 'skipped'}
+
+    def snapshot(lan_ip=None, interfaces=None, **_):
+        ip = lan_ip or '192.168.1.20'
+        return {'lan_ip': ip, 'interface': 'eth0', 'kind': 'physical', 'private': True, 'vpn': ()}
+
+    monkeypatch.setattr(tv_bridge, 'probe_bridge_connectivity', probe)
+    monkeypatch.setattr(tv_bridge, 'network_snapshot', snapshot)
+
+
+def pytest_configure(config):
+    config.addinivalue_line('markers', 'real_bridge_probe: run the real HTTP self-check of the TV bridge')
