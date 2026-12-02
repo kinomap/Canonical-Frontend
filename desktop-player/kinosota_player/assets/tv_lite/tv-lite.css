@@ -1258,8 +1258,10 @@ body.lite-native-plane .lite-video {
     transition: opacity 0.4s ease-out;
 }
 
+/* 0.3.7: .is-on only marks the state - every level (opacity, rgba alpha or a dither tile) is painted inline by the
+   JS stepper (paintLevel), so a fade never starts with a frame of full black. */
 .lite-transition-veil.is-on {
-    opacity: 1;
+    pointer-events: none;
 }
 
 /* HTML5 mode: 900 ms dissolve (DISSOLVE_MS) together with the volume fade. */

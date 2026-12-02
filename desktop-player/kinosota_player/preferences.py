@@ -294,6 +294,7 @@ TEXT.update({
 # 0.3.3: two-phase TV pairing (no ghost TVs), reconnect without a code, honest firewall check, first-run guidance.
 # 0.3.5: Orsay seamless prestart: PC-bridge RAM pre-fetch, intro >= 5 s from its first frame, fade before the decoder stops, no buffering text before the first frame.
 # 0.3.6: Orsay true seamless prestart: honest intro gate (>= 5 s of live clip or the full clip), stepped JS fades on every seam, 8 MiB + tail RAM readiness, HEAD/tail from RAM, "Copy TV log".
+# 0.3.7: Orsay seamless seams: a full intro hands over straight to the pre-roll, film_wait under the veil, one gate for every line over the player, rgba / dither veil, volume fade with the veil, reused AVPlay, bridge HTTP log.
 # 0.3.4: tv-lite (Samsung Orsay): ad and film warm-up, rewind cursor, season/episode pickers with next-episode, real file size on the catalogue card.
 # 0.3.2: cross-platform firewall diagnostics, OS rules and clear viewer guidance.
 TEXT.update({

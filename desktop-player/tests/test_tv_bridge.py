@@ -2208,7 +2208,7 @@ def test_copy_tv_log_button_puts_a_clean_timeline_on_the_clipboard_and_in_the_lo
         w.tv.diag_button.click()
     text = QApplication.clipboard().text()
     lines = text.splitlines()
-    assert lines[0].startswith('KINOSOTA Player 0.3.6') and 'intro_open' in lines[1] and lines[2].split()[0] == '1480'
+    assert lines[0].startswith('KINOSOTA Player 0.3.7') and 'intro_open' in lines[1] and lines[2].split()[0] == '1480'
     assert 'veil_fade' in lines[3] and lines[3].split()[0] == '6600' and 'ms=650' in lines[3]
     assert 'SECRET' not in text and 'tg-node' not in text and 'abc' not in text
     assert '3' in w.tv.message.text() and 'SECRET' not in caplog.text and 'intro_ev7_frame' in caplog.text
@@ -2277,6 +2277,8 @@ function setVeil(on, dissolve, instant) { if (on && (!veil || instant)) veilFull
 function veilReadyIn() { return veil ? Math.max(0, veilFullAt + VEIL_HOLD_MS - clock) : -1; }
 function playerMessage(text) { messages.push(text); }
 function holdNotice() { log.push('hold'); }
+function audioFadeOut() {}
+function audioFadeLeft() { return 0; }
 function probeStreamFirstBytes() {}
 function coverStage(id, next) { log.push('cover'); player.coverNext = next; }
 function detachVideo() { log.push('detach'); }
@@ -2446,6 +2448,9 @@ function isHtml5Stage() { return false; }
 function fadeVideoVolume() {}
 function hideIntroPoster() { log.push('poster:hide'); }
 function reportTvDiag(tag, msg) { reports.push(tag + ':' + msg); }
+var VEIL_MODE = 'alpha';
+function audioFadeOut() {}
+function audioFadeLeft() { return 0; }
 var player = { loadId: 1, phase: 'intro', veilTimer: null, veilFullAt: 0, fades: {} };
 var out = {};
 ''' + parts + '\n' + body, encoding='utf-8')
@@ -2527,3 +2532,304 @@ def test_tv_lite_stays_strict_es5_and_the_tv_no_longer_warms_media_itself_on_the
     assert probe.index('probeViaBridge') < probe.index('new window.XMLHttpRequest')
     assert 'bridgeWarmClear()' in _slice(source, 'function closePlayer(', 'function ') or 'bridgeWarmClear()' in source
     assert "'/bridge/warm'" in source and "'/bridge/diag'" in source and 'if (BRIDGE) { bridgeDiagPush(tag, msg); return; }' in source
+
+
+# ---------------- tv-lite 0.3.7: seamless seams (TZ_ORSAY_037) ----------------
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_full_intro_hands_over_to_a_ready_ad_at_once_without_waiting_for_the_film(tmp_path):
+    out = _run_pipeline(tmp_path, '''
+clock = 1000; player.introShownAt = 1; player.introVideoAt = 1000;
+player.filmBytesReady = false; player.streamDone = false; player.stream = null;   // torrent: nothing of the film yet
+player.adPrepared = { media_url: '/tv/k/media/adadadad01' }; player.adPrepDone = true; player.adWarmDone = true;
+clock = 6480; evaluateIntroHandoff(1); out.cutAtMark = player.handoffStarted; out.full = player.introFullClip;
+player.introClipEnded = true; clock = 16000; evaluateIntroHandoff(1);
+out.atEnd = player.handoffStarted; out.hold = log.indexOf('hold') >= 0; out.texts = messages.filter(Boolean);
+out.handoff = reports.indexOf('handoff') >= 0;
+console.log(JSON.stringify(out));
+''')
+    assert out['cutAtMark'] is False and out['full'] is True
+    assert out['atEnd'] is True and out['hold'] is False and out['texts'] == [] and out['handoff'] is True
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_full_intro_waits_only_ad_prepare_for_a_pending_ad_then_holds_for_the_film(tmp_path):
+    out = _run_pipeline(tmp_path, '''
+clock = 1000; player.introShownAt = 1; player.introVideoAt = 1000;
+player.filmBytesReady = false; player.streamDone = false; player.stream = null;
+player.adPrepPromise = { then: function () {} }; player.adPrepDone = false; player.adWarmDone = true;
+clock = 6480; evaluateIntroHandoff(1);
+player.introClipEnded = true; clock = 16000; evaluateIntroHandoff(1);
+out.pendingHold = log.indexOf('hold') >= 0; out.pendingStart = player.handoffStarted;
+player.adPrepDone = true; player.adPrepared = null;      // the pre-roll turned out to be none
+clock = 16000 + AD_PREPARE_WAIT_MS + 1; evaluateIntroHandoff(1);
+out.filmHold = log.indexOf('hold') >= 0; out.started = player.handoffStarted;
+console.log(JSON.stringify(out));
+''')
+    assert out['pendingHold'] is False and out['pendingStart'] is False
+    assert out['filmHold'] is True and out['started'] is False
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_telegram_five_second_cut_still_works_with_ready_bytes_and_a_ready_ad(tmp_path):
+    out = _run_pipeline(tmp_path, '''
+clock = 1000; player.introShownAt = 1; player.introVideoAt = 1000;
+player.filmBytesReady = true; player.adPrepared = { media_url: '/tv/k/media/adadadad01' }; player.adPrepDone = true; player.adWarmDone = true;
+clock = 6480; evaluateIntroHandoff(1);
+out.cut = player.handoffStarted; out.veilCut = player.veilCut;
+console.log(JSON.stringify(out));
+''')
+    assert out['cut'] is True and out['veilCut'] is True
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_stage_message_gate_allows_only_film_wait_and_film_stall(tmp_path):
+    out = _run_pipeline(tmp_path, '''
+var diag = [];
+reportTvDiag = function (tag, msg) { reports.push(tag); if (tag === 'msg') diag.push(msg); };
+out.intro = stageMessage('Подготовка потока…', 'x');                     // over the intro: never
+player.phase = 'ad'; player.filmWaitSince = 1; clock = 99999;
+out.ad = stageMessage('Подготовка потока…', 'x');                         // over the pre-roll: never
+player.phase = 'film'; player.filmWaitSince = 100000; clock = 101000;
+out.early = stageMessage('Подготовка потока…', 'film_wait');               // < FILM_WAIT_LABEL_MS
+clock = 101500;
+out.late = stageMessage('Подготовка потока…', 'film_wait');                // film_wait, bytes not ready
+player.filmBytesReady = true; clock = 120000;
+out.ready = stageMessage('Запускаем поток…', 'film_notice');              // bytes ready: never
+player.firstFrame = true; player.ready = true;
+out.stall = stageMessage('Медленная сеть, буферизация…', 'film_stall');    // after the film's frame
+out.notice = stageMessage('Запускаем поток…', 'film_notice');
+out.texts = messages.filter(Boolean); out.diag = diag;
+console.log(JSON.stringify(out));
+''')
+    assert out['intro'] is False and out['ad'] is False and out['early'] is False and out['ready'] is False and out['notice'] is False
+    assert out['late'] is True and out['stall'] is True
+    assert out['texts'] == ['Подготовка потока…', 'Медленная сеть, буферизация…']
+    assert any('|shown=0|' in d and 'ready_bytes=1' in d for d in out['diag']) and any('|shown=1|' in d for d in out['diag'])
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_ad_to_film_wait_keeps_the_veil_and_no_error_while_the_stream_resolves(tmp_path):
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    start = source.index('function startFilmStage(')
+    film = source[start:source.index('\n    function ', start + 1)]
+    out = _run_pipeline(tmp_path, '''
+var opened = [], problems = [], probes = 0;
+function bridgeWarmClear() {} function renderTrackStatus() {} function showBar() {} function cancelFilmProbe() {}
+function engineBusy() { return false; }
+function openWithEngine(url) { opened.push(url); }
+function playerProblem(kind) { problems.push(kind); }
+function abortStreamError() { problems.push('stream'); }
+probeStreamFirstBytes = function () { probes += 1; };
+probeBusy = function () { return false; };
+''' + film + '''
+player.phase = 'ad'; player.streamDone = false; player.stream = null; veil = true; clock = 50000;
+startFilmStage(1);
+out.waiting = player.filmWaiting; out.problems = problems.slice(); out.opened = opened.length;
+advance(50000 + FILM_WAIT_LABEL_MS - 1); out.textEarly = messages.filter(Boolean).length;
+advance(50000 + FILM_WAIT_LABEL_MS + 1); out.textLate = messages.filter(Boolean);
+player.streamDone = true; player.stream = { url: '/tv/k/media/filmfilm01' }; player.waitingForStream = false;
+startFilmStage(1); out.probes = probes; out.openedBeforeBytes = opened.length;
+player.filmBytesReady = true; startFilmStage(1);
+out.openedAfterBytes = opened.length; out.veil = veil;
+console.log(JSON.stringify(out));
+''')
+    assert out['waiting'] is True and out['problems'] == [] and out['opened'] == 0
+    assert out['textEarly'] == 0 and out['textLate'] == ['Подготовка потока…']
+    assert out['probes'] == 1 and out['openedBeforeBytes'] == 0 and out['openedAfterBytes'] == 1 and out['veil'] is True
+
+
+def test_no_direct_non_error_text_over_the_player_outside_the_gate():
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    gate_start = source.index('function stageMessage(')
+    gate_end = source.index('\n    }\n', gate_start)
+    allowed = ('Не удалось', 'Ошибка', 'недоступ')
+    offenders = []
+    for match in re.finditer(r"playerMessage\(\s*'([^']+)'", source):
+        if gate_start <= match.start() <= gate_end:
+            continue
+        if any(word in match.group(1) for word in allowed):
+            continue
+        offenders.append(match.group(1))
+    assert offenders == []
+    for text in ('Подготовка потока…', 'Запускаем поток…', 'Загружаем видео…'):
+        assert "playerMessage('%s')" % text not in source
+
+
+def test_veil_modes_paint_rgba_and_dither_and_css_never_forces_full_black():
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    css = (ASSETS / 'tv-lite.css').read_text(encoding='utf-8')
+    rule = css[css.index('.lite-transition-veil.is-on {'):]
+    rule = rule[:rule.index('}')]
+    assert 'opacity' not in rule
+    assert "veilmode=(rgba|dither|alpha)" in source and "(IS_ORSAY ? 'rgba' : 'alpha')" in source
+    assert "'rgba(7, 11, 14, '" in source and 'void node.offsetHeight' in source and "reportTvDiag('veil_steps'" in source
+    import base64, struct
+    for pct in (25, 50, 75):
+        data = base64.b64decode(re.search(r"%d: 'url\(data:image/png;base64,([^)]+)\)'" % pct, source).group(1))
+        assert data[:8] == b'\x89PNG\r\n\x1a\n' and struct.unpack('>II', data[16:24]) == (4, 4)
+    assert 'VEIL_OUT_CUT_MS = 880' in source and 'PRE_EOS_FADE_MS = 900' in source and 'VEIL_IN_MS = 550' in source
+    assert 'veiltest=1' in source and "reportTvDiag('veil_test'" in source
+    assert 'audiotest=1' in source and "reportTvDiag('audio_test', 'methods='" in source and 'restored=' in source
+    assert "reportTvDiag('click_play', 'source=' + playSource(card))" in source and "src === 'catalog' ? 'tg' : 'direct'" in source
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_veil_paint_levels_per_mode(tmp_path):
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    start = source.index('var VEIL_DITHER = {')
+    paint = source[start:source.index('function setVeil(')]
+    script = tmp_path / 'paint.js'
+    script.write_text('''var player = {}; var VEIL_MODE = 'rgba';
+''' + paint + '''
+var a = { style: {} }, d = { style: {} }, p = { style: {} };
+var out = {};
+paintLevel('veil', a, 0.5); out.rgba = [a.style.opacity, a.style.backgroundColor];
+paintLevel('veil', d, 0.3, 'dither'); out.d30 = [d.style.opacity, d.style.backgroundImage.slice(0, 26)];
+paintLevel('veil', d, 1, 'dither'); out.d100 = [d.style.backgroundColor, d.style.backgroundImage];
+paintLevel('veil', d, 0, 'dither'); out.d0 = [d.style.backgroundColor, d.style.backgroundImage];
+paintLevel('poster', p, 0.25); out.poster = p.style.opacity;
+console.log(JSON.stringify(out));
+''', encoding='utf-8')
+    result = subprocess.run([shutil.which('node'), str(script)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout.strip().splitlines()[-1])
+    assert out['rgba'] == ['1', 'rgba(7, 11, 14, 0.5)']
+    assert out['d30'] == ['1', 'url(data:image/png;base64,']
+    assert out['d100'] == ['#070b0e', 'none'] and out['d0'] == ['transparent', 'none'] and out['poster'] == '0.25'
+
+
+def _run_audio(tmp_path, body):
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    audio = _slice(source, 'var orsayPluginApi = null;', 'function onSeamAudioExit()')
+    script = tmp_path / 'audio.js'
+    script.write_text('''"use strict";
+var clock = 0;
+Date = function () { return { getTime: function () { return clock; } }; };
+var timers = [];
+setTimeout = function (fn, ms) { var t = { fn: fn, at: clock + (ms || 0), off: false }; timers.push(t); return t; };
+clearTimeout = function (t) { if (t && typeof t === 'object') t.off = true; };
+function advance(to) { for (;;) { var next = null; timers.forEach(function (t) { if (!t.off && t.at <= to && (!next || t.at < next.at)) next = t; }); if (!next) break; next.off = true; clock = next.at; next.fn(); } clock = to; }
+var IS_ORSAY = true, AUDIO_FLOOR = 0, AUDIO_STEP_MIN_MS = 40, VOL_RESTORE_KEY = 'kinosota.tv.vol.restore', ORSAY_AD_BANNER = '0';
+var store = {}, reports = [], banners = [], volumes = [];
+var vol = 8;
+var window = { localStorage: { setItem: function (k, v) { store[k] = v; }, getItem: function (k) { return k in store ? store[k] : null; }, removeItem: function (k) { delete store[k]; } },
+  webapis: { audiocontrol: { getVolume: function () { return vol; }, setVolume: function (v) { vol = v; volumes.push(v); }, setMute: function () {} } } };
+function reportTvDiag(tag, msg) { reports.push(tag + ':' + msg); }
+''' + audio + '''
+orsayPluginApi = { SetBannerState: function (s) { banners.push(s); } };
+var out = {};
+''' + body, encoding='utf-8')
+    result = subprocess.run([shutil.which('node'), str(script)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_audio_fades_with_the_veil_and_comes_back_on_the_next_frame(tmp_path):
+    out = _run_audio(tmp_path, '''
+audioFadeOut(800, 'cover');
+out.saved = store['kinosota.tv.vol.restore']; out.left = audioFadeLeft();
+advance(800); out.down = volumes.slice(); out.atFloor = vol;
+audioFadeIn(550, 'frame'); advance(1400);
+out.back = vol; out.key = 'kinosota.tv.vol.restore' in store; out.banners = banners; out.method = audioMethod();
+console.log(JSON.stringify(out));
+''')
+    assert out['saved'] == '8' and out['left'] == 800
+    assert out['down'] == sorted(out['down'], reverse=True) and out['down'][-1] == 0 and len(out['down']) == 8 and out['atFloor'] == 0
+    assert out['back'] == 8 and out['key'] is False and out['banners'] == [0, 1] and out['method'] == 'in'
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_audio_fade_never_overrides_the_viewer_and_restores_on_close_and_boot(tmp_path):
+    out = _run_audio(tmp_path, '''
+audioFadeOut(800, 'cover'); advance(300);
+vol = 20;                                        // the viewer pressed VOL+ during the fade
+advance(900); out.user = vol; out.key = 'kinosota.tv.vol.restore' in store;
+audioFadeIn(550, 'frame'); advance(2000); out.afterIn = vol;
+vol = 10; audioFadeOut(800, 'cover'); advance(400);
+audioRestore('close'); out.closed = vol; out.closedKey = 'kinosota.tv.vol.restore' in store;
+store['kinosota.tv.vol.restore'] = '12'; vol = 0;   // the widget was killed mid-seam
+restorePendingVolume('boot'); out.boot = vol; out.bootKey = 'kinosota.tv.vol.restore' in store;
+console.log(JSON.stringify(out));
+''')
+    assert out['user'] == 20 and out['key'] is False and out['afterIn'] == 20
+    assert out['closed'] == 10 and out['closedKey'] is False
+    assert out['boot'] == 12 and out['bootKey'] is False
+
+
+def test_audio_restore_is_wired_to_close_errors_keys_and_unload():
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    for marker in ("audioRestore('close')", "audioRestore('problem')", "audioRestore('stream_error')", "audioRestore('destroy')",
+                   "addEventListener('pagehide', onSeamAudioExit", "addEventListener('unload', onSeamAudioExit",
+                   "restorePendingVolume('boot')", "restorePendingVolume('init')", 'raw === 45 || raw === 88'):
+        assert marker in source, marker
+    assert "audioFadeOut(span, 'pre_eos')" in source and "audioFadeIn(VEIL_IN_MS, 'frame')" in source
+    assert 'orsayadbanner=([01])' in source and 'SetBannerState(state)' in source
+
+
+def test_orsay_avplay_is_reused_between_stages_with_a_fresh_fallback_and_echo_guard():
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    detach = source[source.index('function engineDetach('):source.index('function detachVideo(')]
+    assert 'keepAv' in detach and 'orsayKeep = {' in detach and 'dropOrsayKeep(' in detach
+    assert 'player.lastReleaseClean' in detach[detach.index('var keepAv'):detach.index('var keepAv') + 300]
+    opener = source[source.index('function openOrsayAvplay('):source.index('function openOrsayAvSdk(')]
+    assert "reportTvDiag('av_reuse', 'open|" in opener and "reportTvDiag('av_reuse', 'fallback|" in opener
+    assert 'ORSAY_REUSE_WATCH_MS' in opener and 'if (reused) {' in opener and 'av.init()' in opener
+    assert opener.index('if (reused) {') < opener.index('av.init()')   # a kept instance is never init()-ed again
+    assert "reportTvDiag('av_echo'" in opener and 'isStreamEcho(8)' in opener and 'streamToken' in opener
+    assert "orsayreuse=0" in source and 'engineDetach(player.firstFrame, false, true)' in source
+    assert 'detachVideo(clean, IS_ORSAY || IS_TIZEN, clean)' in source
+
+
+def test_pre_roll_ends_at_duration_minus_quarter_second_and_pre_eos_is_scheduled():
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    assert "player.phase === 'ad' && !player.adEnding && player.firstFrame && duration > 1 && current >= duration - 0.25" in source
+    assert 'function schedulePreEos()' in source and 'schedulePreEos();' in source
+    ending = source[source.index('function endAfterFade('):]
+    assert ending.index('player.adEnding = true') < ending.index('stopNative();')
+    assert "reportTvDiag('seam'" in source and 'black_ms=' in source
+
+
+def test_cache_busters_and_version_are_bumped_for_037():
+    from kinosota_player import __version__
+    html = (ASSETS / 'index.html').read_text(encoding='utf-8')
+    assert __version__ == '0.3.7'
+    assert 'tv-lite.js?v=16' in html and 'tv-lite.css?v=16' in html and 'v=15' not in html
+
+
+def test_diag_timeline_is_split_per_play_and_pc_events_land_on_the_tv_clock():
+    from kinosota_player.tv_buffer import DiagLog
+    now = [100.0]
+    log = DiagLog(clock=lambda: now[0])
+    log.add([{'t': 0, 'e': 'click_play'}, {'t': 400, 'e': 'intro_open'}])
+    now[0] = 100.2                                    # 200 ms later on the PC: TV t ~ 600
+    assert log.note('http_media', 'ad|GET|bytes=0-|206|65536|total=900000|ka=1')
+    log.add([{'t': 900, 'e': 'veil_fade', 'd': 'x'}, {'t': 0, 'e': 'click_play'}, {'t': 50, 'e': 'intro_open'}])
+    text = log.text('HEAD')
+    lines = text.splitlines()
+    assert lines[0] == 'HEAD' and lines[1] == '--- #1 click_play ---'
+    assert [l.split()[2] for l in lines[2:6]] == ['click_play', 'intro_open', 'http_media', 'veil_fade']
+    assert lines[4].split()[0] == '600' and 'ka=1' in lines[4]
+    assert lines[6] == '--- #2 click_play ---' and lines[8].split()[0] == '50'
+    assert all('pc' not in e for e in log.events())
+
+
+def test_bridge_logs_every_ad_and_film_media_request_without_urls(rig):
+    bridge, up = rig('tok')
+    seen = []
+    film_upstream(up, seen)
+    bridge.start()
+    k = bridge.key
+    media_id = bridge.registry.register(NODE + '/stream/film?token=SIGNED')
+    other = bridge.registry.register(NODE + '/stream/film?token=OTHER')
+    call(bridge, 'POST', '/tv/%s/api/v1/bridge/warm' % k, body={'items': [{'media_id': media_id, 'role': 'ad'}]}, headers=TV)
+    wait_warm(bridge, media_id, k, 'done')
+    status, _h, body = call(bridge, 'GET', '/tv/%s/media/%s' % (k, media_id), headers={'Range': 'bytes=0-999'})
+    assert status == 206 and len(body) == 1000
+    call(bridge, 'GET', '/tv/%s/media/%s' % (k, other), headers={'Range': 'bytes=0-9'})   # no warm role: not logged
+    lines = [e['d'] for e in bridge.diag.events() if e['e'] == 'http_media']
+    assert len(lines) == 1
+    role, method, rng, status_s, sent, total, ka = lines[0].split('|')[:7]
+    assert (role, method, rng, status_s, sent) == ('ad', 'GET', 'bytes=0-999', '206', '1000')
+    assert total == 'total=%d' % len(FILM) and ka in ('ka=0', 'ka=1')
+    assert 'SIGNED' not in bridge.diag_text() and 'http' not in lines[0] and k not in lines[0]
