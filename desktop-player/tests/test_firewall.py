@@ -271,7 +271,6 @@ def test_deb_metadata_contains_firewall_helper_and_cleanup(tmp_path):
     assert '192.168.0.0/16' in postrm and '/var/lib/kinosota-tv-bridge' in postrm
 
 
-@pytest.mark.skipif(os.name == 'nt' or not shutil.which('sh'), reason='POSIX shell required')
 def _fake_linux_tools(tmp_path):
     """ufw (active, one rule), firewalld (not running) and nft with a separate guard that drops the port."""
     d = tmp_path / 'fake'
@@ -316,7 +315,7 @@ esac
     return d, bin_dir
 
 
-@pytest.mark.skipif(not shutil.which('sh') or not shutil.which('awk'), reason='POSIX shell + awk')
+@pytest.mark.skipif(os.name == 'nt' or not shutil.which('sh') or not shutil.which('awk'), reason='POSIX shell + awk')
 def test_deb_check_and_firewall_helpers_execute_cleanly(tmp_path):
     stage = _write_deb_stage(tmp_path)
     mod = _load_linux_metadata()
