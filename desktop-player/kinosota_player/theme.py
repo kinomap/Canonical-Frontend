@@ -436,32 +436,57 @@ QLabel#updateLockStatus{color:#f3f5f7;font-size:15px;font-weight:600;}
 QLabel#updateLockHint{color:#aab5bf;font-size:13px;}
 """
 
-# 0.3.8 «ТВ»: three high-contrast cards (bridge & code, network & access, linked TVs). Every colour here is
-# opaque or an integer-alpha rgba so the text never fades into the dark background.
+# 0.3.9 «ТВ»: premium obsidian/amber workspace — crisp painted toggle switch, segmented tabs, recessed wells,
+# high-contrast status pills and aligned device/diagnostic rows. All rules stay strictly #tv*-scoped.
 PREMIUM_STYLE += '''
-QFrame#tvCard{background:#0f171d;border:1px solid rgba(255,255,255,30);border-radius:16px;}
+QFrame#tvHero{background:rgba(12,18,24,224);border:1px solid rgba(255,255,255,24);border-radius:18px;}
+QLabel#tvHeroTitle{font-size:26px;font-weight:700;color:#ffffff;}
+QLabel#tvSubtitle{font-size:13px;color:#b8c4d0;}
+QFrame#tvTabBar{background:rgba(7,11,15,215);border:1px solid rgba(255,255,255,24);border-radius:13px;}
+QPushButton#tvTab{padding:8px 16px;min-height:20px;border:1px solid transparent;border-radius:9px;background:transparent;color:#c4ced8;font-size:13px;font-weight:600;}
+QPushButton#tvTab:hover{background:rgba(255,255,255,14);color:#ffffff;border-color:transparent;}
+QPushButton#tvTab:checked{background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #ffe36e,stop:.46 #ffc21a,stop:1 #ff9e1b);color:#11120e;font-weight:700;border:1px solid rgba(255,227,110,180);}
+QPushButton#tvTab:focus{border:1px solid rgba(255,194,26,160);}
+QFrame#tvCard{background:rgba(14,21,28,238);border:1px solid rgba(255,255,255,26);border-radius:18px;}
+QLabel#tvCardIcon{min-width:30px;max-width:30px;min-height:30px;max-height:30px;border-radius:9px;background:rgba(255,194,26,24);border:1px solid rgba(255,194,26,68);}
+QFrame#tvControlBar{background:rgba(8,13,18,205);border:1px solid rgba(255,255,255,18);border-radius:13px;}
+QFrame#tvWell{background:rgba(8,13,18,210);border:1px solid rgba(255,255,255,18);border-radius:14px;}
+QFrame#tvStepRow{background:rgba(255,255,255,6);border:1px solid rgba(255,255,255,14);border-radius:12px;}
+QLabel#tvStepNum{min-width:26px;max-width:26px;min-height:26px;max-height:26px;border-radius:13px;background:rgba(255,194,26,28);border:1px solid rgba(255,194,26,88);color:#ffd24d;font-size:13px;font-weight:700;}
+QFrame#tvCheckPanel{background:rgba(8,13,18,200);border:1px solid rgba(255,255,255,16);border-radius:13px;}
+QFrame#tvRowDivider{background:rgba(255,255,255,14);max-height:1px;min-height:1px;border:0;}
+QFrame#tvCallout{background:rgba(255,255,255,6);border:1px solid rgba(255,255,255,16);border-radius:11px;}
+QFrame#tvCallout[tone="ready"]{background:rgba(18,58,38,145);border-color:rgba(94,240,160,72);}
+QFrame#tvCallout[tone="active"]{background:rgba(58,48,16,145);border-color:rgba(255,210,77,72);}
+QFrame#tvCallout[tone="error"]{background:rgba(64,23,27,155);border-color:rgba(255,143,143,72);}
+QFrame#tvDeviceRow{background:rgba(8,13,18,195);border:1px solid rgba(255,255,255,18);border-radius:12px;}
+QLabel#tvDeviceIcon{min-width:30px;max-width:30px;min-height:30px;max-height:30px;border-radius:8px;background:rgba(255,255,255,10);border:1px solid rgba(255,255,255,18);}
 QLabel#tvCardTitle{font-size:16px;font-weight:700;color:#f5f6f7;}
+QLabel#tvCaption{font-size:11px;font-weight:700;color:#93a1af;letter-spacing:1px;}
 QLabel#tvText{font-size:14px;color:#f5f6f7;}
 QLabel#tvText[tone="ready"]{color:#5ef0a0;font-weight:700;} QLabel#tvText[tone="error"]{color:#ff8f8f;font-weight:700;}
 QLabel#tvText[tone="active"]{color:#ffd24d;font-weight:700;} QLabel#tvText[tone="muted"]{color:#e3e8ec;font-weight:700;}
 QLabel#tvMuted{font-size:13px;color:#c4ced8;}
-QLabel#tvMuted[tone="ready"]{color:#7ef0b0;} QLabel#tvMuted[tone="error"]{color:#ff9b9b;} QLabel#tvMuted[tone="active"]{color:#ffd24d;}
-QLabel#tvCheckName{font-size:13px;font-weight:700;color:#c4ced8;min-width:110px;}
-QLabel#tvCheckIcon{font-size:15px;font-weight:800;color:#aab5bf;}
-QLabel#tvCheckIcon[tone="ready"]{color:#3ddc84;} QLabel#tvCheckIcon[tone="error"]{color:#ff6b6b;} QLabel#tvCheckIcon[tone="active"]{color:#ffd24d;}
-QLabel#tvBadge{font-size:13px;font-weight:700;padding:3px 12px;border-radius:11px;background:#1d2830;color:#c4ced8;}
-QLabel#tvBadge[tone="ready"]{background:#123a26;color:#5ef0a0;}
-QLabel#tvBadge[tone="active"]{background:#3a3010;color:#ffd24d;}
-QLabel#tvBadge[tone="error"]{background:#40171b;color:#ff8f8f;}
-QLabel#tvBadge[tone="muted"]{background:#1d2830;color:#c4ced8;}
-QLabel#tvPin{font-size:34px;font-weight:800;color:#ffd24d;letter-spacing:2px;}
-QPushButton#tvBtn{padding:8px 16px;border:1px solid rgba(255,255,255,45);border-radius:10px;background:rgba(255,255,255,10);color:#f3f5f7;min-height:20px;}
-QPushButton#tvBtn:hover{border-color:#ffd24d;background:rgba(255,255,255,20);}
-QPushButton#tvBtn:focus{border:1px solid rgba(255,194,26,160);}
-QPushButton#tvBtn:disabled{color:#9aa4ae;background:rgba(255,255,255,14);border-color:rgba(255,255,255,20);}
+QLabel#tvMuted[tone="ready"]{color:#7ef0b0;font-weight:600;} QLabel#tvMuted[tone="error"]{color:#ff9b9b;font-weight:600;} QLabel#tvMuted[tone="active"]{color:#ffd24d;font-weight:600;}
+QLabel#tvCheckName{font-size:13px;font-weight:700;color:#c4ced8;min-width:124px;}
+QLabel#tvCheckIcon{min-width:22px;max-width:22px;min-height:22px;max-height:22px;border-radius:11px;font-size:12px;font-weight:700;background:#1c2630;color:#b4c0cc;}
+QLabel#tvCheckIcon[tone="ready"]{background:#123a26;color:#5ef0a0;border:1px solid rgba(94,240,160,70);}
+QLabel#tvCheckIcon[tone="error"]{background:#40171b;color:#ff8f8f;border:1px solid rgba(255,143,143,70);}
+QLabel#tvCheckIcon[tone="active"]{background:#3a3010;color:#ffd24d;border:1px solid rgba(255,210,77,70);}
+QLabel#tvBadge{font-size:12px;font-weight:700;padding:4px 12px;border-radius:11px;background:#1b252e;color:#c8d3de;border:1px solid rgba(255,255,255,18);}
+QLabel#tvBadge[tone="ready"]{background:#123a26;color:#5ef0a0;border-color:rgba(94,240,160,65);}
+QLabel#tvBadge[tone="active"]{background:#3a3010;color:#ffd24d;border-color:rgba(255,210,77,65);}
+QLabel#tvBadge[tone="error"]{background:#40171b;color:#ff8f8f;border-color:rgba(255,143,143,65);}
+QLabel#tvBadge[tone="muted"]{background:#1b252e;color:#c4ced8;border-color:rgba(255,255,255,16);}
+QLabel#tvPin{font-size:36px;font-weight:700;color:#ffd24d;letter-spacing:3px;}
+QLineEdit#tvField{background:#090f14;border:1px solid rgba(255,255,255,28);border-radius:10px;padding:8px 12px;min-height:20px;color:#f5f6f7;font-size:14px;font-weight:600;}
+QLineEdit#tvField:focus{border:1px solid rgba(255,210,77,175);}
+QPushButton#tvBtn{padding:7px 14px;border:1px solid rgba(255,255,255,36);border-radius:10px;background:rgba(255,255,255,11);color:#f3f5f7;font-size:13px;font-weight:600;min-height:20px;}
+QPushButton#tvBtn:hover{border-color:rgba(255,210,77,165);background:rgba(255,255,255,20);color:#ffffff;}
+QPushButton#tvBtn:focus{border:1px solid rgba(255,194,26,180);}
+QPushButton#tvBtn:disabled{color:#8c96a0;background:rgba(255,255,255,10);border-color:rgba(255,255,255,18);}
+QPushButton#linkToggle{padding:7px 13px;border:1px solid rgba(255,255,255,24);border-radius:10px;background:rgba(255,255,255,6);color:#d0dae4;font-size:13px;font-weight:600;min-height:20px;}
+QPushButton#linkToggle:hover{border-color:rgba(255,210,77,130);background:rgba(255,255,255,14);color:#ffffff;}
+QPushButton#linkToggle:checked{border-color:rgba(255,210,77,140);background:rgba(255,194,26,22);color:#ffd24d;}
 QPushButton#primary:disabled{color:#9aa4ae;background:rgba(255,255,255,14);border-color:rgba(255,255,255,20);}
-QCheckBox#bridgeSwitch{font-size:15px;font-weight:700;spacing:10px;color:#f5f6f7;}
-QCheckBox#bridgeSwitch::indicator{width:46px;height:26px;border-radius:13px;border:1px solid #778391;background:#2a333b;image:none;}
-QCheckBox#bridgeSwitch::indicator:checked{background:#ffd400;border-color:#ffd400;image:none;}
-QCheckBox#bridgeSwitch::indicator:hover{border-color:#ffd400;}
 '''

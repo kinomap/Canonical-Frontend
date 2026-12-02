@@ -8,9 +8,11 @@ fallback block. The account has 2 TV slots for every plan: they are listed here 
 import logging
 import time
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import (QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-                               QScrollArea, QStackedWidget, QVBoxLayout, QWidget)
+                               QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
+from . import icons as _icons
 from . import tv_bridge as _tv_bridge
 from .firewall import CHECK_ROWS, FirewallStatus, apply_fix, diagnose, inspect_firewall, open_settings, vpn_warning
 from .preferences import translate
@@ -60,6 +62,160 @@ def _sync_run(fn, done=None, fail=None):
 
 def group_pin(pin):
     return pin[:3] + ' ' + pin[3:] if len(pin) == 6 else pin
+
+
+class BridgeSwitch(QCheckBox):
+    """Crisp vector toggle switch with a sliding sphere thumb while preserving the QCheckBox API."""
+
+    TRACK_W, TRACK_H, KNOB, PAD, GAP = 48, 26, 18, 4, 12
+
+    def __init__(self, text='', parent=None):
+        super().__init__(text, parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pos = 1.0 if self.isChecked() else 0.0
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(135)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._step)
+        self.toggled.connect(self._animate_to)
+
+    def _step(self, value):
+        self._pos = float(value)
+        self.update()
+
+    def _animate_to(self, checked):
+        target = 1.0 if checked else 0.0
+        app = QApplication.instance()
+        if not self.isVisible() or (app is not None and app.platformName() == 'offscreen'):
+            self._anim.stop()
+            self._pos = target
+            self.update()
+            return
+        self._anim.stop()
+        self._anim.setStartValue(self._pos)
+        self._anim.setEndValue(target)
+        self._anim.start()
+
+    def setChecked(self, checked):
+        super().setChecked(checked)
+        if self.signalsBlocked():
+            self._anim.stop()
+            self._pos = 1.0 if self.isChecked() else 0.0
+            self.update()
+
+    def _label_font(self):
+        font = QFont(self.font())
+        font.setPixelSize(15)
+        font.setWeight(QFont.Weight.Bold)
+        return font
+
+    def sizeHint(self):
+        fm = QFontMetrics(self._label_font())
+        text_w = fm.horizontalAdvance(self.text()) if self.text() else 0
+        width = self.TRACK_W + 4 + (self.GAP + text_w if text_w else 0) + 6
+        height = max(self.TRACK_H + 6, fm.height() + 6)
+        return QSize(width, height)
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        t = max(0.0, min(1.0, self._pos))
+        enabled = self.isEnabled()
+        hovered = self.underMouse() and enabled
+        track = QRectF(1.0, (self.height() - self.TRACK_H) / 2.0, self.TRACK_W, self.TRACK_H)
+        radius = self.TRACK_H / 2.0
+        p.setOpacity(1.0 if enabled else 0.55)
+        if t > 0.01:
+            off_c = QColor('#18222b')
+            on_top, on_bot = QColor('#ffe36e'), QColor('#ff9e1b')
+            r1 = round(off_c.red() + (on_top.red() - off_c.red()) * t)
+            g1 = round(off_c.green() + (on_top.green() - off_c.green()) * t)
+            b1 = round(off_c.blue() + (on_top.blue() - off_c.blue()) * t)
+            r2 = round(off_c.red() + (on_bot.red() - off_c.red()) * t)
+            g2 = round(off_c.green() + (on_bot.green() - off_c.green()) * t)
+            b2 = round(off_c.blue() + (on_bot.blue() - off_c.blue()) * t)
+            grad = QLinearGradient(track.topLeft(), track.bottomRight())
+            grad.setColorAt(0.0, QColor(r1, g1, b1))
+            grad.setColorAt(1.0, QColor(r2, g2, b2))
+            p.setBrush(grad)
+        else:
+            p.setBrush(QColor('#18222b'))
+        if self.hasFocus():
+            border = QColor('#fff1b8')
+        elif t > 0.5:
+            border = QColor(255, 244, 196, 210 if hovered else 165)
+        else:
+            border = QColor('#ffd24d') if hovered else QColor('#526270')
+        p.setPen(QPen(border, 1.2))
+        p.drawRoundedRect(track, radius, radius)
+
+        kx = track.left() + self.PAD + t * (self.TRACK_W - 2 * self.PAD - self.KNOB)
+        ky = track.top() + (self.TRACK_H - self.KNOB) / 2.0
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 88))
+        p.drawEllipse(QRectF(kx, ky + 1.0, self.KNOB, self.KNOB))
+        knob = QLinearGradient(kx, ky, kx, ky + self.KNOB)
+        if t > 0.5:
+            knob.setColorAt(0.0, QColor('#ffffff'))
+            knob.setColorAt(1.0, QColor('#eef3f7'))
+            rim = QColor(17, 18, 14, 95)
+        else:
+            knob.setColorAt(0.0, QColor('#e6edf4'))
+            knob.setColorAt(1.0, QColor('#c5d0dc'))
+            rim = QColor(7, 11, 15, 115)
+        p.setBrush(knob)
+        p.setPen(QPen(rim, 0.9))
+        p.drawEllipse(QRectF(kx, ky, self.KNOB, self.KNOB))
+
+        if self.text():
+            p.setFont(self._label_font())
+            p.setPen(QColor('#f5f6f7' if enabled else '#8c96a0'))
+            text_rect = QRectF(track.right() + self.GAP, 0.0,
+                               max(0.0, self.width() - (track.right() + self.GAP)), self.height())
+            p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.text())
+        p.end()
+
+
+class AdaptiveStack(QWidget):
+    """Tab page container that keeps inactive pages hidden and excluded from size calculations."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pages = []
+        self._index = 0
+        self._box = QVBoxLayout(self)
+        self._box.setContentsMargins(0, 0, 0, 0)
+        self._box.setSpacing(0)
+
+    def addWidget(self, widget):
+        self._pages.append(widget)
+        widget.setVisible(len(self._pages) - 1 == self._index)
+        self._box.addWidget(widget)
+        return len(self._pages) - 1
+
+    def count(self):
+        return len(self._pages)
+
+    def widget(self, index):
+        return self._pages[index]
+
+    def currentIndex(self):
+        return self._index
+
+    def currentWidget(self):
+        return self._pages[self._index] if 0 <= self._index < len(self._pages) else None
+
+    def setCurrentIndex(self, index):
+        self._index = index
+        for i, page in enumerate(self._pages):
+            page.setVisible(i == index)
+        self.updateGeometry()
 
 
 class TvSection(QWidget):
@@ -115,31 +271,69 @@ class TvSection(QWidget):
         body.setObjectName('tvBody')
         body.setStyleSheet('#tvBody{background:transparent}')
         scroll.setWidget(body)
-        v = QVBoxLayout(body)
-        v.setContentsMargins(24, 16, 24, 16)
-        v.setSpacing(12)
-        self.heading = self._bind(_label('', 'torrentTitle', False), 'Смотреть на телевизоре')
-        v.addWidget(self.heading)
-        tabs = QHBoxLayout()
-        tabs.setSpacing(6)
+        shell_v = QVBoxLayout(body)
+        shell_v.setContentsMargins(24, 18, 24, 24)
+        shell_v.setSpacing(0)
+        shell_h = QHBoxLayout()
+        shell_h.setContentsMargins(0, 0, 0, 0)
+        shell_h.addStretch(1)
+        wrap = QWidget()
+        wrap.setObjectName('tvWrap')
+        wrap.setMaximumWidth(1040)
+        wrap.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        v = QVBoxLayout(wrap)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(14)
+
+        hero = QFrame()
+        hero.setObjectName('tvHero')
+        hv = QVBoxLayout(hero)
+        hv.setContentsMargins(22, 18, 22, 18)
+        hv.setSpacing(12)
+        self.heading = self._bind(_label('', 'tvHeroTitle', False), 'Смотреть на телевизоре')
+        hv.addWidget(self.heading)
+        self.hero_subtitle = self._bind(
+            _label('', 'tvSubtitle'),
+            'Подключите телевизор по коду за минуту — современные ТВ работают напрямую, старые через ПК-мост.',
+        )
+        hv.addWidget(self.hero_subtitle)
+        tab_bar = QFrame()
+        tab_bar.setObjectName('tvTabBar')
+        tabs = QHBoxLayout(tab_bar)
+        tabs.setContentsMargins(4, 4, 4, 4)
+        tabs.setSpacing(4)
         self.tab_buttons = []
-        for index, title in ((MODERN, 'Современные ТВ (Tizen, webOS, Android TV)'), (LEGACY, 'Старые ТВ (Samsung Orsay и аналоги — через ПК-мост)')):
+        for index, title, glyph in (
+            (MODERN, 'Современные ТВ (Tizen, webOS, Android TV)', 'tv'),
+            (LEGACY, 'Старые ТВ (Samsung Orsay и аналоги — через ПК-мост)', 'wifi'),
+        ):
             b = QPushButton()
-            b.setObjectName('nav')
+            b.setObjectName('tvTab')
             b.setCheckable(True)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setIcon(_icons.icon(glyph, '#c4ced8', 15, checked='#11120e'))
+            b.setIconSize(QSize(15, 15))
             b.clicked.connect(lambda checked=False, i=index: self.set_tab(i))
             self._bind(b, title)
             tabs.addWidget(b)
             self.tab_buttons.append(b)
-        tabs.addStretch(1)
-        v.addLayout(tabs)
-        self.stack = QStackedWidget()
+        tab_row = QHBoxLayout()
+        tab_row.setContentsMargins(0, 2, 0, 0)
+        tab_row.addWidget(tab_bar)
+        tab_row.addStretch(1)
+        hv.addLayout(tab_row)
+        v.addWidget(hero)
+
+        self.stack = AdaptiveStack()
+        self.stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         v.addWidget(self.stack)
         self.stack.addWidget(self._modern_page())
         self.stack.addWidget(self._legacy_page())
         v.addWidget(self._devices_card())
-        v.addStretch(1)
+        shell_h.addWidget(wrap, 100)
+        shell_h.addStretch(1)
+        shell_v.addLayout(shell_h)
+        shell_v.addStretch(1)
         self.ip_timer = QTimer(self)
         self.ip_timer.setInterval(IP_CHECK_MS)
         self.ip_timer.timeout.connect(self.check_ip)
@@ -165,119 +359,214 @@ class TvSection(QWidget):
         self.bound.append((widget, text))
         return widget
 
-    def _card(self, name='card'):
+    def _card(self, name='tvCard'):
         frame = QFrame()
         frame.setObjectName(name)
         inner = QVBoxLayout(frame)
-        inner.setContentsMargins(18, 16, 18, 16)
-        inner.setSpacing(10)
+        inner.setContentsMargins(22, 18, 22, 18)
+        inner.setSpacing(12)
         return frame, inner
 
     @staticmethod
-    def _button(name='tvBtn'):
+    def _icon_badge(name, obj='tvCardIcon', color='#ffd24d', size=16):
+        badge = QLabel()
+        badge.setObjectName(obj)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setPixmap(_icons.glyph(name, color, size))
+        return badge
+
+    @staticmethod
+    def _button(name='tvBtn', icon_name=None, icon_color='#d5dbe0'):
         button = QPushButton()
         button.setObjectName(name)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
+        if icon_name:
+            button.setIcon(_icons.icon(icon_name, icon_color, 15))
+            button.setIconSize(QSize(15, 15))
         return button
+
+    @staticmethod
+    def _divider():
+        line = QFrame()
+        line.setObjectName('tvRowDivider')
+        line.setFrameShape(QFrame.Shape.HLine)
+        return line
+
+    def _set_message(self, label, text):
+        label.setText(text)
+        label.setVisible(bool(text))
 
     def _modern_page(self):
         page = QWidget()
         v = QVBoxLayout(page)
         v.setContentsMargins(0, 0, 0, 0)
-        card, inner = self._card()
-        inner.addWidget(self._bind(_label('', 'hint'), 'Подключение напрямую, без компьютера: телевизор берёт видео прямо с медиасервера.'))
+        card, inner = self._card('tvCard')
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        head.addWidget(self._icon_badge('tv'), 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addWidget(self._bind(_label('', 'tvCardTitle', False), 'Прямое подключение без компьютера'), 0, Qt.AlignmentFlag.AlignVCenter)
+        badge = self._bind(_label('', 'tvBadge', False), 'Без ПК')
+        badge.setProperty('tone', 'ready')
+        badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.modern_badge = badge
+        head.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addStretch(1)
+        inner.addLayout(head)
+        inner.addWidget(self._bind(_label('', 'tvMuted'), 'Подключение напрямую, без компьютера: телевизор берёт видео прямо с медиасервера.'))
         self.modern_steps = []
-        for step in MODERN_STEPS:
-            label = self._bind(_label(''), step)
+        for idx, step in enumerate(MODERN_STEPS, 1):
+            step_box = QFrame()
+            step_box.setObjectName('tvStepRow')
+            srow = QHBoxLayout(step_box)
+            srow.setContentsMargins(14, 11, 14, 11)
+            srow.setSpacing(12)
+            num = QLabel(str(idx))
+            num.setObjectName('tvStepNum')
+            num.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            label = self._bind(_label('', 'tvText'), step)
             self.modern_steps.append(label)
-            inner.addWidget(label)
+            srow.addWidget(num, 0, Qt.AlignmentFlag.AlignVCenter)
+            srow.addWidget(label, 1)
+            inner.addWidget(step_box)
+        well = QFrame()
+        well.setObjectName('tvWell')
+        wv = QVBoxLayout(well)
+        wv.setContentsMargins(14, 12, 14, 12)
+        wv.setSpacing(8)
+        wv.addWidget(self._bind(_label('', 'tvCaption', False), 'Start Parameter для Media Station X'))
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.modern_field = QLineEdit(MSX_START_PARAMETER)
+        self.modern_field.setObjectName('tvField')
+        self.modern_field.setReadOnly(True)
+        row.addWidget(self.modern_field, 1)
+        self.modern_copy = self._button('tvBtn', 'copy')
+        self._bind(self.modern_copy, 'Копировать')
+        self.modern_copy.clicked.connect(self.copy_start_parameter)
+        row.addWidget(self.modern_copy)
+        wv.addLayout(row)
+        inner.addWidget(well)
         v.addWidget(card)
         v.addStretch(1)
         return page
 
     def _legacy_page(self):
-        """0.3.8: two cards — «ПК-мост и код для ТВ» and «Сеть и доступ для ТВ» (the linked TVs card follows)."""
+        """0.3.9: two premium cards — «ПК-мост и код для ТВ» and «Сеть и доступ для ТВ» (linked TVs follow)."""
         page = QWidget()
         v = QVBoxLayout(page)
         v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(12)
+        v.setSpacing(14)
         v.addWidget(self._bridge_card())
         v.addWidget(self._network_card())
-        v.addStretch(1)
         return page
 
     def _bridge_card(self):
         card, box = self._card('tvCard')
         self.pair_card = card
-        box.addWidget(self._bind(_label('', 'tvCardTitle', False), 'ПК-мост и код для ТВ'))
-        top = QHBoxLayout()
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        head.addWidget(self._icon_badge('wifi'), 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addWidget(self._bind(_label('', 'tvCardTitle', False), 'ПК-мост и код для ТВ'), 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addStretch(1)
+        self.status = _label('', 'tvBadge', False)
+        self.status.setProperty('tone', 'muted')
+        self.status.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        head.addWidget(self.status, 0, Qt.AlignmentFlag.AlignVCenter)
+        box.addLayout(head)
+
+        control_bar = QFrame()
+        control_bar.setObjectName('tvControlBar')
+        top = QHBoxLayout(control_bar)
+        top.setContentsMargins(14, 10, 14, 10)
         top.setSpacing(12)
-        self.toggle = QCheckBox()
+        self.toggle = BridgeSwitch()
         self.toggle.setObjectName('bridgeSwitch')
-        self.toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.toggle.setAccessibleName('TV bridge')
         self._bind(self.toggle, 'ТВ-мост')
         self.toggle.toggled.connect(self._toggled)
         top.addWidget(self.toggle)
-        self.status = _label('', 'tvBadge', False)
-        self.status.setProperty('tone', 'muted')
-        top.addWidget(self.status)
-        self.connections = _label('', 'tvMuted', False)
-        top.addWidget(self.connections)
         top.addStretch(1)
-        box.addLayout(top)
+        self.connections = _label('', 'tvBadge', False)
+        self.connections.setProperty('tone', 'muted')
+        self.connections.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        top.addWidget(self.connections, 0, Qt.AlignmentFlag.AlignVCenter)
+        box.addWidget(control_bar)
+
         self.bridge_hint = self._bind(_label('', 'tvMuted'), 'Компьютер раздаёт каталог телевизору по домашней сети. Плеер должен оставаться запущенным.')
         box.addWidget(self.bridge_hint)
+
         columns = QHBoxLayout()
-        columns.setSpacing(24)
-        left = QVBoxLayout()
-        left.setSpacing(4)
-        left.addWidget(self._bind(_label('', 'tvMuted', False), 'Код для телевизора'))
+        columns.setSpacing(14)
+
+        left_well = QFrame()
+        left_well.setObjectName('tvWell')
+        left = QVBoxLayout(left_well)
+        left.setContentsMargins(16, 14, 16, 14)
+        left.setSpacing(6)
+        left.addWidget(self._bind(_label('', 'tvCaption', False), 'Код для телевизора'))
         self.pin_label = QLabel('')
         self.pin_label.setObjectName('tvPin')
         self.pin_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         left.addWidget(self.pin_label)
         self.timer_label = _label('', 'tvMuted', False)
         left.addWidget(self.timer_label)
-        self.new_pin_button = self._button()
+        left.addSpacing(4)
+        self.new_pin_button = self._button('tvBtn', 'refresh-cw')
         self._bind(self.new_pin_button, 'Новый код')
         self.new_pin_button.clicked.connect(self.new_pin)
         left.addWidget(self.new_pin_button, 0, Qt.AlignmentFlag.AlignLeft)
         left.addStretch(1)
-        columns.addLayout(left)
-        right = QVBoxLayout()
-        right.setSpacing(6)
-        right.addWidget(self._bind(_label('', 'tvMuted', False), 'Start Parameter для Media Station X'))
+        columns.addWidget(left_well, 4)
+
+        right_well = QFrame()
+        right_well.setObjectName('tvWell')
+        right = QVBoxLayout(right_well)
+        right.setContentsMargins(16, 14, 16, 14)
+        right.setSpacing(8)
+        right.addWidget(self._bind(_label('', 'tvCaption', False), 'Start Parameter для Media Station X'))
         row = QHBoxLayout()
+        row.setSpacing(8)
         self.start_field = QLineEdit(MSX_START_PARAMETER)
+        self.start_field.setObjectName('tvField')
         self.start_field.setReadOnly(True)
         self.start_field.setAccessibleName('Start Parameter')
         row.addWidget(self.start_field, 1)
-        self.copy_button = self._button()
+        self.copy_button = self._button('tvBtn', 'copy')
         self._bind(self.copy_button, 'Копировать')
         self.copy_button.clicked.connect(self.copy_start_parameter)
         row.addWidget(self.copy_button)
         right.addLayout(row)
+        right.addWidget(self._divider())
         self.legacy_steps = []
         for step in LEGACY_STEPS:
             label = self._bind(_label('', 'tvMuted'), step)
             self.legacy_steps.append(label)
             right.addWidget(label)
         right.addStretch(1)
-        columns.addLayout(right, 1)
+        columns.addWidget(right_well, 7)
         box.addLayout(columns)
+
+        self.next_box = QFrame()
+        self.next_box.setObjectName('tvCallout')
+        self.next_box.setProperty('tone', 'muted')
+        callout = QVBoxLayout(self.next_box)
+        callout.setContentsMargins(14, 10, 14, 10)
         self.next_step = _label('', 'tvMuted')
         self.next_step.setProperty('tone', 'active')
-        box.addWidget(self.next_step)
+        callout.addWidget(self.next_step)
+        box.addWidget(self.next_box)
+
         self.message = _label('', 'tvMuted')
+        self.message.setVisible(False)
         box.addWidget(self.message)
+
         actions = QHBoxLayout()
         actions.setSpacing(8)
-        self.reset_button = self._button()
+        self.reset_button = self._button('tvBtn', 'rotate-ccw')
         self._bind(self.reset_button, 'Сбросить ключ')
         self.reset_button.clicked.connect(self.reset_key)
         actions.addWidget(self.reset_button)
-        self.diag_button = self._button()
+        self.diag_button = self._button('tvBtn', 'terminal')
         self.diag_button.setAccessibleName('Copy TV log')
         self._bind(self.diag_button, 'Скопировать лог ТВ')
         self.diag_button.clicked.connect(self.copy_tv_log)
@@ -291,15 +580,20 @@ class TvSection(QWidget):
         self.direct_toggle.toggled.connect(self._direct_toggled)
         actions.addWidget(self.direct_toggle)
         box.addLayout(actions)
+
         self.direct_frame = QFrame()
+        self.direct_frame.setObjectName('tvWell')
         dbox = QVBoxLayout(self.direct_frame)
-        dbox.setContentsMargins(0, 0, 0, 0)
+        dbox.setContentsMargins(14, 12, 14, 12)
+        dbox.setSpacing(8)
         drow = QHBoxLayout()
+        drow.setSpacing(8)
         self.direct_field = QLineEdit()
+        self.direct_field.setObjectName('tvField')
         self.direct_field.setReadOnly(True)
         self.direct_field.setAccessibleName('Direct address')
         drow.addWidget(self.direct_field, 1)
-        self.direct_copy = self._button()
+        self.direct_copy = self._button('tvBtn', 'copy')
         self._bind(self.direct_copy, 'Копировать')
         self.direct_copy.clicked.connect(self.copy_direct_address)
         drow.addWidget(self.direct_copy)
@@ -315,13 +609,15 @@ class TvSection(QWidget):
         self.fw_card = card
         head = QHBoxLayout()
         head.setSpacing(10)
+        head.addWidget(self._icon_badge('shield-check'), 0, Qt.AlignmentFlag.AlignVCenter)
         self.fw_heading = self._bind(_label('', 'tvCardTitle', False), 'Сеть и доступ для ТВ')
-        head.addWidget(self.fw_heading)
+        head.addWidget(self.fw_heading, 0, Qt.AlignmentFlag.AlignVCenter)
         self.fw_state = _label('', 'tvBadge', False)
         self.fw_state.setProperty('tone', 'muted')
-        head.addWidget(self.fw_state)
+        self.fw_state.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        head.addWidget(self.fw_state, 0, Qt.AlignmentFlag.AlignVCenter)
         head.addStretch(1)
-        self.fw_check_button = self._button()
+        self.fw_check_button = self._button('tvBtn', 'refresh-cw')
         self._bind(self.fw_check_button, 'Проверить')
         self.fw_check_button.clicked.connect(lambda _=False: self.refresh_firewall(force=True))
         head.addWidget(self.fw_check_button)
@@ -331,21 +627,31 @@ class TvSection(QWidget):
         inner.addWidget(self.fw_status)
         self.fw_detail = _label('', 'tvMuted')
         inner.addWidget(self.fw_detail)
+
+        panel = QFrame()
+        panel.setObjectName('tvCheckPanel')
+        pv = QVBoxLayout(panel)
+        pv.setContentsMargins(14, 10, 14, 10)
+        pv.setSpacing(8)
         self.fw_rows = []
-        for title in CHECK_ROWS:
+        for idx, title in enumerate(CHECK_ROWS):
+            if idx > 0:
+                pv.addWidget(self._divider())
             row = QHBoxLayout()
-            row.setSpacing(8)
+            row.setSpacing(10)
             icon = _label('•', 'tvCheckIcon', False)
+            icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
             icon.setProperty('tone', 'muted')
-            icon.setFixedWidth(18)
             name = self._bind(_label('', 'tvCheckName', False), title)
             text = _label('', 'tvText')
             text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            row.addWidget(icon, 0, Qt.AlignmentFlag.AlignTop)
-            row.addWidget(name, 0, Qt.AlignmentFlag.AlignTop)
+            row.addWidget(icon, 0, Qt.AlignmentFlag.AlignVCenter)
+            row.addWidget(name, 0, Qt.AlignmentFlag.AlignVCenter)
             row.addWidget(text, 1)
-            inner.addLayout(row)
+            pv.addLayout(row)
             self.fw_rows.append((icon, name, text))
+        inner.addWidget(panel)
+
         self.fw_warning = _label('', 'tvMuted')
         self.fw_warning.setProperty('tone', 'active')
         self.fw_warning.setVisible(False)
@@ -354,13 +660,16 @@ class TvSection(QWidget):
         self.fw_steps.setVisible(False)
         inner.addWidget(self.fw_steps)
         self.fw_cmd_frame = QFrame()
+        self.fw_cmd_frame.setObjectName('tvWell')
         crow = QHBoxLayout(self.fw_cmd_frame)
-        crow.setContentsMargins(0, 0, 0, 0)
+        crow.setContentsMargins(12, 8, 12, 8)
+        crow.setSpacing(8)
         self.fw_cmd_field = QLineEdit()
+        self.fw_cmd_field.setObjectName('tvField')
         self.fw_cmd_field.setReadOnly(True)
         self.fw_cmd_field.setAccessibleName('Firewall command')
         crow.addWidget(self.fw_cmd_field, 1)
-        self.fw_cmd_copy = self._button()
+        self.fw_cmd_copy = self._button('tvBtn', 'copy')
         self._bind(self.fw_cmd_copy, 'Копировать')
         self.fw_cmd_copy.clicked.connect(self.copy_firewall_command)
         crow.addWidget(self.fw_cmd_copy)
@@ -374,7 +683,7 @@ class TvSection(QWidget):
         self.fw_fix_button.clicked.connect(self.primary_action)
         self.fw_fix_button.setVisible(False)
         actions.addWidget(self.fw_fix_button)
-        self.fw_settings_button = self._button()
+        self.fw_settings_button = self._button('tvBtn', 'settings')
         self.fw_settings_button.clicked.connect(self.open_firewall_settings)
         self.fw_settings_button.setVisible(False)
         actions.addWidget(self.fw_settings_button)
@@ -385,12 +694,22 @@ class TvSection(QWidget):
     def _devices_card(self):
         card, inner = self._card('tvCard')
         self.devices_card = card
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        head.addWidget(self._icon_badge('tv'))
         self.devices_title = _label('', 'tvCardTitle', False)
-        inner.addWidget(self.devices_title)
+        head.addWidget(self.devices_title, 1)
+        inner.addLayout(head)
         self.devices_box = QVBoxLayout()
-        self.devices_box.setSpacing(6)
+        self.devices_box.setSpacing(8)
         inner.addLayout(self.devices_box)
+        self.devices_empty = self._bind(
+            _label('', 'tvMuted'),
+            'Пока нет привязанных телевизоров. После ввода кода он появится в этом списке.',
+        )
+        inner.addWidget(self.devices_empty)
         self.devices_message = _label('', 'tvMuted')
+        self.devices_message.setVisible(False)
         inner.addWidget(self.devices_message)
         self.devices_hint = self._bind(_label('', 'tvMuted'), 'Одинаково для всех тарифов. Компьютер и браузер место не занимают. Лишний телевизор можно отвязать прямо здесь.')
         inner.addWidget(self.devices_hint)
@@ -406,7 +725,7 @@ class TvSection(QWidget):
             b.setChecked(i == index)
 
     def _toggled(self, checked):
-        self.message.setText('')
+        self._set_message(self.message, '')
         if hasattr(self.bridge, 'remember_enabled'):
             self.bridge.remember_enabled(bool(checked))  # the choice survives a restart of the player
         if checked:
@@ -416,7 +735,7 @@ class TvSection(QWidget):
                 self.toggle.blockSignals(True)
                 self.toggle.setChecked(False)
                 self.toggle.blockSignals(False)
-                self.message.setText(self.tr_('Не удалось запустить ТВ-мост: порт недоступен.'))
+                self._set_message(self.message, self.tr_('Не удалось запустить ТВ-мост: порт недоступен.'))
                 port = self._bridge_port()
                 self._render_firewall(FirewallStatus(
                     state='busy',
@@ -501,7 +820,7 @@ class TvSection(QWidget):
         if not self.bridge.running or self.registering:
             return
         if not self.bridge.authenticated:
-            self.message.setText(self.tr_('Войдите в аккаунт в KINOSOTA Player: без этого код не выдаётся.'))
+            self._set_message(self.message, self.tr_('Войдите в аккаунт в KINOSOTA Player: без этого код не выдаётся.'))
             return
         self.registering = True
         ip = self.current_ip()
@@ -522,7 +841,7 @@ class TvSection(QWidget):
             self.pin_timer.stop()
             if getattr(error, 'status', None) == 401 and self._notify_auth_failed(error):
                 return
-            self.message.setText(str(error) if getattr(error, 'status', None) in (401, 403, 409, 422, 429) and str(error) else self.tr_('Не удалось получить код. Проверьте соединение и нажмите «Новый код».'))
+            self._set_message(self.message, str(error) if getattr(error, 'status', None) in (401, 403, 409, 422, 429) and str(error) else self.tr_('Не удалось получить код. Проверьте соединение и нажмите «Новый код».'))
             self.render_pin()
 
         self.run(lambda: self.bridge.register_session(ip, new_pin, keepalive), done, failed)
@@ -587,9 +906,11 @@ class TvSection(QWidget):
             text, tone = 'Шаг 2. На телевизоре: Media Station X → Start Parameter → www.kinosota.devs.surf → введите код с этого экрана.', 'active'
         self.next_step.setText(self.tr_(text))
         self._set_tone(self.next_step, tone)
+        if hasattr(self, 'next_box'):
+            self._set_tone(self.next_box, tone)
 
     def new_pin(self):
-        self.message.setText('')
+        self._set_message(self.message, '')
         self.register(new_pin=True)
 
     def remaining(self):
@@ -661,15 +982,25 @@ class TvSection(QWidget):
         self.device_rows = []
         while self.devices_box.count():
             item = self.devices_box.takeAt(0)
-            if item.layout():
+            if item.widget():
+                w = item.widget()
+                w.setParent(None)
+                w.deleteLater()
+            elif item.layout():
                 while item.layout().count():
                     sub = item.layout().takeAt(0)
                     if sub.widget():
                         sub.widget().deleteLater()
                 item.layout().deleteLater()
         self.devices_title.setText('%s (%d %s %d)' % (self.tr_('Привязанные ТВ'), len(self.devices), self.tr_('из'), self.device_limit))
+        self.devices_empty.setVisible(not self.devices)
         for device in self.devices:
-            row = QHBoxLayout()
+            row_frame = QFrame()
+            row_frame.setObjectName('tvDeviceRow')
+            row = QHBoxLayout(row_frame)
+            row.setContentsMargins(14, 10, 14, 10)
+            row.setSpacing(12)
+            row.addWidget(self._icon_badge('tv', 'tvDeviceIcon', '#c4ced8', 15))
             label = _label('%s · %s' % (device.get('name') or 'TV', self._kind(device.get('kind'))), 'tvText', False)
             busy = device.get('id') in self.unlinking
             button = QPushButton(self.tr_('Отвязываем…' if busy else 'Отвязать'))
@@ -679,7 +1010,7 @@ class TvSection(QWidget):
             button.clicked.connect(lambda checked=False, d=device.get('id'): self.unlink(d))
             row.addWidget(label, 1)
             row.addWidget(button)
-            self.devices_box.addLayout(row)
+            self.devices_box.addWidget(row_frame)
             self.device_rows.append((label, button))
         self.render_next_step()
 
@@ -691,19 +1022,19 @@ class TvSection(QWidget):
             return
         self.unlinking.add(device_id)
         self.devices_gen += 1  # answers of listings that were already in flight are stale now
-        self.devices_message.setText(self.tr_('Отвязываем телевизор…'))
+        self._set_message(self.devices_message, self.tr_('Отвязываем телевизор…'))
         self.render_devices()
 
         def done(_):
             self.unlinking.discard(device_id)
             self.devices = [d for d in self.devices if d.get('id') != device_id]
-            self.devices_message.setText(self.tr_('Телевизор отвязан.'))
+            self._set_message(self.devices_message, self.tr_('Телевизор отвязан.'))
             self.render_devices()
             self.refresh_devices()
 
         def failed(error):
             self.unlinking.discard(device_id)
-            self.devices_message.setText(str(error) or self.tr_('Не удалось отвязать телевизор.'))
+            self._set_message(self.devices_message, str(error) or self.tr_('Не удалось отвязать телевизор.'))
             self.render_devices()
 
         self.run(lambda: self.bridge.revoke_tv_device(device_id), done, failed)
@@ -888,7 +1219,7 @@ class TvSection(QWidget):
             self.fw_fixing = False
             ok, msg = result if isinstance(result, tuple) and len(result) == 2 else (bool(result), '')
             if msg:
-                self.message.setText(msg)
+                self._set_message(self.message, msg)
             self.refresh_firewall(force=True)
             if not ok:
                 self.fw_fix_button.setEnabled(bool(self.fw_info and self.fw_info.can_fix))
@@ -910,7 +1241,7 @@ class TvSection(QWidget):
         text = self.fw_cmd_field.text()
         if text:
             QApplication.clipboard().setText(text)
-            self.message.setText(self.tr_('Команда скопирована.'))
+            self._set_message(self.message, self.tr_('Команда скопирована.'))
 
     # ----- display -----
     def _direct_toggled(self, shown):
@@ -961,13 +1292,13 @@ class TvSection(QWidget):
 
     def copy_start_parameter(self):
         QApplication.clipboard().setText(self.start_field.text())
-        self.message.setText(self.tr_('Адрес скопирован.'))
+        self._set_message(self.message, self.tr_('Адрес скопирован.'))
 
     def copy_direct_address(self):
         text = self.direct_field.text()
         if text:
             QApplication.clipboard().setText(text)
-            self.message.setText(self.tr_('Адрес скопирован.'))
+            self._set_message(self.message, self.tr_('Адрес скопирован.'))
 
     def copy_tv_log(self):
         """``bridge.diag`` (the event timeline the TV player sent) to the clipboard and to the PC log; no URLs, no tokens."""
@@ -976,13 +1307,13 @@ class TvSection(QWidget):
         QApplication.clipboard().setText(text)
         diag_log.info('TV log copied by the viewer (%d events)\n%s', count, text)
         if count:
-            self.message.setText(self.tr_('Лог ТВ скопирован, событий: %d.') % count)
+            self._set_message(self.message, self.tr_('Лог ТВ скопирован, событий: %d.') % count)
         else:
-            self.message.setText(self.tr_('Лог ТВ пока пуст: запустите фильм на телевизоре и скопируйте снова.'))
+            self._set_message(self.message, self.tr_('Лог ТВ пока пуст: запустите фильм на телевизоре и скопируйте снова.'))
 
     def reset_key(self):
         self.bridge.reset_key()
-        self.message.setText(self.tr_('Ключ сброшен: старый адрес больше не работает. Введите новый код на телевизоре.'))
+        self._set_message(self.message, self.tr_('Ключ сброшен: старый адрес больше не работает. Введите новый код на телевизоре.'))
         self.register(new_pin=True)
         self.refresh()
 

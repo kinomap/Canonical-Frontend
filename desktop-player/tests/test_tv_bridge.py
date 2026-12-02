@@ -1829,6 +1829,7 @@ def test_tv_cards_render_with_readable_contrast_and_a_yellow_primary_button(wind
     """Pixel check: the scoped QSS of the TV page must not wash out #primary or the card text (0.3.7 regression)."""
     make, qt = window
     w = make('tok')
+    w.pages.setCurrentWidget(w.tv)
     w.resize(1280, 860)
     w.show()
     w.tv.tab_buttons[LEGACY].click()
@@ -1848,6 +1849,65 @@ def test_tv_cards_render_with_readable_contrast_and_a_yellow_primary_button(wind
     assert tv.fw_check_button.objectName() == 'tvBtn' and tv.copy_button.objectName() == 'tvBtn'
     assert _share(tv.fw_check_button.grab().toImage(), lambda c: min(c.red(), c.green(), c.blue()) >= 200) > 0.01
     assert tv.status.objectName() == 'tvBadge' and tv.fw_state.objectName() == 'tvBadge'
+    w._quitting = True
+    w.close()
+
+
+def _zone_share(image, x0, x1, y0, y1, pred):
+    hits = total = 0
+    for x in range(max(0, x0), min(image.width(), x1)):
+        for y in range(max(0, y0), min(image.height(), y1)):
+            total += 1
+            if pred(image.pixelColor(x, y)):
+                hits += 1
+    return hits / max(total, 1)
+
+
+def test_bridge_switch_paints_a_distinct_sliding_thumb_on_and_off(window):
+    """Pixel check: BridgeSwitch paints a track + distinct circular thumb on both states (never a solid yellow oval)."""
+    make, qt = window
+    w = make('tok')
+    w.pages.setCurrentWidget(w.tv)
+    w.resize(1280, 860)
+    w.show()
+    w.tv.tab_buttons[LEGACY].click()
+    qt.processEvents()
+    sw = w.tv.toggle
+    off_img = sw.grab().toImage()
+    h = off_img.height()
+    # OFF: left side of track holds the light circular thumb; right side shows the dark slate track.
+    assert _zone_share(off_img, 4, 22, h // 2 - 9, h // 2 + 9, lambda c: min(c.red(), c.green(), c.blue()) >= 180) > 0.35
+    assert _zone_share(off_img, 26, 46, h // 2 - 7, h // 2 + 7, lambda c: c.red() < 60 and c.green() < 70 and c.blue() < 80) > 0.70
+
+    sw.setChecked(True)
+    qt.processEvents()
+    on_img = sw.grab().toImage()
+    # ON: left half of track is amber-gold; right half holds the bright white circular thumb (never flat yellow).
+    assert _zone_share(on_img, 4, 22, h // 2 - 8, h // 2 + 8, lambda c: c.red() > 200 and c.green() > 130 and c.blue() < 120) > 0.50
+    assert _zone_share(on_img, 26, 44, h // 2 - 8, h // 2 + 8, lambda c: min(c.red(), c.green(), c.blue()) >= 225) > 0.35
+    w._quitting = True
+    w.close()
+
+
+def test_modern_tab_uses_premium_cards_and_keeps_linked_tvs_visible_without_empty_gap(window):
+    make, qt = window
+    w = make('tok')
+    w.pages.setCurrentWidget(w.tv)
+    w.resize(1280, 860)
+    w.show()
+    w.tv.tab_buttons[MODERN].click()
+    qt.processEvents()
+    assert w.tv.tab_buttons[MODERN].objectName() == 'tvTab'
+    assert w.tv.heading.objectName() == 'tvHeroTitle'
+    assert w.tv.modern_copy.objectName() == 'tvBtn' and w.tv.modern_field.text() == 'www.kinosota.devs.surf'
+    # Legacy page must not inflate Modern stack height, stretch its pill badge, or push Linked TVs off-screen.
+    assert w.tv.modern_badge.height() <= 34
+    assert w.tv.stack.height() < 460
+    assert w.tv.devices_card.y() + w.tv.devices_card.height() <= 820
+    modern_h = w.tv.stack.height()
+    w.tv.tab_buttons[LEGACY].click()
+    qt.processEvents()
+    assert w.tv.stack.height() > modern_h
     w._quitting = True
     w.close()
 
@@ -2281,7 +2341,7 @@ def test_copy_tv_log_button_puts_a_clean_timeline_on_the_clipboard_and_in_the_lo
         w.tv.diag_button.click()
     text = QApplication.clipboard().text()
     lines = text.splitlines()
-    assert lines[0].startswith('KINOSOTA Player 0.3.8') and 'intro_open' in lines[1] and lines[2].split()[0] == '1480'
+    assert lines[0].startswith('KINOSOTA Player 0.3.9') and 'intro_open' in lines[1] and lines[2].split()[0] == '1480'
     assert 'veil_fade' in lines[3] and lines[3].split()[0] == '6600' and 'ms=650' in lines[3]
     assert 'SECRET' not in text and 'tg-node' not in text and 'abc' not in text
     assert '3' in w.tv.message.text() and 'SECRET' not in caplog.text and 'intro_ev7_frame' in caplog.text
@@ -2863,10 +2923,10 @@ def test_pre_roll_ends_at_duration_minus_quarter_second_and_pre_eos_is_scheduled
     assert "reportTvDiag('seam'" in source and 'black_ms=' in source
 
 
-def test_version_is_038_and_the_tv_lite_cache_busters_stay():
+def test_version_is_039_and_the_tv_lite_cache_busters_stay():
     from kinosota_player import __version__
     html = (ASSETS / 'index.html').read_text(encoding='utf-8')
-    assert __version__ == '0.3.8'
+    assert __version__ == '0.3.9'
     assert 'tv-lite.js?v=16' in html and 'tv-lite.css?v=16' in html and 'v=15' not in html
 
 
