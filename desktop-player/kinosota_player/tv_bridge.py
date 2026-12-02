@@ -253,6 +253,7 @@ class TvBridge:
         self.intro = intro   # IntroSource: the already cached intro is served from this PC
         self.buffer = MediaBuffer(self)
         self.diag = DiagLog()
+        self._media_roles = OrderedDict()   # media id -> warm role ('ad' / 'film') for the bridge HTTP log
         self._lock_pin = threading.Lock()
         self._pin = ''
         self._pin_used = False
@@ -441,6 +442,20 @@ class TvBridge:
             data[key] = '/tv/%s/media/%s' % (self.key, image_id)
         return data
 
+    def remember_media_role(self, media_id, role):
+        """0.3.7: which warm role a media id was asked for (the bridge HTTP log names ad / film requests)."""
+        if not media_id or role not in WARM_LIMITS:
+            return
+        with self._lock_pin:
+            self._media_roles[media_id] = role
+            self._media_roles.move_to_end(media_id)
+            while len(self._media_roles) > 16:
+                self._media_roles.popitem(last=False)
+
+    def media_role(self, media_id):
+        with self._lock_pin:
+            return self._media_roles.get(media_id)
+
     def diag_text(self):
         """``bridge.diag`` as a plain-text timeline for the "Copy TV log" button (no URLs, no tokens)."""
         return self.diag.text('KINOSOTA Player %s - TV log (bridge.diag), ms from the first event / since the previous one' % __version__)
@@ -599,6 +614,45 @@ def _protected(path):
     return any(path == area or path.startswith(area + '/') for area in PROTECTED_API)
 
 
+class _CountingWriter:
+    """``wfile`` of one /tv/media request: counts what was written (``body_from`` = the count after the headers)."""
+
+    def __init__(self, raw):
+        self.raw = raw
+        self.count = 0
+        self.body_from = None
+
+    def write(self, data):
+        written = self.raw.write(data)
+        self.count += len(data) if written is None else written
+        return written
+
+    def flush(self):
+        return self.raw.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.raw, name)
+
+
+def _range_label(value):
+    value = (value or '').strip()
+    return value[:40] if value and RANGE_RE.match(value) else ('-' if not value else 'bad')
+
+
+def _total_from(content_range, content_length):
+    match = re.search(r'/(\d+)$', content_range or '')
+    if match:
+        return int(match.group(1))
+    try:
+        return int(content_length) if content_length is not None and not content_range else None
+    except ValueError:
+        return None
+
+
+def _total_label(total):
+    return 'total=%d' % total if isinstance(total, int) else 'total=-'
+
+
 def _body_chunks(response):
     """64 KiB pieces of the node answer, straight off the wire (a transport that already buffered it is sliced)."""
     if response.is_stream_consumed:
@@ -618,6 +672,17 @@ def _make_handler(bridge):
 
         def log_message(self, *args):  # URLs carry the key and signed tickets: never logged
             pass
+
+        # 0.3.7 bridge HTTP log: status + body bytes of every /tv/media request (no URL, no key in it)
+        def send_response(self, code, message=None):
+            self._media_status = code
+            super().send_response(code, message)
+
+        def end_headers(self):
+            super().end_headers()
+            counter = getattr(self, '_media_counter', None)
+            if counter is not None:
+                counter.body_from = counter.count
 
         # ----- plumbing -----
         @staticmethod
@@ -821,6 +886,7 @@ def _make_handler(bridge):
                 for item in items[:4]:
                     if isinstance(item, dict) and item.get('role') in WARM_LIMITS:
                         entry = bridge.buffer.start(str(item.get('media_id') or ''), item['role'])
+                        bridge.remember_media_role(str(item.get('media_id') or ''), item['role'])
                         started.append({'role': item['role'], 'accepted': entry is not None})
                 return self._send(200, {'items': started}, cors=True)
             if path == 'bridge/warm/clear':
@@ -1032,6 +1098,7 @@ def _make_handler(bridge):
         def _serve_warm_head(self, entry, plan):
             """``HEAD`` of a warmed file: answered from what the RAM buffer already knows, the node is not asked."""
             status, start, end = plan
+            self._media_total = entry.total
             if status == 416:
                 self._send(416, b'', 'text/plain; charset=utf-8', {'Content-Range': 'bytes */%d' % entry.total})
                 return True
@@ -1058,6 +1125,7 @@ def _make_handler(bridge):
         def _serve_warm(self, entry, url, plan):
             """Head and tail of the file from RAM, the middle straight from the node. False: not usable, the caller proxies."""
             status, start, end = plan
+            self._media_total = entry.total
             if status == 416:
                 self._send(416, b'', 'text/plain; charset=utf-8', {'Content-Range': 'bytes */%d' % entry.total})
                 return True
@@ -1135,6 +1203,30 @@ def _make_handler(bridge):
             return current
 
         def _media(self, media_id):
+            role = bridge.media_role(media_id)
+            if role is None:
+                return self._media_inner(media_id)
+            counter = _CountingWriter(self.wfile)
+            self.wfile = counter
+            self._media_counter = counter
+            self._media_status = 0
+            error = ''
+            try:
+                return self._media_inner(media_id)
+            except Exception as exc:  # logged, then re-raised: the handler's own error path stands
+                error = type(exc).__name__
+                raise
+            finally:
+                self.wfile = counter.raw
+                self._media_counter = None
+                sent = max(0, counter.count - counter.body_from) if counter.body_from is not None else 0
+                bridge.diag.note('http_media', '%s|%s|%s|%s|%s|%s|ka=%d%s' % (
+                    role, self.command, _range_label(self.headers.get('Range')), self._media_status or '-', sent,
+                    _total_label(getattr(self, '_media_total', None)), 0 if self.close_connection else 1,
+                    ('|err=' + error) if error else ''))
+
+        def _media_inner(self, media_id):
+            self._media_total = None
             local = bridge.registry.lookup_local(media_id) if re.fullmatch(r'[A-Za-z0-9_\-]{8,40}', media_id) else None
             if local is not None:
                 return self._serve_local(local[0], local[1])
@@ -1167,6 +1259,7 @@ def _make_handler(bridge):
             except httpx.HTTPError:
                 return self._send(502, b'', 'text/plain; charset=utf-8')
             is_image = response.headers.get('content-type', '').lower().startswith('image/')
+            self._media_total = _total_from(response.headers.get('Content-Range'), response.headers.get('Content-Length'))
             bridge._open_stream(response, image=is_image, sock=self.connection)
             try:
                 status = response.status_code

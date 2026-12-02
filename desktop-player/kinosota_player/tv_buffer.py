@@ -427,12 +427,19 @@ class MediaBuffer:
             return bytes(entry.data[position:position + wanted])
 
 
+PC_EVENTS_PER_SESSION = 200   # http_media lines per Play: the ring stays the TV's
+
+
 class DiagLog:
     """Ring buffer of TV-side player events (no URLs, no tokens) for the live Orsay diagnostics."""
 
-    def __init__(self, limit=DIAG_LIMIT):
+    def __init__(self, limit=DIAG_LIMIT, clock=time.monotonic):
         self._lock = threading.Lock()
         self._events = deque(maxlen=limit)
+        self._clock = clock
+        self._offset = None    # PC ms - TV ms of the last batch: PC-side events (http_media) land on the TV's timeline
+        self._last_t = 0
+        self._pc_count = 0
 
     def add(self, raw):
         if not isinstance(raw, list):
@@ -453,31 +460,66 @@ class DiagLog:
                 self._events.append(event)
                 accepted.append(event)
                 added += 1
+                if name == 'click_play':
+                    self._pc_count = 0
+            if accepted:
+                self._last_t = accepted[-1]['t']
+                self._offset = int(self._clock() * 1000) - self._last_t
         if accepted:
             DIAG_LOG.info('tv +%d: %s', len(accepted), ' '.join(_compact(e) for e in accepted)[:1500])
         return added
 
+    def note(self, name, detail=''):
+        """A PC-side event (0.3.7: ``http_media``) on the TV's timeline, mapped through the last batch's clock offset."""
+        if not isinstance(name, str) or not EVENT_RE.match(name):
+            return False
+        with self._lock:
+            if self._pc_count >= PC_EVENTS_PER_SESSION:
+                return False
+            self._pc_count += 1
+            at = int(self._clock() * 1000) - self._offset if self._offset is not None else self._last_t
+            event = {'t': int(at), 'e': name, 'd': _clean_detail(detail), 'pc': True}
+            self._events.append(event)
+        DIAG_LOG.info('pc: %s', _compact(event))
+        return True
+
     def events(self):
         with self._lock:
-            return list(self._events)
+            return [{k: v for k, v in e.items() if k != 'pc'} for e in self._events]
+
+    @staticmethod
+    def sessions(events):
+        """0.3.7: the timeline split at every ``click_play`` (the TV's clock restarts there); PC events sorted in."""
+        groups = [[]]
+        for event in events:
+            if event['e'] == 'click_play' and groups[-1]:
+                groups.append([])
+            groups[-1].append(event)
+        return [sorted(g, key=lambda e: e['t']) for g in groups if g]
 
     def text(self, header=''):
-        """The timeline as plain text for the clipboard / the PC log: one event per line, ms relative to the first one."""
+        """The timeline as plain text for the clipboard / the PC log: one event per line, ms relative to the start of its
+        session (the ``click_play`` that opened it; the first event before any), one separator line per Play."""
         events = self.events()
         lines = [header] if header else []
         if not events:
             lines.append('(no TV events yet: start a film on the TV, then copy again)')
             return '\n'.join(lines)
-        base = events[0]['t']
-        previous = base
-        for event in events:
-            lines.append('%8d  %+7d  %-22s %s' % (event['t'] - base, event['t'] - previous, event['e'], event['d']))
-            previous = event['t']
+        groups = self.sessions(events)
+        for number, group in enumerate(groups, 1):
+            if group[0]['e'] == 'click_play':
+                lines.append('--- #%d %s ---' % (number, group[0].get('d') or 'click_play'))
+            base = group[0]['t']
+            previous = base
+            for event in group:
+                lines.append('%8d  %+7d  %-22s %s' % (event['t'] - base, event['t'] - previous, event['e'], event['d']))
+                previous = event['t']
         return '\n'.join(lines)
 
     def clear(self):
         with self._lock:
             self._events.clear()
+            self._pc_count = 0
 
 
 _SECRET_RE = re.compile(r'(?i)(token|key|sig|signature|auth|password|session)=[^&\s|]+')
