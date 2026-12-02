@@ -999,7 +999,7 @@ def test_toggle_starts_the_bridge_and_shows_status_the_short_start_parameter_the
     assert not w.tv.direct_field.text() and not w.tv.direct_copy.isEnabled() and not w.tv.new_pin_button.isEnabled()
     w.tv.toggle.click()
     qt.processEvents()
-    assert w.tv_bridge.running and w.tv.status.text() == 'Запущен'
+    assert w.tv_bridge.running and w.tv.status.text().startswith('Работает · ')
     assert w.tv.pin_label.text() == '482 917' and re.search(r'\d+:\d\d$', w.tv.timer_label.text())
     assert w.tv.direct_field.text() == '192.168.1.20:%d' % w.tv_bridge.port and w.tv.direct_copy.isEnabled() and w.tv.new_pin_button.isEnabled()
     posted = [c for c in w.api.calls if c[0] == 'POST' and c[1] == '/desktop/tv-bridge/session'][0][2]
@@ -1064,7 +1064,7 @@ def test_connection_counter_follows_open_transfers(window):
     w.sync_tv()
     w.pages.setCurrentIndex(TV_PAGE)
     w.sync_tv()
-    assert w.tv.connections.text() == 'Активных подключений: 2'
+    assert w.tv.connections.text() == 'Подключений: 2'
     w.tv_bridge._close_stream(first)
     w.sync_tv()
     assert w.tv.connections.text().endswith(' 1')
@@ -1074,11 +1074,11 @@ def test_interface_language_switches_the_tv_section_and_tab(window):
     make, qt = window
     w = make()
     w.set_language('en')
-    assert w.nav['tv'].text() == 'TV' and w.tv.toggle.text() == 'Turn on the TV bridge' and w.tv.status.text() == 'Stopped'
+    assert w.nav['tv'].text() == 'TV' and w.tv.toggle.text() == 'TV bridge' and w.tv.status.text() == 'Stopped'
     assert w.tv.reset_button.text() == 'Reset key' and w.tv.copy_button.text() == 'Copy'
     assert 'Modern TVs' in w.tv.tab_buttons[MODERN].text() and 'Older TVs' in w.tv.tab_buttons[LEGACY].text()
     w.set_language('ru')
-    assert w.nav['tv'].text() == 'ТВ' and w.tv.toggle.text() == 'Включить ТВ-мост'
+    assert w.nav['tv'].text() == 'ТВ' and w.tv.toggle.text() == 'ТВ-мост'
 
 
 def test_header_still_fits_a_760px_window_with_the_extra_tab(window):
@@ -1363,9 +1363,9 @@ def test_the_direct_ip_port_block_is_collapsed_by_default_and_translated(window)
     assert not w.tv.direct_frame.isVisible() and w.tv.direct_toggle.text().startswith('▸')
     w.tv.direct_toggle.click()
     qt.processEvents()
-    assert w.tv.direct_frame.isVisible() and w.tv.direct_toggle.text().startswith('▾') and 'без /' in w.tv.direct_toggle.text()
+    assert w.tv.direct_frame.isVisible() and w.tv.direct_toggle.text().startswith('▾') and 'если код не сработал' in w.tv.direct_toggle.text()
     w.set_language('en')
-    assert 'Direct local address for MSX (no /)' in w.tv.direct_toggle.text() and w.tv.new_pin_button.text() == 'New code'
+    assert 'Direct address (if the code did not work)' in w.tv.direct_toggle.text() and w.tv.new_pin_button.text() == 'New code'
     w.tv.toggle.setChecked(True)
     assert w.tv.timer_label.text().startswith('Code valid for')
     w.close()
@@ -1750,44 +1750,117 @@ def test_unlink_shows_progress_and_a_stale_listing_never_brings_the_tv_back(wind
     assert tv.devices_message.text() == 'Нет связи' and tv.device_rows[0][1].isEnabled()
 
 
-def test_first_run_guidance_follows_the_state_and_shows_the_phone_check_address(window):
+def test_first_run_guidance_follows_the_state_and_the_last_contact(window):
     make, qt = window
     w = make('tok')
     tv = w.tv
-    tv.firewall_check = lambda **kw: firewall_module.FirewallStatus(state='prompt', title='t', detail='d')
-    assert tv.next_step.text().startswith('Шаг 1')
+    tv.firewall_check = lambda **kw: firewall_module.FirewallStatus(state='ready', title='UFW пропускает порт', detail='d')
+    assert tv.next_step.text().startswith('Шаг 1. Включите «ТВ-мост»')
+    assert tv.fw_info.state == 'stopped' and tv.fw_fix_button.text() == 'Включить ТВ-мост'
     tv.toggle.setChecked(True)
+    assert tv.fw_info.state == 'ready' and tv.fw_state.text() == 'Готово'
+    assert tv.next_step.text().startswith('Шаг 2. На телевизоре: Media Station X')
+    rows = [text.text() for _icon, _name, text in tv.fw_rows]
+    assert rows[0].startswith('Порт %d слушается' % w.tv_bridge.port) and rows[1] == 'UFW пропускает порт'
+    assert rows[2].startswith('Готов к подключению телевизора')
+    assert [name.text() for _icon, name, _text in tv.fw_rows] == ['Мост и JSON', 'Файрвол ОС', 'Связь с ТВ']
+    w.tv_bridge._last_contact = (time.time(), '192.168.0.104')  # a TV reached the bridge
     tv.render_contact()
-    assert tv.next_step.text().startswith('Шаг 2. Проверьте сеть')
-    assert tv.fw_probe_field.isVisibleTo(tv) is True or tv.fw_probe_field.isHidden() is False
-    assert tv.fw_probe_field.text() == 'http://%s:%d/msx/start.json' % (tv.current_ip(), w.tv_bridge.port)
-    assert 'ни один другой' in tv.fw_contact.text()
-    w.tv_bridge._last_contact = (time.time(), '192.168.0.104')  # the phone reached the bridge
-    tv.render_contact()
-    assert '192.168.0.104' in tv.fw_contact.text() and tv.fw_probe_field.isHidden()
-    assert tv.next_step.text().startswith('Связь с сетью есть. Шаг 3')
+    assert tv.fw_rows[2][2].text().startswith('Последнее подключение:') and '192.168.0.104' in tv.fw_rows[2][2].text()
     tv.devices = [{'id': 'abc-1', 'name': 'Samsung Orsay TV', 'kind': 'tv_bridge'}]
     tv.render_devices()
     assert tv.next_step.text().startswith('Готово: ТВ привязан') and 'код не нужен' in tv.next_step.text()
     tv._render_firewall(firewall_module.FirewallStatus(state='blocked', title='b', detail='d'))
-    assert tv.next_step.text().startswith('Шаг 2. Разрешите порт')
-    w.tv_bridge.api.token = ''
-    tv.render_next_step()
-    assert tv.next_step.text().startswith('Войдите в аккаунт')
+    assert tv.next_step.text().startswith('Шаг 2. Устраните проблему')
 
 
-def test_the_check_button_runs_the_full_check_but_the_automatic_one_stays_quiet(window):
+def test_the_check_button_runs_a_fresh_full_check(window):
     w = _signed_in_bridge_on(window)
     seen = []
     w.tv.firewall_check = lambda **kw: seen.append(kw) or firewall_module.FirewallStatus(state='prompt', title='t', detail='d')
-    w.tv.fw_check_button.click()  # the viewer's own click: the only way to the full check
-    assert seen and all(kw.get('deep') is True for kw in seen)
-    seen.clear()
-    w.tv.refresh_firewall(force=True)  # re-check after a fix or a language switch: never a password prompt
-    w.tv.retranslate('en')
-    w.tv.fw_info = None
-    w.tv.refresh_firewall()
-    assert len(seen) >= 2 and all('deep' not in kw for kw in seen)
+    w.tv.fw_check_button.click()
+    assert len(seen) == 1 and 'deep' not in seen[0]  # with the .deb the rules are read without any password
+    w.tv.refresh_firewall()  # cached: no second check without a reason
+    assert len(seen) == 1
+    w.tv.fw_check_button.click()
+    assert len(seen) == 2 and w.tv.fw_check_button.isEnabled()
+
+
+def test_the_bridge_choice_is_remembered_and_comes_back_after_sign_in(window):
+    w = _signed_in_bridge_on(window)
+    assert w.tv_bridge.enabled_preference() is True
+    w.tv.toggle.setChecked(False)
+    assert w.tv_bridge.enabled_preference() is False
+    w.tv.toggle.setChecked(True)
+    w.tv_bridge.stop()  # e.g. the app was restarted: the bridge is down but the choice stays «on»
+    w.tv._autostarted = False
+    assert w.tv.autostart_if_enabled() is True and w.tv_bridge.running
+    assert w.tv.autostart_if_enabled() is False  # once per session
+    w.stop_tv_bridge()  # «Остановить» in the tray is the viewer's choice too
+    assert not w.tv_bridge.running and w.tv_bridge.enabled_preference() is False
+    w.tv._autostarted = False
+    assert w.tv.autostart_if_enabled() is False and not w.tv_bridge.running
+    assert w.tv.fw_info.state == 'stopped'
+
+
+def test_no_tray_warning_appears_only_without_a_tray(window):
+    w = _signed_in_bridge_on(window)
+    w.tv.tray_available = lambda: True
+    w.tv.refresh()
+    assert w.tv.fw_warning.isHidden()
+    w.tv.tray_available = lambda: False
+    w.tv.refresh()
+    assert not w.tv.fw_warning.isHidden() and 'нет трея' in w.tv.fw_warning.text()
+    w.tv._render_firewall(firewall_module.FirewallStatus(state='ready', title='ok', detail='', vpn=('tun0',)))
+    assert 'VPN (tun0)' in w.tv.fw_warning.text() and 'нет трея' in w.tv.fw_warning.text()
+
+
+def _share(image, test):
+    hits = total = 0
+    for x in range(0, image.width(), 2):
+        for y in range(0, image.height(), 2):
+            c = image.pixelColor(x, y)
+            total += 1
+            hits += 1 if test(c) else 0
+    return hits / max(total, 1)
+
+
+def test_tv_cards_render_with_readable_contrast_and_a_yellow_primary_button(window):
+    """Pixel check: the scoped QSS of the TV page must not wash out #primary or the card text (0.3.7 regression)."""
+    make, qt = window
+    w = make('tok')
+    w.resize(1280, 860)
+    w.show()
+    w.tv.tab_buttons[LEGACY].click()
+    qt.processEvents()
+    tv = w.tv
+    assert tv.fw_fix_button.isVisibleTo(tv) and tv.fw_fix_button.objectName() == 'primary'
+    button = tv.fw_fix_button.grab().toImage()
+    yellow = _share(button, lambda c: c.red() > 200 and c.green() > 130 and c.blue() < 110)
+    assert yellow > 0.5, yellow
+    title = tv.fw_heading
+    assert title.objectName() == 'tvCardTitle' and title.font().pixelSize() >= 15
+    bright = _share(title.grab().toImage(), lambda c: min(c.red(), c.green(), c.blue()) >= 215)
+    assert bright > 0.02, bright
+    for label in (tv.legacy_steps[0], tv.bridge_hint):
+        assert label.objectName() == 'tvMuted' and label.font().pixelSize() >= 13
+        assert _share(label.grab().toImage(), lambda c: min(c.red(), c.green(), c.blue()) >= 170) > 0.01
+    assert tv.fw_check_button.objectName() == 'tvBtn' and tv.copy_button.objectName() == 'tvBtn'
+    assert _share(tv.fw_check_button.grab().toImage(), lambda c: min(c.red(), c.green(), c.blue()) >= 200) > 0.01
+    assert tv.status.objectName() == 'tvBadge' and tv.fw_state.objectName() == 'tvBadge'
+    w._quitting = True
+    w.close()
+
+
+def test_lan_ip_prefers_the_home_adapter_over_a_vpn():
+    items = [('lo', '127.0.0.1'), ('wlp2s0', '192.168.0.143'), ('tun0', '10.8.0.2'), ('docker0', '172.17.0.1')]
+    assert bridge_module._prefer_home_interface('10.8.0.2', items) == '192.168.0.143'
+    assert bridge_module._prefer_home_interface('192.168.0.143', items) == '192.168.0.143'
+    assert bridge_module._prefer_home_interface('10.8.0.2', [('tun0', '10.8.0.2')]) == '10.8.0.2'
+    assert [bridge_module.interface_kind(n) for n in ('wlp2s0', 'tun0', 'wg0', 'docker0', 'lo', 'utun3')] == [
+        'physical', 'vpn', 'vpn', 'virtual', 'loopback', 'vpn']
+    assert bridge_module.is_home_address('192.168.0.143') and not bridge_module.is_home_address('8.8.8.8')
+    assert not bridge_module.is_home_address('169.254.1.1')
 
 
 def test_next_stage_is_warmed_while_the_current_one_plays():
@@ -2208,7 +2281,7 @@ def test_copy_tv_log_button_puts_a_clean_timeline_on_the_clipboard_and_in_the_lo
         w.tv.diag_button.click()
     text = QApplication.clipboard().text()
     lines = text.splitlines()
-    assert lines[0].startswith('KINOSOTA Player 0.3.7') and 'intro_open' in lines[1] and lines[2].split()[0] == '1480'
+    assert lines[0].startswith('KINOSOTA Player 0.3.8') and 'intro_open' in lines[1] and lines[2].split()[0] == '1480'
     assert 'veil_fade' in lines[3] and lines[3].split()[0] == '6600' and 'ms=650' in lines[3]
     assert 'SECRET' not in text and 'tg-node' not in text and 'abc' not in text
     assert '3' in w.tv.message.text() and 'SECRET' not in caplog.text and 'intro_ev7_frame' in caplog.text
@@ -2790,10 +2863,10 @@ def test_pre_roll_ends_at_duration_minus_quarter_second_and_pre_eos_is_scheduled
     assert "reportTvDiag('seam'" in source and 'black_ms=' in source
 
 
-def test_cache_busters_and_version_are_bumped_for_037():
+def test_version_is_038_and_the_tv_lite_cache_busters_stay():
     from kinosota_player import __version__
     html = (ASSETS / 'index.html').read_text(encoding='utf-8')
-    assert __version__ == '0.3.7'
+    assert __version__ == '0.3.8'
     assert 'tv-lite.js?v=16' in html and 'tv-lite.css?v=16' in html and 'v=15' not in html
 
 
@@ -2833,3 +2906,136 @@ def test_bridge_logs_every_ad_and_film_media_request_without_urls(rig):
     assert (role, method, rng, status_s, sent) == ('ad', 'GET', 'bytes=0-999', '206', '1000')
     assert total == 'total=%d' % len(FILM) and ka in ('ka=0', 'ka=1')
     assert 'SIGNED' not in bridge.diag_text() and 'http' not in lines[0] and k not in lines[0]
+
+
+# ---------------- 0.3.8 edge cases: cold start, UI/server drift, busy port, new IP, cancelled fix ----------------
+def _window_with_prefs(window, prefs, token='tok'):
+    api = StubApi()
+    api.token = token
+    w = Window(api=api, engine=Engine(), vault=Vault(), restore=False, preferences=prefs)
+    w.tv_bridge.transport = httpx.MockTransport(Upstream())
+    w.tv.run = tv_section_module._sync_run
+    w.sleep = FakeInhibitor()
+    w.tv.firewall_check = lambda **kw: firewall_module.FirewallStatus(state='prompt', title='t', detail='d')
+    return w
+
+
+def test_cold_start_from_saved_preferences_brings_the_bridge_up_without_opening_the_tv_page(window, monkeypatch, tmp_path):
+    from PySide6.QtCore import QSettings
+    from kinosota_player.preferences import Preferences
+    prefs = Preferences(QSettings(str(tmp_path / 'p.ini'), QSettings.Format.IniFormat))
+    prefs.set_value('tv_bridge_enabled', 'true')
+    monkeypatch.setattr(Window, 'tray_available', lambda self: False)
+    w = _window_with_prefs(window, prefs)
+    assert not w.tv_bridge.running and w.pages.currentIndex() != TV_PAGE
+    w.signed_in({'username': 'viewer'})
+    assert w.tv_bridge.running and w.tv.toggle.isChecked() and w.pages.currentIndex() != TV_PAGE
+    assert w.tv.keepalive_timer.isActive() and w.tv.pin  # timers and the PIN came up with the server
+    w.close()  # no tray: the window really closes and the bridge stops with it ...
+    assert w.closed and not w.tv_bridge.running
+    assert prefs.get_value('tv_bridge_enabled') == 'true'  # ... but closing is not the viewer switching it off
+    w2 = _window_with_prefs(window, prefs)
+    w2.signed_in({'username': 'viewer'})
+    assert w2.tv_bridge.running  # next launch: port up again by itself
+    w2.tv.toggle.setChecked(False)
+    assert prefs.get_value('tv_bridge_enabled') == 'false' and not w2.tv_bridge.running
+    w2._quitting = True
+    w2.close()
+    w3 = _window_with_prefs(window, prefs)
+    w3.signed_in({'username': 'viewer'})
+    assert not w3.tv_bridge.running  # switched off by the viewer: stays off
+    w3._quitting = True
+    w3.close()
+
+
+def test_set_bridge_enabled_follows_the_server_even_when_the_checkbox_already_agrees(window):
+    w = _signed_in_bridge_on(window)
+    w.tv_bridge.stop()  # the server went down behind the UI: the box still shows «on»
+    assert w.tv.toggle.isChecked() and not w.tv_bridge.running
+    w.tv.set_bridge_enabled(True)
+    assert w.tv_bridge.running and w.tv.status_timer.isActive() and w.tv.keepalive_timer.isActive()
+    w.tv.toggle.blockSignals(True)
+    w.tv.toggle.setChecked(False)  # the opposite drift: box «off», server still running
+    w.tv.toggle.blockSignals(False)
+    w.tv.set_bridge_enabled(False)
+    assert not w.tv_bridge.running and not w.tv.keepalive_timer.isActive()
+    assert w.tv_bridge.enabled_preference() is False
+    w.tv.set_bridge_enabled(False)  # already off on both sides: nothing happens
+    assert not w.tv_bridge.running
+
+
+def test_a_busy_port_keeps_the_choice_unchecks_the_box_and_the_yellow_button_retries(window, monkeypatch):
+    make, qt = window
+    w = make('tok')
+    w.tv.firewall_check = lambda **kw: firewall_module.FirewallStatus(state='prompt', title='t', detail='d')
+    real_start = TvBridge.start
+    busy = [True]
+
+    def start(self):
+        if busy[0]:
+            raise OSError(98, 'Address already in use')
+        return real_start(self)
+
+    monkeypatch.setattr(TvBridge, 'start', start)
+    w.tv.toggle.setChecked(True)
+    assert not w.tv.toggle.isChecked() and not w.tv_bridge.running
+    assert w.tv.fw_info.state == 'busy' and w.tv.fw_info.reason == 'port_busy'
+    assert w.tv_bridge.enabled_preference() is True  # the viewer wants it on: the next launch tries again
+    w.tv.refresh()  # the periodic refresh does not wipe the «busy» verdict
+    assert w.tv.fw_info.reason == 'port_busy'
+    busy[0] = False
+    w.tv.primary_action()  # «Включить ТВ-мост»: the box is unchecked, so a real toggle starts the server
+    assert w.tv_bridge.running and w.tv.toggle.isChecked() and w.tv.fw_info.state != 'busy'
+
+
+def test_a_new_home_ip_runs_a_fresh_network_check(window):
+    make, qt = window
+    w = make('tok')
+    ip = ['192.168.1.20']
+    w.tv.lan_ip = lambda: ip[0]
+    seen = []
+    w.tv.firewall_check = lambda **kw: seen.append(kw) or firewall_module.FirewallStatus(state='prompt', title='t', detail='d')
+    w.tv.toggle.setChecked(True)
+    before = len(seen)
+    assert w.tv.check_ip() is False and len(seen) == before  # same address: no new check
+    ip[0] = '192.168.0.143'
+    assert w.tv.check_ip() is True and len(seen) == before + 1  # a new address is probed again
+
+
+def test_a_cancelled_fix_stays_not_green_and_the_button_is_usable_again(window):
+    w = _signed_in_bridge_on(window)
+    blocked = firewall_module.FirewallStatus(state='blocked', title='blocked', detail='d', can_fix=True,
+                                             action_label='Открыть доступ для ТВ', reason='ufw_no_rule')
+    checks = []
+    w.tv.firewall_check = lambda **kw: checks.append(kw) or blocked
+    w.tv.refresh_firewall(force=True)
+    assert w.tv.fw_info.state == 'blocked' and not w.tv.fw_fix_button.isHidden()
+    w.tv.firewall_fix = lambda **kw: (False, 'Действие отменено.')  # «Отмена» in pkexec / UAC / osascript
+    before = len(checks)
+    w.tv.fw_fix_button.click()
+    assert len(checks) == before + 1  # re-checked right after the helper returned
+    assert w.tv.fw_info.state == 'blocked' and w.tv.fw_fix_button.isEnabled() and not w.tv.fw_fixing
+    assert 'отменено' in w.tv.message.text()
+
+    def boom(**kw):
+        raise RuntimeError('helper crashed')
+
+    w.tv.firewall_fix = boom
+    w.tv.fw_fix_button.click()
+    assert w.tv.fw_fix_button.isEnabled() and not w.tv.fw_fixing  # no stuck grey button after a failure either
+    ready = firewall_module.FirewallStatus(state='ready', title='ok', detail='d')
+    w.tv.firewall_fix = lambda **kw: (True, '')
+    w.tv.firewall_check = lambda **kw: checks.append(kw) or ready
+    w.tv.fw_fix_button.click()
+    assert w.tv.fw_info.state == 'ready' and w.tv.fw_fix_button.isHidden()
+
+
+def test_no_phone_check_texts_and_no_bare_container_stylesheets_remain():
+    root = Path(__file__).parents[1] / 'kinosota_player'
+    for p in root.glob('*.py'):
+        text = p.read_text(encoding='utf-8')
+        low = text.lower()
+        assert 'с телефона' not in low and 'на телефоне' not in low, p.name
+        assert 'tv_probe_field' not in text and 'fw_probe_field' not in text and '_until_reached' not in text, p.name
+        for rule in re.findall(r"setStyleSheet\(\s*'([^']*)'\s*\)", text):
+            assert '{' in rule or not re.match(r'\s*background', rule), (p.name, rule)

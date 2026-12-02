@@ -80,7 +80,80 @@ def _resolve_hostname_addrs(timeout=0.5):
     return list(found)
 
 
-def get_lan_ip(dns_timeout=0.5):
+_VPN_IFACE_RE = re.compile(r'^(tun|tap|wg|ppp|utun|ipsec|tailscale|zt|nordlynx|proton|mullvad|gpd|cscotun|vpn|ham|nebula|outline|wt\d)', re.I)
+_VIRTUAL_IFACE_RE = re.compile(r'^(docker|br-|veth|virbr|vmnet|vboxnet|lxc|lxd|cni|flannel|podman|kube|cali|vnet|awdl|llw|anpi|bridge\d|vethernet)', re.I)
+_HOME_NETWORKS = tuple(ipaddress.ip_network(n) for n in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'))
+
+
+def interface_kind(name):
+    """physical | vpn | virtual | loopback for an interface name (Linux / macOS naming)."""
+    name = str(name or '')
+    if name == 'lo' or name.startswith('lo0') or name.lower().startswith('loopback'):
+        return 'loopback'
+    if _VPN_IFACE_RE.match(name):
+        return 'vpn'
+    if _VIRTUAL_IFACE_RE.match(name):
+        return 'virtual'
+    return 'physical'
+
+
+def is_home_address(address):
+    try:
+        ip = ipaddress.ip_address(str(address or '').split('%')[0])
+    except ValueError:
+        return False
+    return ip.version == 4 and any(ip in net for net in _HOME_NETWORKS)
+
+
+def _parse_ip_addr(text):
+    """`ip -o -4 addr show` -> [(name, ipv4)]."""
+    items = []
+    for line in str(text or '').splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[2] == 'inet':
+            items.append((parts[1].split('@')[0], parts[3].split('/')[0]))
+    return items
+
+
+def _parse_ifconfig(text):
+    """macOS / BSD `ifconfig` -> [(name, ipv4)]."""
+    items, current = [], ''
+    for line in str(text or '').splitlines():
+        if line and not line[0].isspace() and ':' in line:
+            current = line.split(':', 1)[0]
+            continue
+        parts = line.split()
+        if current and len(parts) >= 2 and parts[0] == 'inet':
+            items.append((current, parts[1]))
+    return items
+
+
+def list_ipv4_interfaces(run=None):
+    """[(interface, ipv4)] of this PC, best effort and fast; [] when the OS has no cheap answer (Windows: see firewall)."""
+    import subprocess
+    run = run or (lambda argv: subprocess.run(argv, capture_output=True, text=True, timeout=1.0, check=False))
+    try:
+        if sys.platform.startswith('linux'):
+            return _parse_ip_addr(run(['ip', '-o', '-4', 'addr', 'show']).stdout)
+        if sys.platform == 'darwin':
+            return _parse_ifconfig(run(['/sbin/ifconfig']).stdout)
+    except (OSError, subprocess.SubprocessError, AttributeError):
+        pass
+    return []
+
+
+def _prefer_home_interface(address, interfaces):
+    """A full-tunnel VPN owns the default route, so the UDP trick returns the VPN address: prefer the real home LAN."""
+    owner = next((name for name, ip in interfaces if ip == address), '')
+    if not owner or interface_kind(owner) == 'physical':
+        return address
+    for name, ip in interfaces:
+        if interface_kind(name) == 'physical' and is_home_address(ip):
+            return ip
+    return address
+
+
+def get_lan_ip(dns_timeout=0.5, interfaces=None):
     """This PC's LAN IPv4. A UDP "connect" only selects the outgoing interface: no packet is sent."""
     for peer in (('10.254.254.254', 1), ('192.168.254.254', 1), ('172.31.254.254', 1)):
         probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -89,7 +162,7 @@ def get_lan_ip(dns_timeout=0.5):
             probe.connect(peer)
             address = probe.getsockname()[0]
             if address and not address.startswith(('127.', '0.', '169.254.')):
-                return address
+                return _prefer_home_interface(address, list_ipv4_interfaces() if interfaces is None else interfaces)
         except OSError:
             pass
         finally:
@@ -102,6 +175,48 @@ def get_lan_ip(dns_timeout=0.5):
     except OSError:
         pass
     return '127.0.0.1'
+
+
+def network_snapshot(lan_ip=None, interfaces=None):
+    """Which interface owns the address shown to the TV, and which VPN adapters are up."""
+    items = list_ipv4_interfaces() if interfaces is None else list(interfaces)
+    ip = lan_ip or get_lan_ip(interfaces=items)
+    owner = next((name for name, address in items if address == ip), '')
+    return {
+        'lan_ip': ip,
+        'interface': owner,
+        'kind': interface_kind(owner) if owner else '',
+        'vpn': sorted({name for name, _ in items if interface_kind(name) == 'vpn'}),
+        'private': is_home_address(ip),
+    }
+
+
+def _probe_one(client, host, port):
+    try:
+        response = client.get('http://%s:%d/msx/start.json' % (host, port),
+                              headers={'Accept': 'application/json', 'User-Agent': 'KINOSOTA-Bridge-Probe/' + __version__})
+    except httpx.ConnectError:
+        return 'refused'
+    except httpx.TimeoutException:
+        return 'timeout'
+    except httpx.HTTPError:
+        return 'error'
+    try:
+        body = response.json() if response.status_code == 200 else None
+    except ValueError:
+        body = None
+    return 'ok' if isinstance(body, dict) and body.get('name') == 'KINOSOTA' else 'foreign'
+
+
+def probe_bridge_connectivity(port, lan_ip, *, timeout=1.5, transport=None):
+    """Live self-check of the bridge: GET /msx/start.json on 127.0.0.1 and on LAN_IP, never through a proxy.
+    Codes: ok | refused | timeout | foreign (another program answers) | error | skipped."""
+    result = {'lan_ip': str(lan_ip or ''), 'loopback': 'skipped', 'lan': 'skipped'}
+    with httpx.Client(trust_env=False, timeout=httpx.Timeout(timeout), follow_redirects=False, transport=transport) as client:
+        result['loopback'] = _probe_one(client, '127.0.0.1', int(port))
+        if lan_ip and not str(lan_ip).startswith('127.'):
+            result['lan'] = _probe_one(client, str(lan_ip), int(port))
+    return result
 
 
 def _public_address(address):
@@ -294,6 +409,13 @@ class TvBridge:
                 self.store.set_value(name, value)
             except Exception:
                 pass
+
+    # 0.3.8: the switch survives a restart. Only the user's choice changes it (switch, tray «Остановить»), never a crash.
+    def enabled_preference(self):
+        return str(self._load('tv_bridge_enabled', '') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+    def remember_enabled(self, enabled):
+        self._save('tv_bridge_enabled', 'true' if enabled else 'false')
 
     @property
     def key(self):
