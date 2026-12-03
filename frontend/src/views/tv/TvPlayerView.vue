@@ -540,8 +540,8 @@ let audioPreselected = false
 
 function preferredAudioIndex(tracks: { index: number; label: string }[]): number {
   const current = target.value
-  if (!current || current.src !== 'torrent') return -1
-  if (current.audioTrack !== undefined) {
+  if (!current) return -1
+  if (current.audioTrack !== undefined && current.src === 'torrent') {
     const byIndex = tracks.find(track => track.index === current.audioTrack)
     if (byIndex) return byIndex.index
   }
@@ -551,6 +551,11 @@ function preferredAudioIndex(tracks: { index: number; label: string }[]): number
     const words = names[code] ?? [code]
     const byLang = tracks.find(track => words.some(word => new RegExp(`(^|[^a-zа-я])${word}`, 'i').test(track.label)))
     if (byLang) return byLang.index
+  }
+  // Telegram catalogue (0.4.2): the file's own track number, used when the language did not name the track.
+  if (current.src === 'catalog' && current.audioTrack !== undefined) {
+    const byPosition = tracks.find(track => track.index === current.audioTrack) ?? tracks[current.audioTrack]
+    if (byPosition) return byPosition.index
   }
   return -1
 }

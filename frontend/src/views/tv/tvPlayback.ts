@@ -7,7 +7,7 @@ import type { LocationQuery } from 'vue-router'
 
 export type TvPlayTarget =
   | { src: 'torrent'; kind: 'movie' | 'tv'; id: string; season?: number; episode?: number; sourceId?: string; audioLang?: string; audioTrack?: number }
-  | { src: 'catalog'; kind: 'movie' | 'series'; id: string; episodeId?: string }
+  | { src: 'catalog'; kind: 'movie' | 'series'; id: string; episodeId?: string; audioLang?: string; audioTrack?: number }
 
 function text(value: unknown): string {
   const item = Array.isArray(value) ? value[0] : value
@@ -32,8 +32,10 @@ export function tvPlayerQuery(target: TvPlayTarget): Record<string, string> {
     if (target.sourceId) query.source = target.sourceId
     if (target.audioLang) query.audio_lang = target.audioLang
     if (target.audioTrack !== undefined) query.audio_track = String(target.audioTrack)
-  } else if (target.episodeId) {
-    query.ep = target.episodeId
+  } else {
+    if (target.episodeId) query.ep = target.episodeId
+    if (target.audioLang) query.audio_lang = target.audioLang
+    if (target.audioTrack !== undefined) query.audio_track = String(target.audioTrack)
   }
   return query
 }
@@ -70,7 +72,14 @@ export function parseTvPlayTarget(query: LocationQuery): TvPlayTarget | null {
   }
   if (src === 'catalog' && (kind === 'movie' || kind === 'series')) {
     const episodeId = text(query.ep)
-    return { src, kind, id, ...(episodeId && /^[\w-]+$/.test(episodeId) ? { episodeId } : {}) }
+    const audioLang = text(query.audio_lang)
+    const audioTrack = nonNegative(query.audio_track)
+    return {
+      src, kind, id,
+      ...(episodeId && /^[\w-]+$/.test(episodeId) ? { episodeId } : {}),
+      ...(/^[a-z]{2,3}$/i.test(audioLang) ? { audioLang: audioLang.toLowerCase() } : {}),
+      ...(audioTrack !== undefined ? { audioTrack } : {}),
+    }
   }
   return null
 }

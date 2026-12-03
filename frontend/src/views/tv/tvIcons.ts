@@ -56,6 +56,8 @@ export const TV_ICONS = {
     paths: [circle(10, 7.5, 3.8), 'M3 21a7 7 0 0 1 10.6-6'],
     accent: ['M18 12.8l3.6 1.3v2.9c0 2.2-1.5 3.6-3.6 4.4-2.1-.8-3.6-2.2-3.6-4.4v-2.9z'],
   },
+  'chevron-down': { paths: ['M5 9l7 7 7-7'] },
+  'chevron-up': { paths: ['M5 15l7-7 7 7'] },
   exit: { paths: ['M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h8', 'M11 12h10', 'M18 9l3 3-3 3'], accent: ['M5 4l6 1.5v14L5 20z'] },
 
   // ── Genres ──

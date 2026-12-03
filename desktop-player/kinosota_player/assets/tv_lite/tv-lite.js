@@ -556,6 +556,8 @@
         /* 0.4.0 automatic preparation on «Смотреть» (as useTorrentWatch: library → discover → prepare) */
         torrentDiscover: function (kind, id) { return request('POST', '/torrents/sources/' + kind + '/' + encodeURIComponent(id) + '/discover', {}); },
         torrentPrepare: function (sourceId) { return request('POST', '/torrents/sources/' + encodeURIComponent(sourceId) + '/prepare', {}); },
+        /* 0.4.2: the real audio tracks of a Telegram-catalogue movie */
+        movieAudio: function (id) { return request('GET', '/movies/' + encodeURIComponent(id) + '/audio'); },
         torrentGenres: function () { return request('GET', '/torrents/genres?kind=movie'); },
         torrentRebuild: function (kind, id, sourceId) { return request('POST', '/torrents/sources/' + kind + '/' + encodeURIComponent(id) + '/rebuild', sourceId ? { source_id: sourceId } : {}); },
         /* 0.4.1: the Telegram Kinoteka (source=catalog) is separate from the torrent one: it is keyed by the catalogue UUID */
@@ -994,6 +996,8 @@
         pause: '<path d="M6 5h4v14H6zM14 5h4v14h-4z"/>',
         speaker: '<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path class="lite-ico-line" d="M15.5 9a4.5 4.5 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/>',
         bookmark: '<path d="M6 3h12v18l-6-4.5L6 21z"/>',
+        'chevron-down': '<path class="lite-ico-line" d="M5 9l7 7 7-7"/>',
+        'chevron-up': '<path class="lite-ico-line" d="M5 15l7-7 7 7"/>',
         refresh: '<path class="lite-ico-line" d="M20 6v5h-5M4 18v-5h5M19 11a7 7 0 0 0-12-3.5L4 11M5 13a7 7 0 0 0 12 3.5L20 13"/>'
     };
     function iconHtml(name, size) {
@@ -2491,7 +2495,9 @@
         rows: [], row: 1, col: 0,
         /* v15: frame of the catalogue file the TV would play ('1924x1082') and, on Orsay when it is above
            1920x1080, a ready <= 1080p torrent of the same title ({ tmdb, source }) offered before the ads. */
-        sourceRes: '', hdAlt: null
+        sourceRes: '', hdAlt: null,
+        /* 0.4.2: tracks of the Telegram file, the description card state and the vertical shift of the sheet */
+        catalogAudio: null, overviewExpanded: false, overviewCanToggle: false, scrollY: 0
     };
 
     function genreNamesOf(list) {
@@ -2640,7 +2646,7 @@
         var selBusy = !!(sel && (sel.state === 'queued' || sel.state === 'loading'));
         if (det.prep && det.prep.active) return;
         if (!selBusy && !viewIsBusy(det.view)) return;
-        det.prep = { active: true, timer: null, token: det.token, autoplay: false, rebuild: !!(det.view && det.view.rebuilding), prepared: {} };
+        det.prep = { active: true, timer: null, token: det.token, autoplay: false, rebuild: !!(det.view && det.view.rebuilding), prepared: {}, sourceId: sel && sel.source_id ? sel.source_id : null };
         renderWatchCard();
         schedulePrepPoll();
     }
@@ -2675,6 +2681,17 @@
         det.prep = { active: false, timer: null, token: -1, autoplay: false, rebuild: false, prepared: {} };
     }
 
+    /* 0.4.2: a running (non-rebuild) preparation belongs to ONE release. Picking another quality / voice stops it, so the
+       finished 2160p can never start the player in place of the chosen 1080p. */
+    function abandonForeignPrep(next) {
+        var p = det.prep;
+        /* also the early discover phase (no release picked yet, sourceId null) is dropped by a new choice */
+        if (!p || !p.active || p.rebuild) return false;
+        if (next && p.sourceId && next.source_id === p.sourceId) return false;
+        stopPrepPoll();
+        return true;
+    }
+
     function schedulePrepPoll() {
         var token = det.token;
         if (det.prep.timer) clearTimeout(det.prep.timer);
@@ -2694,6 +2711,11 @@
     function afterPrepTick(token) {
         if (token !== det.token) return;
         var sel = det.selected;
+        if (!det.prep.rebuild && det.prep.sourceId && sel && sel.source_id !== det.prep.sourceId) {
+            stopPrepPoll();
+            renderWatchCard();
+            return;
+        }
         if (selectedIsReady(sel) && !(det.prep.rebuild && det.view && det.view.rebuilding)) {
             var autoplay = det.prep.autoplay;
             var wasRebuild = !!det.prep.rebuild;
@@ -2726,11 +2748,11 @@
         var view = det.view;
         if (view && view.allowed === false) { openProModal(); return; }
         stopPrepPoll();
-        det.prep = { active: true, timer: null, token: token, autoplay: true, prepared: {} };
+        var sel = det.selected;
+        det.prep = { active: true, timer: null, token: token, autoplay: true, prepared: {}, sourceId: sel && sel.source_id ? sel.source_id : null };
         renderWatchCard();
         var kind = card.play.kind;
         var id = card.play.id;
-        var sel = det.selected;
         var chain;
         if (sel && (sel.state === 'queued' || sel.state === 'loading')) {
             chain = null;
@@ -2795,12 +2817,41 @@
             if (size) m.push(size);
             out.push({ kind: 'voice', source: s, track: null, lang: code, title: voiceNameOf(s) + ' — ' + qualityLabel(s), meta: m.join(' · '), active: s === sel });
         }
+        /* 0.4.2: the chosen release itself is always offered, even before its tracks / the release list are known */
+        if (sel && !tracks.length) {
+            var present = false;
+            for (var p = 0; p < out.length; p++) if (out[p].source === sel) present = true;
+            if (!present) out.push({ kind: 'voice', source: sel, track: null, lang: langOf(sel), title: voiceNameOf(sel) + ' — ' + qualityLabel(sel), meta: seedsText(sel.seeders), active: true });
+        }
         return out;
     }
 
+    /* 0.4.2: «Аудио» of a Telegram-catalogue card: the real tracks of the file (GET /movies/{id}/audio) or the one honest default */
+    function catalogAudioOptions() {
+        var out = [];
+        var tracks = det.catalogAudio || [];
+        for (var t = 0; t < tracks.length; t++) {
+            var tr = tracks[t] || {};
+            var meta = [];
+            if (tr.language) meta.push(String(tr.language).toUpperCase());
+            if (tr.codec) meta.push(String(tr.codec).toUpperCase());
+            if (tr.channels) meta.push(tr.channels + ' кан.');
+            var index = typeof tr.track_index === 'number' ? tr.track_index : t;
+            out.push({ kind: 'catalog', source: null, track: index, lang: trackLangCode(tr), title: tr.title || ('Дорожка ' + (t + 1)), meta: meta.join(' · '),
+                active: det.audioTrack === index || (det.audioTrack === null && (tr.is_default || (t === 0 && !hasDefaultTrack(tracks)))) });
+        }
+        if (!out.length) out.push({ kind: 'catalog', source: null, track: null, lang: '', title: 'Встроенная звуковая дорожка', meta: 'Дорожки можно переключить во время просмотра', active: true });
+        return out;
+    }
+
+    function hasDefaultTrack(tracks) {
+        for (var i = 0; i < tracks.length; i++) if (tracks[i] && tracks[i].is_default) return true;
+        return false;
+    }
+
     function openAudioModal() {
-        if (!det.card || !isTorrentCard(det.card)) return;
-        var options = audioOptions();
+        if (!det.card) return;
+        var options = isTorrentCard(det.card) ? audioOptions() : catalogAudioOptions();
         if (!options.length) { toast('Звуковые дорожки этого релиза пока неизвестны'); return; }
         audioModal.open = true;
         audioModal.options = options;
@@ -2839,13 +2890,24 @@
     function chooseAudioOption() {
         var option = audioModal.options[audioModal.index];
         if (!option) return;
+        if (option.kind === 'catalog') {
+            det.audioTrack = option.track;
+            det.lang = option.lang || null;
+            det.voice = option.track === null ? '' : option.title;
+            closeAudioModal(true);
+            renderWatchCard('audio');
+            toast('Аудио: ' + clip(option.title, 60));
+            return;
+        }
         det.selected = option.source;
         det.quality = qualityBucket(option.source);
         det.lang = option.lang || langOf(option.source);
         det.audioTrack = option.kind === 'track' ? option.track : null;
         det.voice = option.kind === 'voice' ? voiceNameOf(option.source) : option.title;
         closeAudioModal(true);
+        abandonForeignPrep(det.selected);
         renderWatchCard('audio');
+        resumeActivePrep();
         toast('Аудио: ' + clip(option.title, 60));
     }
 
@@ -3143,6 +3205,7 @@
         det.selected = next;
         det.audioTrack = null;
         det.voice = '';
+        abandonForeignPrep(next);
         renderWatchCard('q:' + label);
         resumeActivePrep();
     }
@@ -3155,6 +3218,7 @@
         det.lang = code;
         det.audioTrack = null;
         det.voice = '';
+        abandonForeignPrep(det.selected);
         renderWatchCard('l:' + code);
         resumeActivePrep();
     }
@@ -3184,6 +3248,7 @@
     function renderWatchCard(focusId) {
         var card = det.card;
         if (!card) return;
+        var prevFocusId = det.rows && det.rows[det.row] && det.rows[det.row][det.col] ? det.rows[det.row][det.col].id : '';
         var torrent = isTorrentCard(card);
         var sel = det.selected;
         var fav = $('lite-act-fav');
@@ -3294,7 +3359,9 @@
             lNodes.push({ node: audioNode, id: 'audio' });
             show($('lite-lang-row'));
         } else if (!torrent) {
-            lWrap.appendChild(pillNode('Аудио', false, true, iconNode('speaker', 18)));
+            var tgAudio = pillNode('Аудио', !!det.voice, false, iconNode('speaker', 18));
+            lWrap.appendChild(tgAudio);
+            lNodes.push({ node: tgAudio, id: 'audio' });
             show($('lite-lang-row'));
         } else {
             hide($('lite-lang-row'));
@@ -3311,7 +3378,11 @@
         if (pickers.episodes.length) rows.push(pickers.episodes);
         if (qNodes.length) rows.push(qNodes);
         if (lNodes.length) rows.push(lNodes);
+        var ovNode = renderOverviewCard();
+        if (ovNode) rows.push([{ node: ovNode, id: 'overview' }]);
         det.rows = rows;
+        /* 0.4.2: an async re-render never moves the focus: the logical id under the cursor is restored */
+        if (!focusId && prevFocusId) focusId = prevFocusId;
         if (focusId) {
             for (var r = 0; r < rows.length; r++) {
                 for (var c = 0; c < rows[r].length; c++) if (rows[r][c].id === focusId) { det.row = r; det.col = c; }
@@ -3322,6 +3393,89 @@
         applyDetailsFocus();
     }
 
+    /* ── 0.4.2: readable description card (plate, 3-line preview, focusable arrow, sheet shift) ── */
+    var OVERVIEW_PREVIEW_CHARS = 200;
+    var DETAILS_VIEW_H = 612;   /* 720 - sheet top 84 - bottom gap 24 */
+    var DETAILS_SCROLL_STEP = 280;
+
+    function renderOverviewCard() {
+        var card = $('lite-details-overview-card');
+        var toggle = $('lite-act-overview');
+        var text = det.info && det.info.overview ? String(det.info.overview) : '';
+        if (!card || !toggle) return null;
+        if (!text) { det.overviewCanToggle = false; hide(card); hide(toggle); return null; }
+        show(card);
+        var body = $('lite-details-overview');
+        /* the arrow is shown for a long text, a multi-line text (> 3 line breaks) or a REAL overflow of the 3-line preview */
+        var can = text.length > OVERVIEW_PREVIEW_CHARS || (text.match(/\n/g) || []).length > 3;
+        if (!can && !det.overviewExpanded) {
+            removeClass(body, 'is-expanded');
+            can = body.scrollHeight > body.clientHeight + 1;
+        }
+        det.overviewCanToggle = can || det.overviewExpanded;
+        if (det.overviewExpanded && det.overviewCanToggle) addClass(body, 'is-expanded'); else removeClass(body, 'is-expanded');
+        if (!det.overviewCanToggle) { hide(toggle); return null; }
+        show(toggle);
+        var expanded = det.overviewExpanded;
+        setIcon($('lite-overview-ico'), expanded ? 'chevron-up' : 'chevron-down', 18);
+        setText($('lite-overview-label'), expanded ? 'Свернуть' : 'Развернуть описание');
+        return toggle;
+    }
+
+    function detailsMaxScroll() {
+        var info = document.getElementById('lite-details-info');
+        var h = info ? info.offsetHeight : 0;
+        var m = h - DETAILS_VIEW_H;
+        return m > 0 ? m : 0;
+    }
+
+    function applyDetailsScroll() {
+        var sheet = document.getElementById('lite-details-sheet');
+        if (!sheet) return;
+        var max = detailsMaxScroll();
+        if (det.scrollY > max) det.scrollY = max;
+        if (det.scrollY < 0) det.scrollY = 0;
+        var v = 'translate3d(0, ' + (-det.scrollY) + 'px, 0)';
+        sheet.style.webkitTransform = v;
+        sheet.style.transform = v;
+    }
+
+    /* keeps the focused row inside the screen: the top rows always show the whole sheet, the description scrolls to its end */
+    function followDetailsFocus() {
+        var cur = det.rows && det.rows[det.row] && det.rows[det.row][det.col] ? det.rows[det.row][det.col].id : '';
+        if (cur === 'overview') {
+            var card = $('lite-details-overview-card');
+            var info = document.getElementById('lite-details-info');
+            var bottom = card ? card.offsetTop + card.offsetHeight : 0;
+            var need = bottom - DETAILS_VIEW_H + 16;
+            /* a block taller than the screen is read from its first line: its top stays in view, down pages on */
+            var top = card ? card.offsetTop - 24 : 0;
+            if (top < 0) top = 0;
+            if (need > top) need = top;
+            if (need > det.scrollY) det.scrollY = need;
+        } else if (cur === 'back' || cur === 'play' || cur === 'hd' || cur === 'fav' || cur === 'rebuild') {
+            det.scrollY = 0;
+        }
+        applyDetailsScroll();
+    }
+
+    /* ↓ / ↑ on an expanded description page through the text in big steps; returns true when the key was used */
+    function scrollOverview(dir) {
+        var cur = det.rows && det.rows[det.row] && det.rows[det.row][det.col] ? det.rows[det.row][det.col].id : '';
+        if (cur !== 'overview' || !det.overviewExpanded) return false;
+        var max = detailsMaxScroll();
+        if (dir > 0 && det.scrollY < max) { det.scrollY = Math.min(max, det.scrollY + DETAILS_SCROLL_STEP); applyDetailsScroll(); return true; }
+        if (dir < 0 && det.scrollY > 0) { det.scrollY = Math.max(0, det.scrollY - DETAILS_SCROLL_STEP); applyDetailsScroll(); return true; }
+        return false;
+    }
+
+    function toggleOverview() {
+        if (!det.overviewCanToggle) return;
+        det.overviewExpanded = !det.overviewExpanded;
+        if (!det.overviewExpanded) det.scrollY = 0;
+        renderWatchCard('overview');
+    }
+
     function applyDetailsFocus() {
         var all = det.rows;
         for (var r = 0; r < all.length; r++) {
@@ -3330,6 +3484,7 @@
                 else removeClass(all[r][c].node, 'is-focused');
             }
         }
+        if (state.mode === 'details') followDetailsFocus();
     }
 
     function renderDetails() {
@@ -3351,6 +3506,7 @@
         if (info.genres.length) meta.push(info.genres.slice(0, 3).join(' | '));
         setText($('lite-details-meta'), meta.join(' • '));
         setText($('lite-details-overview'), info.overview || '');
+        renderOverviewCard();
         var poster = $('lite-details-poster');
         var posterUrl = card.posterHd || card.poster || '';
         if (poster.getAttribute('src') !== posterUrl) poster.setAttribute('src', posterUrl);
@@ -3371,6 +3527,7 @@
         if (patch.rating) info.rating = patch.rating;
         if (patch.mime) det.card.mime = patch.mime;
         renderDetails();
+        if (patch.overview) renderWatchCard();
     }
 
     function torrentInfo(res) {
@@ -3417,6 +3574,11 @@
         det.episodes = [];
         det.epStart = -1;
         det.fileSize = 0;
+        det.catalogAudio = null;
+        det.overviewExpanded = false;
+        det.overviewCanToggle = false;
+        det.scrollY = 0;
+        applyDetailsScroll();
         det.row = 1;
         det.col = 0;
         renderDetails();
@@ -3445,6 +3607,11 @@
                 if (token !== det.token || !res) return;
                 if (res.tmdb_id && !det.tmdb) { det.tmdb = res.tmdb_id; det.tmdbKind = 'movie'; renderWatchCard(); }
                 det.fileSize = typeof res.file_size === 'number' ? res.file_size : 0;
+                api.movieAudio(card.play.id).then(function (tracks) {
+                    if (token !== det.token) return;
+                    det.catalogAudio = tracks && tracks.length ? tracks : [];
+                    renderWatchCard();
+                })['catch'](function () { if (token === det.token) det.catalogAudio = []; });
                 mergeInfo({ overview: res.overview || '', backdrop: tmdbSize(res.backdrop, 'w1280'), runtime: res.runtime || 0, genres: genreNamesOf(res.genres), mime: res.mime_type || '' });
                 det.sourceRes = frameOf(res.resolution_width, res.resolution_height);
                 if (IS_ORSAY && exceedsFullHd(det.sourceRes)) {
@@ -3555,6 +3722,8 @@
         if (!card) return;
         /* 0.4.0: a torrent that is not ready yet is prepared automatically (the button stays «Смотреть») */
         if (isTorrentCard(card) && torrentNeedsPreparation(det.selected)) {
+            var wantId = det.selected && det.selected.source_id ? det.selected.source_id : null;
+            if (det.prep.active && !det.prep.rebuild && det.prep.sourceId && det.prep.sourceId !== wantId) stopPrepPoll();
             if (!det.prep.active) startTorrentPreparation();
             else { if (!det.prep.rebuild) det.prep.autoplay = true; toast(PREP_HINT); }
             return;
@@ -3570,7 +3739,8 @@
         };
         copy.release = det.selected || null;
         /* 0.4.0: the voice / track chosen in «Аудио» goes to the player (applied on the first track list) */
-        copy.audioPref = isTorrentCard(card) && (det.audioTrack !== null || det.lang) ? { index: det.audioTrack, lang: det.lang && det.lang !== 'und' ? det.lang : '' } : null;
+        copy.audioPref = (isTorrentCard(card) && (det.audioTrack !== null || det.lang)) || (!isTorrentCard(card) && det.audioTrack !== null)
+            ? { index: det.audioTrack, lang: det.lang && det.lang !== 'und' ? det.lang : '' } : null;
         copy.sourceRes = isTorrentCard(card) ? '' : det.sourceRes;
         copy.hdAlt = isTorrentCard(card) ? null : det.hdAlt;
         openPlayer(copy);
@@ -3589,6 +3759,7 @@
         else if (id === 'fav') toggleFavorite();
         else if (id === 'rebuild') rebuildSelected();
         else if (id === 'audio') cycleAudio();
+        else if (id === 'overview') toggleOverview();
         else if (id === 'ep:prev') pageEpisodes(-1);
         else if (id === 'ep:next') pageEpisodes(1);
         else if (id.indexOf('s:') === 0) selectSeason(Number(id.slice(2)));
@@ -7856,9 +8027,11 @@
         } else if (action === 'right') {
             if (det.col < rows[det.row].length - 1) det.col += 1;
         } else if (action === 'up') {
+            if (scrollOverview(-1)) return true;
             if (det.row > 0) det.row -= 1;
             if (det.col >= rows[det.row].length) det.col = rows[det.row].length - 1;
         } else if (action === 'down') {
+            if (scrollOverview(1)) return true;
             if (det.row < rows.length - 1) det.row += 1;
             if (det.col >= rows[det.row].length) det.col = rows[det.row].length - 1;
         } else if (action === 'select') {
@@ -8107,6 +8280,9 @@
         var x = event.clientX;
         var y = event.clientY;
         if (x === pointer.x && y === pointer.y) return;
+        /* 0.4.2: a re-render under a resting cursor or a D-pad press must not steal the focus */
+        if (new Date().getTime() - pointer.keyAt < 700) { pointer.x = x; pointer.y = y; return; }
+        if (pointer.x >= 0 && Math.abs(x - pointer.x) < 4 && Math.abs(y - pointer.y) < 4) return;
         pointer.x = x;
         pointer.y = y;
         var node = interactiveOf(event.target || event.srcElement);

@@ -257,7 +257,7 @@ def _write_deb_stage(tmp_path):
     stage = tmp_path / 'stage'
     (stage / 'opt/player').mkdir(parents=True)
     (stage / 'opt/player/app').write_bytes(b'x')
-    mod.write_metadata(stage, '0.4.1', 'amd64', '2.36')
+    mod.write_metadata(stage, '0.4.2', 'amd64', '2.36')
     return stage
 
 

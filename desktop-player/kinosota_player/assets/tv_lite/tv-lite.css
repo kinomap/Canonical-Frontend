@@ -878,16 +878,45 @@ html, body {
     color: #94a3b8;
 }
 
-.lite-details-overview {
+.lite-details-sheet {
+    -webkit-transition: -webkit-transform 0.25s;
+    transition: transform 0.25s;
+}
+
+/* 0.4.2: the description sits on a calm plate (plain colours only: Orsay WebKit 537 has no backdrop-filter) */
+.lite-details-overview-card {
     margin-top: 16px;
-    font-size: 17px;
+    padding: 14px 18px;
+    background: rgba(8, 12, 20, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 14px;
+}
+
+.lite-details-overview {
+    font-size: 18px;
     line-height: 26px;
     max-height: 78px;
     overflow: hidden;
     display: -webkit-box;
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 3;
-    color: #cbd5e1;
+    color: #edf2f7;
+    white-space: pre-line;
+}
+
+.lite-details-overview.is-expanded {
+    max-height: none;
+    overflow: visible;
+    display: block;
+}
+
+.lite-overview-toggle {
+    margin: 10px 0 0 0;
+}
+
+.lite-overview-toggle .lite-ico-wrap {
+    margin-right: 8px;
+    vertical-align: middle;
 }
 
 /* ── Catalog filters ── */
@@ -1599,7 +1628,7 @@ body.lite-native-plane .lite-video {
     left: 0;
     width: 1280px;
     height: 720px;
-    z-index: 60;
+    z-index: 220;   /* 0.4.2: above .lite-details (100) and .lite-player (200), below .lite-auth (250) and the toast */
     background: rgba(0, 0, 0, 0.72);
 }
 
