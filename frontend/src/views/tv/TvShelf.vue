@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import type { TvCard } from './tvCards'
+import { cardLibraryKey, isCardSaved } from './tvLibraryFlags'
 
 defineProps<{ id: string; title: string; cards: TvCard[]; focusedIndex: number }>()
-const emit = defineEmits<{ (e: 'select', index: number): void }>()
+const emit = defineEmits<{ (e: 'select', index: number): void; (e: 'flag', index: number): void }>()
 </script>
 
 <template>
@@ -23,6 +24,18 @@ const emit = defineEmits<{ (e: 'select', index: number): void }>()
         <span class="tv-card-poster">
           <img v-if="card.poster" :src="card.poster" alt="" loading="lazy" />
           <span v-else class="tv-card-fallback">{{ card.title }}</span>
+          <span
+            v-if="cardLibraryKey(card)"
+            class="tv-card-flag"
+            :class="{ 'is-on': isCardSaved(card) }"
+            role="button"
+            data-testid="tv-card-flag"
+            :aria-pressed="isCardSaved(card)"
+            :aria-label="isCardSaved(card) ? 'Убрать из Кинотеки' : 'В Кинотеку'"
+            @click.stop="emit('flag', index)"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4.5L5 21V4a1 1 0 0 1 1-1z" /></svg>
+          </span>
         </span>
         <span class="tv-card-title">{{ card.title }}</span>
         <span class="tv-card-meta">
@@ -89,6 +102,32 @@ const emit = defineEmits<{ (e: 'select', index: number): void }>()
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+
+.tv-card-flag {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: clamp(26px, 2vw, 48px);
+  height: clamp(26px, 2vw, 48px);
+  border-radius: 8px;
+  background: rgba(7, 8, 11, 0.62);
+}
+
+.tv-card-flag svg {
+  width: 62%;
+  height: 62%;
+  fill: none;
+  stroke: #d1d5db;
+  stroke-width: 2;
+}
+
+.tv-card-flag.is-on svg {
+  fill: #ffc21a;
+  stroke: #f4d45e;
 }
 
 .tv-card-fallback {

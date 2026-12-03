@@ -6,6 +6,7 @@ export interface Genre {
 }
 
 export interface MovieSummary {
+  tmdb_id?: number | null
   id: string
   type?: 'movie' | 'series'
   title: string
@@ -119,6 +120,7 @@ export interface AuthTokenResponse {
 }
 
 export interface SeriesSummary {
+  tmdb_id?: number | null
   id: string
   title: string
   original_title: string

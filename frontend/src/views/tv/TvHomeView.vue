@@ -21,6 +21,7 @@ import { useTvMenu } from './useTvMenu'
 import { exitToLauncher } from './tvLauncher'
 import { movieCard, type TvCard } from './tvCards'
 import { genreItemCard } from './tvShowcases'
+import { ensureLibraryMembership, isYellowKey, toggleCardFlagWithNotice } from './tvLibraryFlags'
 import { tvDetailsLocation } from './tvPlayback'
 
 interface TvShelfModel { id: string; title: string; cards: TvCard[] }
@@ -109,7 +110,23 @@ function onBack(): boolean {
 
 const nav = useTvNavigation({ rows, menuSize: TV_MENU_ITEMS.length, memoryKey: 'home', onSelect, onBack, root, listen: false })
 
+function focusedCard(): TvCard | undefined {
+  const row = nav.currentRow.value
+  if (nav.area.value !== 'content' || !row) return undefined
+  const index = focusedIndexOf(row.id)
+  return shelves.value.find(shelf => shelf.id === row.id)?.cards[index]
+}
+
+function flagCard(card: TvCard | undefined) {
+  void toggleCardFlagWithNotice(card, showNotice, router)
+}
+
 function onKeydown(event: KeyboardEvent) {
+  if (!exitOpen.value && isYellowKey(event)) {
+    const card = focusedCard()
+    if (card) { event.preventDefault(); flagCard(card) }
+    return
+  }
   if (!exitOpen.value) { nav.onKeydown(event); return }
   const action = resolveTvKey(event)
   if (!action) return
@@ -149,6 +166,7 @@ async function loadShelves() {
     // keep the empty «Новинки» shelf: the screen shows the «unavailable» notice
   }
   shelvesLoading.value = false
+  void ensureLibraryMembership(shelves.value.flatMap(shelf => shelf.cards))
 }
 
 onMounted(() => {
@@ -192,6 +210,7 @@ onBeforeUnmount(() => {
         :cards="shelf.cards"
         :focused-index="focusedIndexOf(shelf.id)"
         @select="index => openContent(shelf.id, index)"
+        @flag="index => flagCard(shelf.cards[index])"
       />
 
       <p v-if="shelvesLoading" class="tv-status">Загружаем подборки…</p>

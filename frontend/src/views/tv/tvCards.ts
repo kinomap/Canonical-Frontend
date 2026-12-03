@@ -18,6 +18,9 @@ export interface TvCard {
   to: string
   /** What Enter / OK plays in the TV player (/tv/player). */
   play: TvPlayTarget
+  /** Kinoteka flag: library key is `${libraryKind}:${tmdbId}` (absent when the backend sent no tmdb_id). */
+  tmdbId?: number | null
+  libraryKind?: 'movie' | 'tv'
 }
 
 function rating(value: number | null | undefined): number | null {
@@ -33,6 +36,8 @@ export function movieCard(movie: MovieSummary): TvCard {
     poster: posterUrl(movie.poster) ?? null,
     to: contentPath('movie', movie.id, movie.title),
     play: { src: 'catalog', kind: 'movie', id: movie.id },
+    tmdbId: movie.tmdb_id ?? null,
+    libraryKind: 'movie',
   }
 }
 
@@ -45,6 +50,8 @@ export function seriesCard(series: SeriesSummary): TvCard {
     poster: posterUrl(series.poster_url) ?? null,
     to: contentPath('series', series.id, series.title),
     play: { src: 'catalog', kind: 'series', id: series.id },
+    tmdbId: series.tmdb_id ?? null,
+    libraryKind: 'tv',
   }
 }
 
@@ -59,5 +66,7 @@ export function torrentCard(item: TorrentItem): TvCard {
     overview: item.overview,
     to: torrentPath(item),
     play: { src: 'torrent', kind: item.kind, id: String(item.tmdb_id) },
+    tmdbId: item.tmdb_id,
+    libraryKind: item.kind,
   }
 }

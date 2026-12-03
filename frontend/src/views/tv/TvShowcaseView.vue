@@ -10,6 +10,7 @@ import { useTvNavigation, type TvRow, type TvSelectTarget } from '@/composables/
 import type { TorrentKind } from '@/api/torrents'
 import TvSideMenu from './TvSideMenu.vue'
 import TvShelf from './TvShelf.vue'
+import { ensureLibraryMembership, isYellowKey, toggleCardFlagWithNotice } from './tvLibraryFlags'
 import TvShowcaseHero from './TvShowcaseHero.vue'
 import { TV_MENU_ITEMS } from './tvMenu'
 import { useTvMenu } from './useTvMenu'
@@ -136,7 +137,22 @@ async function load() {
       .catch(() => { /* a failed shelf is hidden, the rest of the showcase keeps working */ })),
   ]
   await Promise.all(tasks)
-  if (!ctrl.signal.aborted) loading.value = false
+  if (!ctrl.signal.aborted) {
+    loading.value = false
+    void ensureLibraryMembership([...heroCards.value, ...shelves.value.flatMap(shelf => shelf.cards)])
+  }
+}
+
+function flagCard(card: TvCard | undefined) {
+  void toggleCardFlagWithNotice(card, showNotice, router)
+}
+
+function onYellowKey(event: KeyboardEvent) {
+  if (!isYellowKey(event) || nav.area.value !== 'content' || !nav.currentRow.value) return
+  const rowId = nav.currentRow.value.id
+  if (rowId === 'hero') return
+  const card = shelves.value.find(shelf => shelf.id === rowId)?.cards[focusedIndexOf(rowId)]
+  if (card) { event.preventDefault(); flagCard(card) }
 }
 
 watch(() => route.fullPath, (path, old) => { if (old !== undefined && route.meta.showcase) void load() })
@@ -145,10 +161,12 @@ onMounted(() => {
   document.documentElement.classList.add('tv-mode')
   void load()
   startRotation()
+  window.addEventListener('keydown', onYellowKey)
 })
 
 onBeforeUnmount(() => {
   controller?.abort()
+  window.removeEventListener('keydown', onYellowKey)
   clearInterval(rotateTimer)
   clearTimeout(noticeTimer)
   document.documentElement.classList.remove('tv-mode')
@@ -179,6 +197,7 @@ defineExpose({ load })
         :cards="shelf.cards"
         :focused-index="focusedIndexOf(shelf.id)"
         @select="index => openCard(shelf.cards[index])"
+        @flag="index => flagCard(shelf.cards[index])"
       />
 
       <p v-if="loading && !visibleShelves.length" class="tv-status">Загружаем подборки…</p>
