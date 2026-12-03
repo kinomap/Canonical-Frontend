@@ -141,7 +141,7 @@ async function flagCard(card: TvCard | undefined) {
   await toggleCardFlagWithNotice(card, showNotice, router)
   if (wasSaved && !isCardSaved(card)) {
     cards.value = cards.value.filter(item => item.key !== card.key)
-    if (counts.value && card.libraryKind) counts.value = { ...counts.value, [card.libraryKind]: Math.max(0, counts.value[card.libraryKind] - 1) }
+    if (counts.value && card.libraryKind) counts.value = { ...counts.value, [card.libraryKind]: Math.max(0, (counts.value[card.libraryKind as keyof LibraryCounts] ?? 0) - 1) }
   }
 }
 

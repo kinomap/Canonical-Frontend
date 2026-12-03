@@ -18,9 +18,15 @@ export interface TvCard {
   to: string
   /** What Enter / OK plays in the TV player (/tv/player). */
   play: TvPlayTarget
-  /** Kinoteka flag: library key is `${libraryKind}:${tmdbId}` (absent when the backend sent no tmdb_id). */
+  /**
+   * Kinoteka flag. Torrent titles: key `${libraryKind}:${tmdbId}` in the TMDB Kinoteka.
+   * Telegram-catalogue titles (`librarySource: 'catalog'`): key `catalog:${libraryKind}:${catalogId}` in the
+   * isolated catalogue Kinoteka (works without any tmdb_id). The two never mix.
+   */
   tmdbId?: number | null
-  libraryKind?: 'movie' | 'tv'
+  libraryKind?: 'movie' | 'tv' | 'series'
+  librarySource?: 'catalog' | 'torrent'
+  catalogId?: string
 }
 
 function rating(value: number | null | undefined): number | null {
@@ -38,6 +44,8 @@ export function movieCard(movie: MovieSummary): TvCard {
     play: { src: 'catalog', kind: 'movie', id: movie.id },
     tmdbId: movie.tmdb_id ?? null,
     libraryKind: 'movie',
+    librarySource: 'catalog',
+    catalogId: String(movie.id),
   }
 }
 
@@ -51,7 +59,9 @@ export function seriesCard(series: SeriesSummary): TvCard {
     to: contentPath('series', series.id, series.title),
     play: { src: 'catalog', kind: 'series', id: series.id },
     tmdbId: series.tmdb_id ?? null,
-    libraryKind: 'tv',
+    libraryKind: 'series',
+    librarySource: 'catalog',
+    catalogId: String(series.id),
   }
 }
 
@@ -68,5 +78,6 @@ export function torrentCard(item: TorrentItem): TvCard {
     play: { src: 'torrent', kind: item.kind, id: String(item.tmdb_id) },
     tmdbId: item.tmdb_id,
     libraryKind: item.kind,
+    librarySource: 'torrent',
   }
 }

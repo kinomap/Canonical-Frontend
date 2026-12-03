@@ -26,8 +26,13 @@ export function resetLibraryFlags() {
   known.clear()
 }
 
-export function cardLibraryKey(card: Pick<TvCard, 'tmdbId' | 'libraryKind'> | null | undefined): string | null {
-  return card && card.tmdbId && card.libraryKind ? `${card.libraryKind}:${card.tmdbId}` : null
+export const CATALOG_KEY_PREFIX = 'catalog:'
+
+/** Torrent: `movie:603`; catalogue: `catalog:movie:<uuid>` / `catalog:series:<uuid>` (caches never collide). */
+export function cardLibraryKey(card: Pick<TvCard, 'tmdbId' | 'libraryKind' | 'librarySource' | 'catalogId'> | null | undefined): string | null {
+  if (!card || !card.libraryKind) return null
+  if (card.librarySource === 'catalog') return card.catalogId ? `${CATALOG_KEY_PREFIX}${card.libraryKind}:${card.catalogId}` : null
+  return card.tmdbId ? `${card.libraryKind}:${card.tmdbId}` : null
 }
 
 export function isCardSaved(card: TvCard | null | undefined): boolean {
@@ -42,18 +47,22 @@ export function setLibraryKeySaved(key: string, value: boolean) {
   else saved.delete(key)
 }
 
-/** One batched membership read for every not-yet-known card (guests make no request). */
+/** One batched membership read for every not-yet-known card (guests make no request); one call per source. */
 export async function ensureLibraryMembership(cards: TvCard[]): Promise<void> {
   if (!syncAuth()) return
   const keys = [...new Set(cards.map(cardLibraryKey).filter((key): key is string => !!key && !known.has(key)))]
   for (const key of keys) known.add(key)
-  for (let i = 0; i < keys.length; i += CHUNK) {
-    const chunk = keys.slice(i, i + CHUNK)
-    try {
-      const result = await libraryApi.membership(chunk)
-      for (const key of result.saved ?? []) saved.add(key)
-    } catch {
-      for (const key of chunk) known.delete(key)
+  for (const source of ['torrent', 'catalog'] as const) {
+    const mine = keys.filter(key => key.startsWith(CATALOG_KEY_PREFIX) === (source === 'catalog'))
+    for (let i = 0; i < mine.length; i += CHUNK) {
+      const chunk = mine.slice(i, i + CHUNK)
+      try {
+        const wire = source === 'catalog' ? chunk.map(key => key.slice(CATALOG_KEY_PREFIX.length)) : chunk
+        const result = await libraryApi.membership(wire, source)
+        for (const key of result.saved ?? []) saved.add(source === 'catalog' ? CATALOG_KEY_PREFIX + key : key)
+      } catch {
+        for (const key of chunk) known.delete(key)
+      }
     }
   }
 }
@@ -62,12 +71,15 @@ export type FlagResult = 'guest' | 'added' | 'removed' | 'error' | 'none'
 
 export async function toggleCardFlag(card: TvCard | null | undefined): Promise<FlagResult> {
   const key = cardLibraryKey(card)
-  if (!card || !key || !card.libraryKind || !card.tmdbId) return 'none'
+  const target = card?.librarySource === 'catalog' ? card.catalogId : card?.tmdbId
+  if (!card || !key || !card.libraryKind || !target) return 'none'
   if (!syncAuth()) return 'guest'
   const next = !saved.has(key)
   setLibraryKeySaved(key, next)
   try {
-    const result = await libraryApi.set(card.libraryKind, card.tmdbId, next)
+    const result = card.librarySource === 'catalog'
+      ? await libraryApi.set(card.libraryKind as 'movie' | 'series', target, next, 'catalog')
+      : await libraryApi.set(card.libraryKind as 'movie' | 'tv', target, next)
     setLibraryKeySaved(key, result.saved)
     return result.saved ? 'added' : 'removed'
   } catch {
