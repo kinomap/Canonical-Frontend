@@ -1,19 +1,19 @@
 <script setup lang="ts">
 /**
- * TV genres screen (/tv/genres): tabs «Жанры каталога KINOSOTA» | «Жанры Торрентов» over a cinema grid of large
- * genre cards. Free D-pad movement (the column is kept between grid rows), neon glow on the focused card,
+ * TV genres screen (/tv/genres): a cinema grid of large genre cards of the ACTIVE portal mode only
+ * («Главная» = Telegram catalogue genres, «Торренты» = torrent genres); there is no tab to cross into the other mode. Free D-pad movement (the column is kept between grid rows), neon glow on the focused card,
  * OK opens the genre showcase. Data: apiClient.listGenres() / torrentsApi.genres(kind).
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { apiClient } from '@/api/client'
 import { torrentsApi } from '@/api/torrents'
 import { resolveTvKey, useTvNavigation, type TvRow, type TvSelectTarget } from '@/composables/useTvNavigation'
 import TvSideMenu from './TvSideMenu.vue'
 import TvIcon from './TvIcon.vue'
-import type { TvIconName } from './tvIcons'
 import { TV_MENU_ITEMS } from './tvMenu'
 import { useTvMenu } from './useTvMenu'
+import { portalMode, syncPortalMode } from './tvPortalMode'
 import { catalogGenreCards, torrentGenreCards, tvGenreLocation, type TvGenreCard, type TvGenreSource } from './tvGenres'
 
 const GENRE_COLUMNS = 5
@@ -22,12 +22,9 @@ const route = useRoute()
 const router = useRouter()
 const root = ref<HTMLElement | null>(null)
 
-const TABS: { id: TvGenreSource; label: string; icon: TvIconName }[] = [
-  { id: 'catalog', label: 'Жанры каталога KINOSOTA', icon: 'movies' },
-  { id: 'torrents', label: 'Жанры Торрентов', icon: 'torrents' },
-]
-
-const source = ref<TvGenreSource>(route.query.source === 'torrents' ? 'torrents' : 'catalog')
+// ?source (deep link) may set the mode; otherwise the remembered mode decides. Never both sources on one screen.
+syncPortalMode(route.path, route.query)
+const source = computed<TvGenreSource>(() => (portalMode.value === 'torrents' ? 'torrents' : 'catalog'))
 const cards = ref<TvGenreCard[]>([])
 const status = ref<'loading' | 'ready' | 'error'>('loading')
 
@@ -38,7 +35,6 @@ const gridRows = computed(() => {
 })
 
 const rows = computed<TvRow[]>(() => [
-  { id: 'tabs', size: TABS.length },
   ...(status.value === 'error' ? [{ id: 'retry', size: 1 }] : []),
   ...gridRows.value.map((row, index) => ({ id: `g${index}`, size: row.length })),
 ])
@@ -80,13 +76,6 @@ async function load() {
   }
 }
 
-function setSource(next: TvGenreSource) {
-  if (next === source.value) return
-  source.value = next
-  void router.replace({ path: '/tv/genres', query: { source: next } })
-  void load()
-}
-
 function cardAt(rowId: string, index: number): TvGenreCard | undefined {
   if (!rowId.startsWith('g')) return undefined
   return gridRows.value[Number(rowId.slice(1))]?.[index]
@@ -94,7 +83,6 @@ function cardAt(rowId: string, index: number): TvGenreCard | undefined {
 
 function onSelect(target: TvSelectTarget) {
   if (target.area === 'menu') { menu.open(target.index); return }
-  if (target.rowId === 'tabs') { setSource(TABS[target.index]?.id ?? 'catalog'); return }
   if (target.rowId === 'retry') { void load(); return }
   const card = cardAt(target.rowId, target.index)
   if (card) void router.push(tvGenreLocation(card))
@@ -107,7 +95,8 @@ function leave() {
 }
 
 function onBack(): boolean {
-  if (nav.currentRow.value?.id !== 'tabs') { nav.focusRow('tabs', TABS.findIndex(tab => tab.id === source.value)); return true }
+  const first = rows.value.find(item => item.size > 0)
+  if (first && nav.currentRow.value?.id !== first.id) { nav.focusRow(first.id, 0); return true }
   leave()
   return true
 }
@@ -129,21 +118,12 @@ function onKeydown(event: KeyboardEvent) {
     const next = list[index + (action === 'down' ? 1 : -1)]
     event.preventDefault()
     if (!next) return
-    if (next.id === 'tabs') nav.focusRow('tabs', TABS.findIndex(tab => tab.id === source.value))
-    else if (row.id === 'tabs' || next.id === 'retry') nav.focusRow(next.id, 0)
+    if (row.id === 'retry' || next.id === 'retry') nav.focusRow(next.id, 0)
     else nav.focusRow(next.id, Math.min(focusedCol(), next.size - 1))
     return
   }
   nav.onKeydown(event)
 }
-
-/** Moving along the tabs switches the genre source. */
-watch(() => nav.focusKey.value, (key) => {
-  if (key?.startsWith('tabs:')) {
-    const tab = TABS[Number(key.slice(5))]
-    if (tab) setSource(tab.id)
-  }
-})
 
 const menuFocusedIndex = computed(() => (nav.area.value === 'menu' ? nav.menuIndex.value : -1))
 
@@ -155,7 +135,6 @@ function onMenuClick(index: number) {
 onMounted(() => {
   document.documentElement.classList.add('tv-mode')
   window.addEventListener('keydown', onKeydown)
-  nav.focusRow('tabs', TABS.findIndex(tab => tab.id === source.value))
   void load()
 })
 
@@ -174,24 +153,7 @@ defineExpose({ load })
 
     <div class="tv-content">
       <header class="tv-genres-head">
-        <h1>Жанры</h1>
-        <div class="tv-genres-tabs" role="tablist">
-          <button
-            v-for="(tab, index) in TABS"
-            :key="tab.id"
-            type="button"
-            role="tab"
-            class="tv-genres-tab"
-            :aria-selected="source === tab.id"
-            :class="{ active: source === tab.id, 'tv-focused': nav.isFocused('tabs', index) }"
-            :data-tv-key="`tabs:${index}`"
-            :data-testid="`tv-genres-tab-${tab.id}`"
-            @click="setSource(tab.id)"
-          >
-            <TvIcon :name="tab.icon" size="1.2em" />
-            <span>{{ tab.label }}</span>
-          </button>
-        </div>
+        <h1 data-testid="tv-genres-heading">Жанры · {{ source === 'torrents' ? 'Торренты' : 'Каталог Telegram' }}</h1>
       </header>
 
       <p v-if="status === 'loading'" class="tv-status" data-testid="tv-genres-loading">Загружаем жанры…</p>
@@ -247,8 +209,8 @@ defineExpose({ load })
 }
 
 .tv-content {
-  margin-left: 96px;
-  padding: 5vh 4vw 8vh;
+  margin-left: var(--tv-rail, 96px);
+  padding: 5vh var(--tv-gutter, 4vw) 8vh;
 }
 
 .tv-genres-head h1 {

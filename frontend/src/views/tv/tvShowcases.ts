@@ -65,7 +65,7 @@ export function genreItemCard(item: MovieSummary & { type?: 'movie' | 'series' }
     to: contentPath('series', item.id, item.title),
     play: { src: 'catalog', kind: 'series', id: item.id },
     tmdbId: item.tmdb_id ?? null,
-    libraryKind: 'tv',
+    libraryKind: 'series',
   }
 }
 

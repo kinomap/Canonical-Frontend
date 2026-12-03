@@ -81,7 +81,7 @@ const picture = computed(() => card.value?.backdrop || card.value?.poster || '')
 .tv-sc-hero-copy {
   position: relative;
   max-width: 52vw;
-  padding: 6vh 4vw 4vh;
+  padding: 6vh var(--tv-gutter, 4vw) 4vh;
 }
 
 .tv-sc-hero-kicker {

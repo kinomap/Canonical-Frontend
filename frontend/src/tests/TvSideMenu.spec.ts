@@ -3,52 +3,47 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { createRouter, createMemoryHistory, type Router } from 'vue-router'
 import { defineComponent, h, ref } from 'vue'
 import TvSideMenu from '@/views/tv/TvSideMenu.vue'
-import { TV_MENU_ITEMS, TV_MENU_SECTIONS, tvMenuIdForRoute, tvMenuIndex } from '@/views/tv/tvMenu'
-import { useTvMenu, TV_SEARCH_NOTICE } from '@/views/tv/useTvMenu'
+import { TV_MENU_ITEMS, TV_MENU_SECTIONS, tvMenuIdForRoute, tvMenuIndex, tvMenuModeTitle, tvMenuTarget } from '@/views/tv/tvMenu'
+import { setPortalMode } from '@/views/tv/tvPortalMode'
+import { useTvMenu } from '@/views/tv/useTvMenu'
 import { TV_EXIT_FALLBACK_MS, TV_LAUNCHER_URL, resetTvLauncherForTests, tvLauncher } from '@/views/tv/tvLauncher'
 import { TV_ICONS, containsEmoji } from '@/views/tv/tvIcons'
 
-describe('TV left menu: sections and routes', () => {
-  it('splits the menu into online catalogue, torrent hub, mine & profile and system', () => {
-    expect(TV_MENU_SECTIONS.map(s => s.title).filter(Boolean)).toEqual([
-      'Каталог онлайн (Telegram)', 'Торрент хаб (4K & релизы)', 'Моё и профиль', 'Система',
-    ])
-    expect(TV_MENU_ITEMS.map(item => [item.section, item.label, item.to ?? null])).toEqual([
-      ['top', 'Поиск', null],
-      ['catalog', 'Главная', '/tv'],
-      ['catalog', 'Фильмы онлайн', '/tv/movies'],
-      ['catalog', 'Сериалы онлайн', '/tv/series'],
-      ['catalog', 'Жанры каталога', '/tv/genres?source=catalog'],
-      ['torrents', 'Торренты: Главная', '/tv/torrents'],
-      ['torrents', 'Торрент-фильмы', '/tv/torrents/movies'],
-      ['torrents', 'Торрент-сериалы', '/tv/torrents/series'],
-      ['torrents', 'Торрент-жанры', '/tv/genres?source=torrents'],
-      ['mine', 'Кинотека (История / Закладки)', '/tv/library'],
-      ['mine', 'Профиль', '/tv/auth'],
-      ['system', 'Выход в Launcher', null],
+describe('TV left menu: sections, portal mode and routes', () => {
+  it('splits the menu into search, sections (Главная / Торренты), the mode block, mine & profile and system', () => {
+    expect(TV_MENU_SECTIONS.map(s => s.id)).toEqual(['top', 'portals', 'browse', 'mine', 'system'])
+    expect(TV_MENU_ITEMS.map(item => [item.section, item.id])).toEqual([
+      ['top', 'search'], ['portals', 'home'], ['portals', 'torrents'],
+      ['browse', 'movies'], ['browse', 'series'], ['browse', 'genres'],
+      ['mine', 'library'], ['mine', 'profile'], ['system', 'exit'],
     ])
     expect(TV_MENU_ITEMS.at(-1)?.id).toBe('exit')
   })
 
-  it('uses vector icons of the TV set, never emoji', () => {
-    for (const item of TV_MENU_ITEMS) {
-      expect(Object.keys(TV_ICONS)).toContain(item.icon)
-      expect(containsEmoji(item.icon + item.label)).toBe(false)
-    }
+  it('every entry resolves INSIDE the active mode and never leaks into the other one', () => {
+    const tg = { movies: '/tv/movies', series: '/tv/series', genres: '/tv/genres?source=catalog', library: '/tv/library?source=catalog', search: '/tv/search?source=catalog' }
+    const torrents = { movies: '/tv/torrents/movies', series: '/tv/torrents/series', genres: '/tv/genres?source=torrents', library: '/tv/library?source=torrents', search: '/tv/search?source=torrents' }
+    for (const [id, to] of Object.entries(tg)) expect(tvMenuTarget(id as never, 'tg')).toBe(to)
+    for (const [id, to] of Object.entries(torrents)) expect(tvMenuTarget(id as never, 'torrents')).toBe(to)
+    expect(tvMenuTarget('home', 'torrents')).toBe('/tv')
+    expect(tvMenuTarget('torrents', 'tg')).toBe('/tv/torrents')
+    expect(tvMenuTarget('exit', 'tg')).toBeNull()
+    expect(tvMenuModeTitle('tg')).toBe('Telegram каталог')
+    expect(tvMenuModeTitle('torrents')).toBe('Торренты')
   })
 
-  it('marks the active entry for every TV route', () => {
+  it('highlights the entry of the current route', () => {
     expect(tvMenuIdForRoute('/tv')).toBe('home')
     expect(tvMenuIdForRoute('/tv/movies')).toBe('movies')
+    expect(tvMenuIdForRoute('/tv/torrents/movies')).toBe('movies')
     expect(tvMenuIdForRoute('/tv/series')).toBe('series')
+    expect(tvMenuIdForRoute('/tv/torrents/series')).toBe('series')
     expect(tvMenuIdForRoute('/tv/genres', { source: 'catalog' })).toBe('genres')
-    expect(tvMenuIdForRoute('/tv/genres', { source: 'torrents' })).toBe('torrent-genres')
-    expect(tvMenuIdForRoute('/tv/genres/catalog/drama')).toBe('genres')
-    expect(tvMenuIdForRoute('/tv/genres/torrents/18')).toBe('torrent-genres')
+    expect(tvMenuIdForRoute('/tv/genres', { source: 'torrents' })).toBe('genres')
+    expect(tvMenuIdForRoute('/tv/genres/torrents/18')).toBe('genres')
     expect(tvMenuIdForRoute('/tv/torrents')).toBe('torrents')
-    expect(tvMenuIdForRoute('/tv/torrents/movies')).toBe('torrent-movies')
-    expect(tvMenuIdForRoute('/tv/torrents/series')).toBe('torrent-series')
     expect(tvMenuIdForRoute('/tv/library')).toBe('library')
+    expect(tvMenuIdForRoute('/tv/search')).toBe('search')
     expect(tvMenuIdForRoute('/tv/auth')).toBe('profile')
     expect(tvMenuIdForRoute('/tv/details')).toBeNull()
   })
@@ -62,14 +57,14 @@ describe('TvSideMenu.vue', () => {
     expect(wrapper.get('[data-testid="tv-menu"]').classes()).not.toContain('open')
     await wrapper.setProps({ open: true })
     expect(wrapper.get('[data-testid="tv-menu"]').classes()).toContain('open')
-    expect(wrapper.findAll('.tv-menu-heading').map(el => el.text())).toEqual(TV_MENU_SECTIONS.map(s => s.title).filter(Boolean))
+    expect(wrapper.findAll('.tv-menu-heading').map(el => el.text())).toEqual(['Разделы', 'Telegram каталог', 'Моё и профиль', 'Система'])
     expect(wrapper.text()).toContain('KINOSOTA')
     expect(wrapper.find('[data-testid="tv-menu-mascot"] img').attributes('src')).toBe('/cinema/v3/mascot-80.webp')
     expect(wrapper.find('.tv-menu-logo').text()).toBe('')
   })
 
   it('gives every entry a remote key; headings never take the focus', () => {
-    const wrapper = mount(TvSideMenu, { props: { open: true, focusedIndex: 3, activeIndex: 1 } })
+    const wrapper = mount(TvSideMenu, { props: { open: true, focusedIndex: tvMenuIndex('series'), activeIndex: tvMenuIndex('home') } })
     const keys = wrapper.findAll('[data-tv-key]').map(el => el.attributes('data-tv-key'))
     expect(keys).toEqual(TV_MENU_ITEMS.map((_, i) => `menu:${i}`))
     expect(wrapper.findAll('.tv-menu-heading').every(el => !el.attributes('data-tv-key'))).toBe(true)
@@ -90,8 +85,8 @@ describe('TvSideMenu.vue', () => {
 
   it('emits the index of the clicked entry', async () => {
     const wrapper = mount(TvSideMenu, { props: { open: true, focusedIndex: -1, activeIndex: -1 } })
-    await wrapper.get('[data-testid="tv-menu-torrent-genres"]').trigger('click')
-    expect(wrapper.emitted('select')).toEqual([[tvMenuIndex('torrent-genres')]])
+    await wrapper.get('[data-testid="tv-menu-genres"]').trigger('click')
+    expect(wrapper.emitted('select')).toEqual([[tvMenuIndex('genres')]])
   })
 })
 
@@ -117,19 +112,34 @@ describe('useTvMenu: menu entries on the remote', () => {
 
   afterEach(() => { vi.restoreAllMocks() })
 
-  it.each(TV_MENU_ITEMS.filter(item => item.to && item.id !== 'home').map(item => [item.id, item.to!]))('%s opens %s', async (id, to) => {
+  it.each([
+    ['tg', 'movies', '/tv/movies'], ['tg', 'series', '/tv/series'], ['tg', 'genres', '/tv/genres?source=catalog'],
+    ['tg', 'library', '/tv/library?source=catalog'], ['tg', 'search', '/tv/search?source=catalog'],
+    ['torrents', 'movies', '/tv/torrents/movies'], ['torrents', 'series', '/tv/torrents/series'], ['torrents', 'genres', '/tv/genres?source=torrents'],
+    ['torrents', 'library', '/tv/library?source=torrents'], ['torrents', 'search', '/tv/search?source=torrents'],
+  ] as const)('in the %s mode «%s» opens %s and keeps the mode', async (mode, id, to) => {
+    setPortalMode(mode)
+    await router.push(mode === 'torrents' ? '/tv/torrents' : '/tv')
     const wrapper = mount(Harness, { global: { plugins: [router] } })
-    ;(wrapper.vm as unknown as { open: (i: number) => boolean }).open(tvMenuIndex(id as never))
+    ;(wrapper.vm as unknown as { open: (i: number) => boolean }).open(tvMenuIndex(id))
     await flushPromises()
     expect(router.currentRoute.value.fullPath).toBe(to)
   })
 
-  it('«Поиск» shows a notice and stays on the screen', async () => {
+  it('«Главная» switches to Telegram and «Торренты» to torrents', async () => {
+    setPortalMode('tg')
     const wrapper = mount(Harness, { global: { plugins: [router] } })
-    const opened = (wrapper.vm as unknown as { open: (i: number) => boolean }).open(tvMenuIndex('search'))
-    expect(opened).toBe(false)
-    expect(notice).toBe(TV_SEARCH_NOTICE)
-    expect(router.currentRoute.value.fullPath).toBe('/tv')
+    ;(wrapper.vm as unknown as { open: (i: number) => boolean }).open(tvMenuIndex('torrents'))
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/tv/torrents')
+    ;(wrapper.vm as unknown as { open: (i: number) => boolean }).open(tvMenuIndex('series'))
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/tv/torrents/series')
+    ;(wrapper.vm as unknown as { open: (i: number) => boolean }).open(tvMenuIndex('home'))
+    await flushPromises()
+    ;(wrapper.vm as unknown as { open: (i: number) => boolean }).open(tvMenuIndex('series'))
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/tv/series')
   })
 
   it('«Выход в Launcher» leaves to the KINOSOTA launcher at once', () => {

@@ -21,7 +21,7 @@ function press(key: string) {
 let router: Router
 let wrapper: VueWrapper | undefined
 
-async function mountAt(path = '/tv/library') {
+async function mountAt(path = '/tv/library?source=torrents') {
   await router.push(path)
   wrapper = mount(TvLibraryView, { global: { plugins: [router] }, attachTo: document.body })
   await flushPromises()
@@ -43,7 +43,7 @@ describe('TvLibraryView.vue (/tv/library)', () => {
 
   it('loads the list with the default sort and shows real counts on the filters', async () => {
     await mountAt()
-    expect(h.list).toHaveBeenCalledWith(1, undefined, 'added')
+    expect(h.list).toHaveBeenCalledWith(1, undefined, 'added', 'torrent')
     expect(wrapper!.findAll('[data-testid="tv-lib-kind"]').map(el => el.text())).toEqual(['Все3', 'Фильмы2', 'Сериалы1'])
     expect(wrapper!.findAll('.tv-lib-card')).toHaveLength(3)
     expect(wrapper!.findAll('[data-testid="tv-lib-sort"]').map(el => el.text())).toEqual(['Сначала новые', 'По рейтингу', 'По названию'])
@@ -52,24 +52,24 @@ describe('TvLibraryView.vue (/tv/library)', () => {
   it('the type filter and the sort are applied by the server and kept in the URL', async () => {
     await mountAt()
     await wrapper!.findAll('[data-testid="tv-lib-kind"]')[2].trigger('click'); await flushPromises()
-    expect(h.list).toHaveBeenLastCalledWith(1, 'tv', 'added')
-    expect(router.currentRoute.value.query).toEqual({ kind: 'tv' })
+    expect(h.list).toHaveBeenLastCalledWith(1, 'tv', 'added', 'torrent')
+    expect(router.currentRoute.value.query).toEqual({ source: 'torrents', kind: 'tv' })
     await wrapper!.findAll('[data-testid="tv-lib-sort"]')[1].trigger('click'); await flushPromises()
-    expect(h.list).toHaveBeenLastCalledWith(1, 'tv', 'rating')
-    expect(router.currentRoute.value.query).toEqual({ kind: 'tv', sort: 'rating' })
+    expect(h.list).toHaveBeenLastCalledWith(1, 'tv', 'rating', 'torrent')
+    expect(router.currentRoute.value.query).toEqual({ source: 'torrents', kind: 'tv', sort: 'rating' })
     await wrapper!.findAll('[data-testid="tv-lib-sort"]')[2].trigger('click'); await flushPromises()
-    expect(h.list).toHaveBeenLastCalledWith(1, 'tv', 'title')
+    expect(h.list).toHaveBeenLastCalledWith(1, 'tv', 'title', 'torrent')
     await wrapper!.findAll('[data-testid="tv-lib-kind"]')[0].trigger('click'); await flushPromises()
-    expect(h.list).toHaveBeenLastCalledWith(1, undefined, 'title')
+    expect(h.list).toHaveBeenLastCalledWith(1, undefined, 'title', 'torrent')
   })
 
   it('drives the filters and the sort from the remote, then opens the title card with Enter', async () => {
     await mountAt()
     expect(focused()).toEqual(['kinds:0'])
     press('ArrowRight'); press('Enter'); await flushPromises()
-    expect(h.list).toHaveBeenLastCalledWith(1, 'movie', 'added')
+    expect(h.list).toHaveBeenLastCalledWith(1, 'movie', 'added', 'torrent')
     press('ArrowDown'); press('ArrowRight'); press('Enter'); await flushPromises()
-    expect(h.list).toHaveBeenLastCalledWith(1, 'movie', 'rating')
+    expect(h.list).toHaveBeenLastCalledWith(1, 'movie', 'rating', 'torrent')
     press('ArrowDown'); await nextTick()
     expect(focused()[0]).toMatch(/^g0:/)
     press('Enter'); await flushPromises()
@@ -101,10 +101,10 @@ describe('TvLibraryView.vue (/tv/library)', () => {
   it('an empty Kinoteka names the type and offers the catalogue', async () => {
     h.list.mockResolvedValue(page([], { movie: 3, tv: 0 }))
     await mountAt('/tv/library?kind=tv')
-    expect(h.list).toHaveBeenCalledWith(1, 'tv', 'added')
+    expect(h.list).toHaveBeenCalledWith(1, 'tv', 'added', 'torrent')
     expect(wrapper!.get('[data-testid="tv-lib-empty"]').text()).toContain('Сериалов в Кинотеке пока нет')
     await wrapper!.get('[data-testid="tv-lib-action"]').trigger('click'); await flushPromises()
-    expect(router.currentRoute.value.path).toBe('/tv/movies')
+    expect(router.currentRoute.value.path).toBe('/tv/torrents/movies')
   })
 
   it('a guest sees the sign-in screen without any request', async () => {
@@ -135,5 +135,41 @@ describe('TvLibraryView.vue (/tv/library)', () => {
     await mountAt()
     expect(h.list).toHaveBeenCalledTimes(2)
     expect(wrapper!.findAll('.tv-lib-card')).toHaveLength(1)
+  })
+})
+
+
+describe('TvLibraryView.vue in the Telegram mode (source=catalog)', () => {
+  const cat = (id: string, type: 'movie' | 'series', title: string) => ({ id, type, title, original_title: '', year: 2021, poster: null, poster_url: null, rating: 7, tmdb_id: null })
+  beforeEach(async () => {
+    sessionStorage.clear()
+    Element.prototype.scrollIntoView = vi.fn()
+    h.authed.value = true
+    h.list.mockReset().mockResolvedValue({ items: [cat('u1', 'movie', 'TG фильм'), cat('u2', 'series', 'TG сериал')], page: 1, total: 2, total_pages: 1, counts: { movie: 1, series: 1 } })
+    router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/tv/library', component: TvLibraryView }, { path: '/:any(.*)*', component: { render: () => null } }] })
+  })
+  afterEach(() => { wrapper?.unmount(); wrapper = undefined })
+
+  it('reads the catalogue Kinoteka, counts.series and opens TG cards (never torrent ones)', async () => {
+    await mountAt('/tv/library?source=catalog')
+    expect(h.list).toHaveBeenCalledWith(1, undefined, 'added', 'catalog')
+    expect(wrapper!.get('[data-testid="tv-lib-heading"]').text()).toContain('Telegram')
+    expect(wrapper!.findAll('[data-testid="tv-lib-kind"]').map(el => el.text())).toEqual(['Все' + '2', 'Фильмы1', 'Сериалы1'])
+    await wrapper!.findAll('.tv-lib-card')[1].trigger('click'); await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/tv/details')
+    expect(router.currentRoute.value.query).toEqual({ src: 'catalog', kind: 'series', id: 'u2' })
+  })
+
+  it('the series filter sends kind=series (never tv) and keeps source=catalog in the URL', async () => {
+    await mountAt('/tv/library?source=catalog')
+    await wrapper!.findAll('[data-testid="tv-lib-kind"]')[2].trigger('click'); await flushPromises()
+    expect(h.list).toHaveBeenLastCalledWith(1, 'series', 'added', 'catalog')
+    expect(router.currentRoute.value.query).toEqual({ kind: 'series', source: 'catalog' })
+  })
+
+  it('removing a poster uses the catalogue Kinoteka and an empty one leads to the Telegram films', async () => {
+    await mountAt('/tv/library?source=catalog')
+    await wrapper!.findAll('[data-testid="tv-card-flag"]')[0].trigger('click'); await flushPromises()
+    expect(h.set).toHaveBeenCalledWith('movie', 'u1', false, 'catalog')
   })
 })

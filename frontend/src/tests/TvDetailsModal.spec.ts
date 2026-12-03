@@ -24,6 +24,7 @@ vi.mock('@/api/library', () => ({ libraryApi: { membership: api.membership, set:
 
 import TvDetailsModal from '@/views/tv/TvDetailsModal.vue'
 import { containsEmoji } from '@/views/tv/tvIcons'
+import { isCardSaved, resetLibraryFlags } from '@/views/tv/tvLibraryFlags'
 
 const source = (id: string, quality: string, seeders: number, extra: Record<string, unknown> = {}) => ({
   source_id: id, title: `Release ${quality}`, quality, source_type: 'WEB-DL', languages: ['ru'], seeders, size_bytes: 8 * 1024 ** 3,
@@ -235,23 +236,36 @@ describe('TvDetailsModal.vue', () => {
     expect(at()).toEqual({ path: '/tv/player', query: { src: 'torrent', kind: 'movie', id: '550' } })
   })
 
-  it('catalogue title with a TMDB id gets the Kinoteka bookmark (membership read, toggle writes the library)', async () => {
+  it('catalogue title: the bookmark lives in the ISOLATED catalogue Kinoteka by its UUID (membership read, toggle writes it)', async () => {
     api.getMovie.mockResolvedValue({ id: 'm1', tmdb_id: 603, title: 'Матрица', original_title: '', year: 1999, rating: 8, runtime: 100, poster: null, backdrop: null, overview: '', genres: [], quality: 'HD', file_size: 0 })
-    api.membership.mockResolvedValue({ saved: ['movie:603'] })
+    api.membership.mockResolvedValue({ saved: ['movie:m1'] })
     await mountDetails({ src: 'catalog', kind: 'movie', id: 'm1' })
-    expect(api.membership).toHaveBeenCalledWith(['movie:603'])
+    expect(api.membership).toHaveBeenCalledWith(['movie:m1'], 'catalog')
     expect(wrapper!.get('[data-testid="tv-details-bookmark"]').text()).toContain('В Кинотеке')
     expect(wrapper!.find('[data-testid="tv-details-rebuild"]').exists()).toBe(false)
     api.set.mockResolvedValue({ saved: false })
     press('ArrowRight'); press('Enter'); await flushPromises()
-    expect(api.set).toHaveBeenCalledWith('movie', 603, false)
-    expect(wrapper!.get('[data-testid="tv-details-bookmark"]').text()).toContain('В закладки')
+    expect(api.set).toHaveBeenCalledWith('movie', 'm1', false, 'catalog')
+    expect(wrapper!.get('[data-testid="tv-details-bookmark"]').text()).toContain('В Кинотеку')
   })
 
-  it('a catalogue title without a TMDB id has no bookmark', async () => {
+  it('a catalogue title WITHOUT a TMDB id still has a working bookmark, and the poster flag key matches', async () => {
+    api.membership.mockResolvedValue({ saved: [] })
+    api.set.mockResolvedValue({ saved: true })
     await mountDetails({ src: 'catalog', kind: 'movie', id: 'm1' })
-    expect(api.membership).not.toHaveBeenCalled()
-    expect(wrapper!.find('[data-testid="tv-details-bookmark"]').exists()).toBe(false)
+    expect(api.membership).toHaveBeenCalledWith(['movie:m1'], 'catalog')
+    const bookmark = wrapper!.get('[data-testid="tv-details-bookmark"]')
+    expect(bookmark.text()).toContain('В Кинотеку')
+    press('ArrowRight'); press('Enter'); await flushPromises()
+    expect(api.set).toHaveBeenCalledWith('movie', 'm1', true, 'catalog')
+    expect(wrapper!.get('[data-testid="tv-details-bookmark"]').text()).toContain('В Кинотеке')
+    expect(isCardSaved({ librarySource: 'catalog', libraryKind: 'movie', catalogId: 'm1' } as never)).toBe(true)
+  })
+
+  it('a catalogue series uses kind=series in the catalogue Kinoteka', async () => {
+    api.membership.mockResolvedValue({ saved: [] })
+    await mountDetails({ src: 'catalog', kind: 'series', id: 's1' })
+    expect(api.membership).toHaveBeenCalledWith(['series:s1'], 'catalog')
   })
 
   it('episodes show three colours (watched grey, new yellow, current highlighted) and open on the episode to continue', async () => {
@@ -260,7 +274,7 @@ describe('TvDetailsModal.vue', () => {
     const episode = (n: number) => wrapper!.get(`[data-testid="tv-details-episode-1-${n}"]`)
     expect(episode(1).classes()).toContain('watched')
     expect(episode(2).classes()).toEqual(expect.arrayContaining(['current']))  // the finished episode hands the highlight to the next one
-    expect(episode(2).text()).toContain('▶')
+    expect(episode(2).find('.tv-details-ep-play svg').exists()).toBe(true)
     expect(focused()).toEqual(['episodes:1'])
     press('Enter'); await flushPromises()
     expect(at().query).toEqual({ src: 'catalog', kind: 'series', id: 's1', ep: 'e12' })
@@ -321,7 +335,7 @@ describe('TvDetailsModal.vue', () => {
     })
 
     it('no sources yet but the list loaded: discover is requested instead of prepare', async () => {
-      api.sources.mockResolvedValueOnce({ allowed: true, in_library: true, selected_source_id: null, episodes: [], sources: [], status: { status: 'searching', playable: false } })
+      api.sources.mockResolvedValueOnce({ allowed: true, in_library: true, selected_source_id: null, episodes: [], sources: [], status: { status: 'not_queued', playable: false } })
         .mockResolvedValue(view('ready'))
       api.discover.mockResolvedValue({ result: 'queued' })
       await mountDetails({ src: 'torrent', kind: 'movie', id: '550' })
@@ -337,6 +351,8 @@ describe('TvDetailsModal.vue', () => {
       await mountDetails({ src: 'torrent', kind: 'movie', id: '550' })
       const rebuildBtn = wrapper!.get('[data-testid="tv-details-rebuild"]')
       expect(rebuildBtn.attributes('aria-label')).toBe('Пересобрать источник')
+      expect(rebuildBtn.text()).toContain('Пересобрать источник')
+      expect(rebuildBtn.element.querySelector('.tv-sr-only')).toBeNull()
       expect(rebuildBtn.find('svg[data-icon="refresh"]').exists()).toBe(true)
       expect(containsEmoji(wrapper!.text())).toBe(false)
       press('ArrowRight'); press('ArrowRight'); await nextTick()
@@ -408,4 +424,84 @@ describe('TvDetailsModal.vue', () => {
     press('Escape'); await flushPromises()
     expect(router.currentRoute.value.path).toBe('/tv')
   })
+
+describe('0.4.1: live progress, visible button texts, SVG flags', () => {
+  const live = (state: string, extra: Record<string, unknown> = {}, status: Record<string, unknown> = { status: 'loading', playable: false, progress: 40 }, flags: Record<string, unknown> = {}) => ({
+    allowed: true, in_library: true, selected_source_id: 'c1', episodes: [], status, ...flags,
+    sources: [source('c1', '1080p', 50, { state, ...extra })],
+  })
+
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }); resetLibraryFlags() })
+  afterEach(() => { vi.useRealTimers() })
+
+  it('opening a title that is already loading on the server shows the bar and polls by itself (no key pressed)', async () => {
+    api.sources.mockResolvedValue(live('loading', { progress: 0.35 }))
+    await mountDetails({ src: 'torrent', kind: 'movie', id: '550' })
+    expect(wrapper!.find('[data-testid="tv-details-progress"]').exists()).toBe(true)
+    expect(wrapper!.get('[data-testid="tv-details-progress-percent"]').text()).toBe('35%')
+    api.sources.mockResolvedValue(live('loading', { progress: 0.6 }))
+    await vi.advanceTimersByTimeAsync(2500); await flushPromises()
+    expect(wrapper!.get('[data-testid="tv-details-progress-percent"]').text()).toBe('60%')
+    // background preparation never starts the player by itself
+    api.sources.mockResolvedValue(live('ready', { start_ms: 900 }, { status: 'playable', playable: true, progress: 100 }))
+    await vi.advanceTimersByTimeAsync(2500); await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/tv/details')
+    expect(wrapper!.find('[data-testid="tv-details-progress"]').exists()).toBe(false)
+  })
+
+  it('an idle title does not show a bar and does not poll', async () => {
+    api.sources.mockResolvedValue(live('ready', {}, { status: 'playable', playable: true, progress: 100 }))
+    await mountDetails({ src: 'torrent', kind: 'movie', id: '550' })
+    expect(wrapper!.find('[data-testid="tv-details-progress"]').exists()).toBe(false)
+    const calls = api.sources.mock.calls.length
+    await vi.advanceTimersByTimeAsync(10000); await flushPromises()
+    expect(api.sources.mock.calls.length).toBe(calls)
+  })
+
+  it.each(['busy', 'cooldown'] as const)('rebuild answered «%s» while the server is already building keeps the live bar polling', async (outcome) => {
+    api.sources.mockResolvedValue(live('ready', {}, { status: 'playable', playable: true, progress: 100 }))
+    api.rebuild.mockResolvedValue({ ...live('loading', { progress: 0.5 }, { status: 'loading', playable: false, progress: 50 }, { rebuilding: true }), rebuild: outcome })
+    await mountDetails({ src: 'torrent', kind: 'movie', id: '550' })
+    press('ArrowRight'); press('ArrowRight'); press('Enter'); await flushPromises()
+    expect(wrapper!.find('[data-testid="tv-details-progress"]').exists()).toBe(true)
+    expect(wrapper!.get('[data-testid="tv-details-rebuild"]').text()).toContain('Пересобираем')
+    const calls = api.sources.mock.calls.length
+    api.sources.mockResolvedValue({ ...live('loading', { progress: 0.7 }, { status: 'loading', playable: false, progress: 70 }, { rebuilding: true }) })
+    await vi.advanceTimersByTimeAsync(2500); await flushPromises()
+    expect(api.sources.mock.calls.length).toBeGreaterThan(calls)
+    expect(wrapper!.find('[data-testid="tv-details-progress"]').exists()).toBe(true)
+    expect(wrapper!.get('[data-testid="tv-details-progress-percent"]').text()).toBe('70%')
+  })
+
+  it('rebuild answered busy with NOTHING running on the server stops the bar and explains why', async () => {
+    api.sources.mockResolvedValue(live('ready', {}, { status: 'playable', playable: true, progress: 100 }))
+    api.rebuild.mockResolvedValue({ ...live('ready', {}, { status: 'playable', playable: true, progress: 100 }), rebuild: 'busy' })
+    await mountDetails({ src: 'torrent', kind: 'movie', id: '550' })
+    press('ArrowRight'); press('ArrowRight'); press('Enter'); await flushPromises()
+    expect(wrapper!.find('[data-testid="tv-details-progress"]').exists()).toBe(false)
+    expect(wrapper!.get('[data-testid="tv-notice"]').text()).toContain('уже собирается')
+  })
+
+  it('the three action buttons carry visible texts (no icon-only button, no screen-reader-only label)', async () => {
+    api.sources.mockResolvedValue(live('ready', {}, { status: 'playable', playable: true, progress: 100 }))
+    api.membership.mockResolvedValue({ saved: [] })
+    await mountDetails({ src: 'torrent', kind: 'movie', id: '550' })
+    expect(wrapper!.get('[data-testid="tv-details-watch"]').text()).toContain('Смотреть фильм')
+    expect(wrapper!.get('[data-testid="tv-details-bookmark"]').text()).toContain('В Кинотеку')
+    expect(wrapper!.get('[data-testid="tv-details-rebuild"]').text()).toContain('Пересобрать источник')
+    expect(wrapper!.find('.tv-sr-only').exists()).toBe(false)
+    expect(wrapper!.find('.icon-only').exists()).toBe(false)
+    expect(containsEmoji(wrapper!.text())).toBe(false)
+  })
+
+  it('language chips show inline SVG flags RU / UA / EN, never emoji flags', async () => {
+    api.sources.mockResolvedValue(live('ready', {}, { status: 'playable', playable: true, progress: 100 }))
+    await mountDetails({ src: 'torrent', kind: 'movie', id: '550' })
+    const chips = wrapper!.get('[data-testid="tv-details-language"]')
+    expect(chips.find('[data-testid="tv-flag-ru"]').exists()).toBe(true)
+    expect(chips.find('[data-testid="tv-flag-uk"]').exists()).toBe(true)
+    expect(chips.find('[data-testid="tv-flag-en"]').exists()).toBe(true)
+    expect(containsEmoji(chips.text())).toBe(false)
+  })
+})
 })

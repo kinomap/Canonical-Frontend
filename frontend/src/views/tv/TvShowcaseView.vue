@@ -10,6 +10,8 @@ import { useTvNavigation, type TvRow, type TvSelectTarget } from '@/composables/
 import type { TorrentKind } from '@/api/torrents'
 import TvSideMenu from './TvSideMenu.vue'
 import TvShelf from './TvShelf.vue'
+import TvQuickCategories from './TvQuickCategories.vue'
+import { TV_TORRENT_QUICK_CATEGORIES } from './tvQuickCategories'
 import { ensureLibraryMembership, isYellowKey, toggleCardFlagWithNotice } from './tvLibraryFlags'
 import TvShowcaseHero from './TvShowcaseHero.vue'
 import { TV_MENU_ITEMS } from './tvMenu'
@@ -31,10 +33,13 @@ const heroCards = ref<TvCard[]>([])
 const heroIndex = ref(0)
 const shelves = ref<ShelfState[]>([])
 const loading = ref(true)
+// The torrent home carries the same chip strip as the Telegram home, with torrent-only targets.
+const quickCategories = computed(() => (route.meta.showcase === 'torrents' ? TV_TORRENT_QUICK_CATEGORIES : []))
 const visibleShelves = computed(() => shelves.value.filter(shelf => shelf.cards.length > 0))
 
 const rows = computed<TvRow[]>(() => [
   { id: 'hero', size: heroCards.value.length ? 1 : 0 },
+  ...(quickCategories.value.length ? [{ id: 'quick', size: quickCategories.value.length }] : []),
   ...shelves.value.map(shelf => ({ id: shelf.id, size: shelf.cards.length })),
 ])
 
@@ -55,6 +60,7 @@ function openCard(card: TvCard | undefined) {
 function onSelect(target: TvSelectTarget) {
   if (target.area === 'menu') { menu.open(target.index); return }
   if (target.rowId === 'hero') { openCard(heroCards.value[heroIndex.value]); return }
+  if (target.rowId === 'quick') { const category = quickCategories.value[target.index]; if (category) void router.push(category.to); return }
   openCard(shelves.value.find(shelf => shelf.id === target.rowId)?.cards[target.index])
 }
 
@@ -189,6 +195,13 @@ defineExpose({ load })
         @open="openCard(heroCards[heroIndex])"
       />
 
+      <TvQuickCategories
+        v-if="quickCategories.length"
+        :categories="quickCategories"
+        :focused-index="focusedIndexOf('quick')"
+        @select="index => onSelect({ area: 'content', rowId: 'quick', index })"
+      />
+
       <TvShelf
         v-for="shelf in visibleShelves"
         :id="shelf.id"
@@ -225,12 +238,12 @@ defineExpose({ load })
 }
 
 .tv-content {
-  margin-left: 96px;
+  margin-left: var(--tv-rail, 96px);
   padding-bottom: 8vh;
 }
 
 .tv-status {
-  padding: 3vh 4vw;
+  padding: 3vh var(--tv-gutter, 4vw);
   color: #9ca3af;
   font-size: clamp(18px, 1.3vw, 32px);
 }

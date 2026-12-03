@@ -74,9 +74,11 @@ describe('TvHomeView.vue', () => {
 
   it('loads the hero, then «Новинки» first and the merged genre shelves like MainCatalogView', async () => {
     await mountHome()
-    expect(api.list).toHaveBeenCalledWith({ kind: 'movie', collection: 'spotlight' }, expect.any(AbortSignal))
+    // Главная is the Telegram mode: no torrent spotlight is requested for the banner
+    expect(api.list).not.toHaveBeenCalled()
     expect(api.listSeries).not.toHaveBeenCalled()
-    expect(wrapper!.get('[data-testid="tv-hero-title"]').text()).toBe('Бойцовский клуб')
+    expect(wrapper!.get('[data-testid="tv-hero-title"]').text()).toBe('Поп 1')
+    expect(wrapper!.get('[data-testid="tv-hero-label"]').text()).toContain('TELEGRAM')
     expect(wrapper!.findAll('.tv-shelf-title').map(el => el.text())).toEqual(['Новинки', 'Боевик', 'Комедия'])
     // the duplicate-named genre is merged: 3 unique titles, the series keeps its own card
     expect(wrapper!.findAll('[data-tv-key^="genre-boevik:"]')).toHaveLength(3)
@@ -129,11 +131,11 @@ describe('TvHomeView.vue', () => {
     expect(router.currentRoute.value.query).toEqual({ src: 'catalog', kind: 'movie', id: 'n2' })
   })
 
-  it('«Смотреть» opens the title card of the spotlight title (never a blind start)', async () => {
+  it('«Смотреть» opens the TELEGRAM title card of the banner (never a torrent one, never a blind start)', async () => {
     await mountHome()
     press('Enter'); await flushPromises()
     expect(router.currentRoute.value.path).toBe('/tv/details')
-    expect(router.currentRoute.value.query).toEqual({ src: 'torrent', kind: 'movie', id: '550' })
+    expect(router.currentRoute.value.query).toEqual({ src: 'catalog', kind: 'movie', id: 'p1' })
   })
 
   it('opens the left menu with ArrowLeft from the first card and opens a section screen', async () => {
@@ -159,10 +161,13 @@ describe('TvHomeView.vue', () => {
     expect(router.currentRoute.value.path).toBe('/tv')
   })
 
-  it('menu «Поиск» shows a notice and «Профиль» opens the TV sign-in', async () => {
+  it('menu «Поиск» opens the search of the active mode and «Профиль» opens the TV sign-in', async () => {
     await mountHome()
-    press('ArrowLeft'); press('Enter'); await nextTick()
-    expect(wrapper!.get('[data-testid="tv-notice"]').text()).toContain('Поиск')
+    press('ArrowLeft'); press('Enter'); await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/tv/search')
+    expect(router.currentRoute.value.query).toEqual({ source: 'catalog' })
+    await router.push('/tv')
+    await flushPromises()
     press('ArrowLeft'); for (let i = 0; i < tvMenuIndex('profile'); i++) press('ArrowDown')
     press('Enter'); await flushPromises()
     expect(router.currentRoute.value.path).toBe('/tv/auth')

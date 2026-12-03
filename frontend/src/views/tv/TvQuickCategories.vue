@@ -1,14 +1,14 @@
 <script setup lang="ts">
-import { TV_QUICK_CATEGORIES } from './tvQuickCategories'
+import { TV_QUICK_CATEGORIES, type TvQuickCategory } from './tvQuickCategories'
 
-defineProps<{ focusedIndex: number }>()
+withDefaults(defineProps<{ focusedIndex: number; categories?: TvQuickCategory[] }>(), { categories: () => TV_QUICK_CATEGORIES })
 const emit = defineEmits<{ (e: 'select', index: number): void }>()
 </script>
 
 <template>
   <nav class="tv-quick" data-testid="tv-quick" aria-label="Быстрые категории">
     <button
-      v-for="(category, index) in TV_QUICK_CATEGORIES"
+      v-for="(category, index) in categories"
       :key="category.id"
       type="button"
       class="tv-quick-chip"
@@ -20,11 +20,19 @@ const emit = defineEmits<{ (e: 'select', index: number): void }>()
 </template>
 
 <style scoped>
+/* First chip starts on the gutter line (same as titles and posters); the bleed keeps scale + glow unclipped. */
 .tv-quick {
+  --bleed-x: var(--tv-bleed-x, 24px);
+  --bleed-top: var(--tv-bleed-top, 28px);
+  --bleed-bottom: var(--tv-bleed-bottom, 32px);
   display: flex;
   gap: 1vw;
-  padding: 2vh 4vw 1.4vh;
+  box-sizing: border-box;
+  padding: var(--bleed-top) var(--bleed-x) var(--bleed-bottom);
+  margin: calc(1.4vh - var(--bleed-top)) calc(var(--tv-gutter, 4vw) - var(--bleed-x)) calc(1vh - var(--bleed-bottom));
   overflow-x: auto;
+  overflow-y: hidden;
+  scroll-padding-inline: var(--bleed-x);
   scrollbar-width: none;
 }
 
