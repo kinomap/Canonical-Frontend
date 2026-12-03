@@ -2870,6 +2870,7 @@
         if (next && det.lang && !matchLang(next, det.lang)) det.lang = langOf(next);
         det.selected = next;
         det.audioTrack = null;
+        det.voice = '';
         renderWatchCard('q:' + label);
     }
 
@@ -2880,6 +2881,7 @@
         if (next) { det.selected = next; det.quality = qualityBucket(next); }
         det.lang = code;
         det.audioTrack = null;
+        det.voice = '';
         renderWatchCard('l:' + code);
     }
 
@@ -3097,6 +3099,9 @@
     function openDetailsModal(card) {
         if (!card) return;
         det.token += 1;
+        stopPrepPoll();
+        det.audioTrack = null;
+        det.voice = '';
         var token = det.token;
         det.card = card;
         state.detailsCard = card;

@@ -3318,3 +3318,12 @@ def test_040_runtime_home_by_genre_flags_membership_and_the_yellow_key():
     assert report['bootError'] == ''
     assert report['membership'] == ['movie:603,movie:11,movie:12,tv:1399']
     assert report['flagRequests'] == ['PUT movie/603']
+
+
+def test_040_details_reset_clears_previous_voice_and_prep_poll():
+    js = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    opened = _js_function(js, 'openDetailsModal')
+    for needle in ('stopPrepPoll();', 'det.audioTrack = null;', "det.voice = '';"):
+        assert needle in opened
+    assert "det.voice = '';" in _js_function(js, 'selectQuality')
+    assert "det.voice = '';" in _js_function(js, 'selectLang')
