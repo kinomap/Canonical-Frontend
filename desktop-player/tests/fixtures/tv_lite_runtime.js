@@ -56,7 +56,7 @@ XHR.prototype.getResponseHeader = function () { return null; };
 
 // Short timers (promise polyfill ticks) run on flush(); long ones (request time-outs) are dropped.
 function fakeSetTimeout(fn, ms) { if (typeof fn === 'function' && (!ms || ms <= 50)) queue.push(fn); return queue.length; }
-function flush() { var guard = 0; while (queue.length && guard++ < 2000) { var fn = queue.shift(); try { fn(); } catch (e) {} } }
+function flush() { var guard = 0; while (queue.length && guard++ < 2000) { var fn = queue.shift(); try { fn(); } catch (e) { if (process.env.LITE_DEBUG) process.stderr.write(String(e && e.stack) + "\n"); } } }
 
 var loc = { search: searchArg, hash: hashArg, href: 'http://192.168.1.2:18470/tv/KEY/lite/' + hashArg, protocol: 'http:', host: '192.168.1.2:18470', hostname: '192.168.1.2', pathname: '/tv/KEY/lite/', replace: function () {} };
 var store = {};
@@ -102,6 +102,7 @@ function answer(x, status, data) {
 
 var bootError = '';
 var extra = {};
+var deferred = false;  // async scenarios (native promises) emit the report themselves
 try {
   vm.runInContext(src, ctx, { filename: 'tv-lite.js', timeout: 8000 });
   flush();
@@ -164,6 +165,35 @@ try {
     }
     extra.pairOverlayAfter = appended.indexOf('lite-pair-overlay') !== -1 && removed.indexOf('lite-pair-overlay') === -1;
   }
+  if (scenario === 'portal') {
+    // 0.4.0: home = hero → quick categories → «Новинки» → by_genre; the yellow key flags the hero in Кинотека.
+    var answerAll = function () {
+      var list = pending.slice(0);
+      for (var p0 = 0; p0 < list.length; p0++) {
+        var u = list[p0].url;
+        if (list[p0].readyState === 4) continue;
+        if (/collection=spotlight/.test(u)) answer(list[p0], 200, { items: [{ tmdb_id: 603, kind: 'movie', title: 'Матрица', year: 1999 }] });
+        else if (/movies\/home/.test(u)) answer(list[p0], 200, { popular: [], newest: [{ id: 'm1', title: 'Новый', tmdb_id: 11 }], by_genre: [
+          { genre: { id: 1, slug: 'boevik', name: 'Боевик' }, movies: [{ id: 'm2', title: 'Боевик 1', tmdb_id: 12 }] },
+          { genre: { id: 9, slug: 'action', name: 'Боевик' }, movies: [{ id: 'm3', title: 'Боевик 2', type: 'series', tmdb_id: 1399 }] }] });
+        else if (/torrents\/genres/.test(u)) answer(list[p0], 200, { items: [] });
+        else if (/account\/library\/membership/.test(u)) answer(list[p0], 200, { saved: ['movie:11'] });
+        else if (/account\/library\//.test(u)) answer(list[p0], 200, { ok: true });
+      }
+      flush();
+    };
+    deferred = true;
+    var tick = function (n, done) { if (!n) { done(); return; } setImmediate(function () { answerAll(); tick(n - 1, done); }); };
+    tick(8, function () {
+    extra.membership = sent.filter(function (r) { return /account\/library\/membership/.test(r.url); }).map(function (r) { return decodeURIComponent(r.url.split('keys=')[1] || ''); });
+    docListeners.filter(function (l) { return l.type === 'keydown'; }).forEach(function (l) { l.fn({ keyCode: 405, which: 405, preventDefault: function () {}, stopPropagation: function () {} }); });
+    flush();
+    tick(6, function () {
+    extra.flagRequests = sent.filter(function (r) { return /account\/library\/(movie|tv)\//.test(r.url); }).map(function (r) { return r.method + ' ' + r.url.replace(/^.*account\/library\//, ''); });
+    emit();
+    });
+    });
+  }
   if (scenario.indexOf('fail:') === 0) {
     var parts = scenario.split(':');
     var error = new Error('HTTP ' + parts[2]);
@@ -174,6 +204,7 @@ try {
 } catch (e) {
   bootError = String(e && e.message || e);
 }
+function emit() {
 var report = {
   bootError: bootError, api: !!win.KinosotaLite, requests: sent.map(function (r) { return { method: r.method, url: r.url, auth: r.auth, tvToken: r.tvToken }; }),
   storageKeys: Object.keys(store).filter(function (k) { return k !== INTRO_KEY && k !== TOKEN_KEY && k !== DEVICE_KEY; }),
@@ -186,3 +217,6 @@ for (var key in extra) if (Object.prototype.hasOwnProperty.call(extra, key)) rep
 if (report.pairOverlay === undefined) report.pairOverlay = appended.indexOf('lite-pair-overlay') !== -1;
 process.stdout.write(JSON.stringify(report) + '\n');
 process.exit(0);
+}
+if (!deferred) emit();
+

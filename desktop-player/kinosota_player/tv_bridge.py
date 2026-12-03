@@ -904,7 +904,7 @@ def _make_handler(bridge):
                 return self._not_found()
             self._send(204, b'', 'text/plain; charset=utf-8', {
                 'Access-Control-Allow-Origin': '*',
-                'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
+                'Access-Control-Allow-Methods': 'GET, HEAD, POST, PUT, DELETE, OPTIONS',
                 'Access-Control-Allow-Headers': 'Content-Type, X-TV-Token',
                 'Access-Control-Allow-Private-Network': 'true',
             })
