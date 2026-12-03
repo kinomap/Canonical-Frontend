@@ -30,6 +30,7 @@ import {
   SEEK_COMMIT_MS, SEEK_SERIES_MS, TV_CONTROLS_HIDE_MS,
   formatClock, formatSeekDelta, parseTvPlayTarget, seekStep, tvPlayerQuery, type TvPlayTarget,
 } from './tvPlayback'
+import { episodeProgressKey, markEpisodeStarted, markEpisodeWatched, seriesProgressKey } from './tvEpisodeProgress'
 import {
   DECODER_RELEASE_MS, VEIL_MS,
   createHtml5TvAdapter,
@@ -466,6 +467,7 @@ async function openFilm() {
   const url = streamUrl.value
   if (!url || released || stage !== 'film') return
   filmOpened = true
+  recordEpisodeStart()
   buffering.value = true
   paused.value = false // the film is on its way: the spinner, never the pause glyph
   const opened = await openClip(url)
@@ -529,11 +531,67 @@ function readTracks() {
   const found = adapter.getTracks()
   audioOptions.value = found.audio.map(({ label, active }) => ({ label, active }))
   subtitleOptions.value = found.text.map(({ label, active }) => ({ label, active }))
+  applyPreferredAudio(found.audio)
+}
+
+// The soundtrack picked on the title card (audio_track / audio_lang in the query) is applied ONCE, the first
+// time the film reports its tracks; after that (or after a manual switch) the viewer's choice is never overridden.
+let audioPreselected = false
+
+function preferredAudioIndex(tracks: { index: number; label: string }[]): number {
+  const current = target.value
+  if (!current || current.src !== 'torrent') return -1
+  if (current.audioTrack !== undefined) {
+    const byIndex = tracks.find(track => track.index === current.audioTrack)
+    if (byIndex) return byIndex.index
+  }
+  if (current.audioLang) {
+    const code = current.audioLang.toLowerCase()
+    const names: Record<string, string[]> = { ru: ['ru', 'rus', 'рус'], uk: ['uk', 'ukr', 'ua', 'укр'], en: ['en', 'eng', 'англ'] }
+    const words = names[code] ?? [code]
+    const byLang = tracks.find(track => words.some(word => new RegExp(`(^|[^a-zа-я])${word}`, 'i').test(track.label)))
+    if (byLang) return byLang.index
+  }
+  return -1
+}
+
+function applyPreferredAudio(tracks: { index: number; label: string; active: boolean }[]) {
+  if (audioPreselected || stage !== 'film' || !tracks.length) return
+  audioPreselected = true
+  const wanted = preferredAudioIndex(tracks)
+  if (wanted < 0 || tracks.find(track => track.index === wanted)?.active) return
+  adapter?.setAudio(wanted)
+  readTracks()
 }
 
 function selectAudio(index: number) {
+  audioPreselected = true
   adapter?.setAudio(index)
   readTracks()
+}
+
+// ── Series progress (localStorage): the episode that starts becomes «continue here», a finished one turns grey ──
+let watchedMarked = ''
+
+function episodeRecord(): { series: string; episode: string } | null {
+  const current = target.value
+  if (!current || !isSeries.value) return null
+  const season = currentEpisode.value?.season ?? (current.src === 'torrent' ? current.season : undefined)
+  const number = currentEpisode.value?.episode ?? (current.src === 'torrent' ? current.episode : undefined)
+  if (season == null || number == null) return null
+  return { series: seriesProgressKey(current), episode: episodeProgressKey(season, number) }
+}
+
+function recordEpisodeStart() {
+  const record = episodeRecord()
+  if (record) markEpisodeStarted(record.series, record.episode)
+}
+
+function recordEpisodeWatched() {
+  const record = episodeRecord()
+  if (!record || watchedMarked === `${record.series}/${record.episode}`) return
+  watchedMarked = `${record.series}/${record.episode}`
+  markEpisodeWatched(record.series, record.episode)
 }
 
 function selectSubtitle(index: number) {
@@ -705,6 +763,7 @@ function onPlay() { paused.value = false; showControls() }
 function onPause() { paused.value = true; showControls(); void saveHistory(false, true) }
 
 function onEnded() {
+  recordEpisodeWatched()
   paused.value = true
   showControls()
   void saveHistory(true, true)
@@ -756,6 +815,7 @@ const engineCallbacks: NativePlayerCallbacks = {
     if (stage === 'film') {
       if (!seekPending) currentTime.value = cur
       if (dur > 0) duration.value = dur
+      if (dur > 120 && cur / dur >= 0.9) recordEpisodeWatched()
       void runMidRoll()
       if (Date.now() - lastHistorySave >= HISTORY_SAVE_EVERY_MS) void saveHistory(false, false)
       return
@@ -767,6 +827,7 @@ const engineCallbacks: NativePlayerCallbacks = {
     if (stage !== 'film') return
     audioOptions.value = audioTracks.map(({ label, active }) => ({ label, active }))
     subtitleOptions.value = subtitleTracks.map(({ label, active }) => ({ label, active }))
+    applyPreferredAudio(audioTracks)
   },
   onEnded() {
     if (stage === 'intro') onIntroClipDone()
