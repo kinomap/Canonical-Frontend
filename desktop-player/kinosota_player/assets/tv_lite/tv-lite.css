@@ -148,7 +148,7 @@ html, body {
     /* 0.4.0: one 60px seam with .lite-logo */
     height: 60px;
     line-height: 59px;
-    padding: 0 40px;
+    padding: 0 48px;
     box-sizing: border-box;
     z-index: 5;
     background: rgba(8, 11, 17, 0.94);
@@ -216,7 +216,7 @@ html, body {
 .lite-hero-body {
     position: absolute;
     top: 34px;
-    left: 40px;
+    left: 48px;
     width: 640px;
 }
 
@@ -290,33 +290,36 @@ html, body {
 .lite-shelf {
     position: relative;
     width: 1208px;
-    height: 310px;
+    height: 334px;
     margin-top: 14px;
 }
 
 .lite-shelf-title {
-    margin: 0 0 0 40px;
-    height: 36px;
+    margin: 0 0 0 48px;
+    height: 28px;
     font-size: 22px;
     font-weight: bold;
-    line-height: 36px;
+    line-height: 28px;
     color: #e2e8f0;
 }
 
+/* 0.4.1 geometry (1280x720, content column 1208px): gutter 48px on both sides = 1112px of posters.
+   The window is 16px wider than the posters on each side (room for the focus ring and glow); 16px is smaller than
+   the 22px gap, so the 7th poster never shows and the poster that scrolled out on the left stays hidden. */
 .lite-shelf-window {
     position: relative;
-    width: 1208px;
-    height: 270px;
+    width: 1144px;
+    height: 306px;
+    margin-left: 32px;
     overflow: hidden;
-    padding-right: 40px;
 }
 
 .lite-shelf-track {
     position: absolute;
-    top: 10px;
-    left: 40px;
+    top: 22px;
+    left: 16px;
     width: 6000px;
-    height: 255px;
+    height: 284px;
     white-space: nowrap;
     -webkit-transform: translate3d(0, 0, 0);
     transform: translate3d(0, 0, 0);
@@ -327,7 +330,7 @@ html, body {
 .lite-card {
     display: inline-block;
     vertical-align: top;
-    width: 150px;
+    width: 167px;
     margin-right: 22px;
     white-space: normal;
     cursor: pointer;
@@ -339,8 +342,8 @@ html, body {
 
 .lite-card-poster {
     position: relative;
-    width: 150px;
-    height: 225px;
+    width: 167px;
+    height: 250px;
     overflow: hidden;
     border: 3px solid #14243b;
     border-radius: 8px;
@@ -349,15 +352,15 @@ html, body {
 
 .lite-card-poster img {
     display: block;
-    width: 150px;
-    height: 225px;
+    width: 167px;
+    height: 250px;
 }
 
 .lite-card-fallback {
     position: absolute;
-    top: 70px;
-    left: 10px;
-    width: 130px;
+    top: 85px;
+    left: 12px;
+    width: 143px;
     font-size: 15px;
     line-height: 20px;
     text-align: center;
@@ -433,24 +436,41 @@ html, body {
 
 /* ── Grid Views (Movies / Series / Torrents / Search) ── */
 .lite-section-title {
-    margin: 14px 40px 10px 40px;
+    margin: 14px 48px 10px 48px;
     font-size: 24px;
     font-weight: bold;
     color: #ffffff;
 }
 
 .lite-grid-cards {
-    padding: 0 40px 60px 40px;
+    padding: 0 48px 60px 48px;
 }
 
 .lite-grid-cards .lite-card {
-    margin-right: 20px;
+    margin-right: 22px;
     margin-bottom: 22px;
+}
+
+.lite-grid-cards .lite-card:nth-child(6n) {
+    margin-right: 0;
+}
+
+/* search results: the same 6 columns as the shelves and grids */
+#lite-search-results {
+    padding: 0 48px;
+}
+
+#lite-search-results .lite-card {
+    margin-bottom: 22px;
+}
+
+#lite-search-results .lite-card:nth-child(6n) {
+    margin-right: 0;
 }
 
 /* ── Search Bar & Keyboard ── */
 .lite-search-bar {
-    margin: 14px 40px;
+    margin: 14px 48px;
     padding: 12px 20px;
     background: #0d1b2d;
     border: 2px solid rgba(255, 255, 255, 0.14);
@@ -519,7 +539,7 @@ html, body {
 }
 
 .lite-keyboard {
-    margin: 0 40px 16px 40px;
+    margin: 0 48px 16px 48px;
 }
 
 .lite-kb-row {
@@ -560,12 +580,16 @@ html, body {
 
 /* ── Genres Grid ── */
 .lite-genres-grid {
-    padding: 0 40px;
+    padding: 0 48px;
+}
+
+.lite-genres-grid .lite-genre-tile:nth-child(4n) {
+    margin-right: 0;
 }
 
 .lite-genre-tile {
     display: inline-block;
-    width: 250px;
+    width: 263px;
     height: 90px;
     margin-right: 20px;
     margin-bottom: 20px;
@@ -639,7 +663,7 @@ html, body {
 .lite-back {
     position: absolute;
     top: 22px;
-    left: 40px;
+    left: 48px;
     margin: 0;
     padding: 8px 20px;
     font-size: 16px;
@@ -758,7 +782,11 @@ html, body {
 }
 
 .lite-watch-actions {
-    height: 54px;
+    min-height: 54px;
+}
+
+.lite-watch-actions .lite-btn {
+    margin-bottom: 8px;
 }
 
 .lite-watch-actions .lite-btn {
@@ -864,7 +892,7 @@ html, body {
 
 /* ── Catalog filters ── */
 .lite-filters {
-    margin: 0 40px 12px 40px;
+    margin: 0 48px 12px 48px;
 }
 
 .lite-filter-line {
@@ -1463,9 +1491,11 @@ body.lite-native-plane .lite-video {
 /* Quick categories under the hero (like the site's QuickCategories). */
 .lite-quick {
     position: relative;
-    width: 1208px;
-    height: 56px;
-    margin-top: 14px;
+    width: 1144px;
+    height: 76px;
+    margin: 4px 0 0 32px;
+    padding: 10px 0 0 16px;
+    box-sizing: border-box;
     white-space: nowrap;
     overflow: hidden;
 }
@@ -1487,7 +1517,7 @@ body.lite-native-plane .lite-video {
 .lite-pill.is-focused .lite-pill-count { background: rgba(0, 0, 0, 0.18); }
 
 .lite-library-empty {
-    padding: 80px 40px 0 40px;
+    padding: 80px 48px 0 48px;
     text-align: center;
     color: #cbd5e1;
     font-size: 20px;

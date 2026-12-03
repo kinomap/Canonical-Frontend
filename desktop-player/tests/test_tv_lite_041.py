@@ -426,3 +426,95 @@ def test_search_debounce_is_short_and_the_note_exists():
     assert 200 <= debounce <= 250
     assert 'id="lite-search-note"' in html and '.lite-search-note {' in css
     assert 'q.trim().length' not in js  # no minimum length: a request from the first typed character
+
+
+# ---------------------------------------------------------------- geometry 1280x720 / WebKit 537 ----------
+def _rule(css, selector):
+    start = css.index(selector + ' {')
+    return css[start:css.index('}', start)]
+
+
+def _px(rule, prop):
+    return int(re.search(r'(?<![-\w])%s:\s*(-?\d+)px' % re.escape(prop), rule).group(1))
+
+
+def test_shelf_window_holds_exactly_six_whole_posters_on_the_48px_gutter():
+    css, js = _read('tv-lite.css'), _read('tv-lite.js')
+    content = _px(_rule(css, '.lite-content'), 'width')
+    card, gap = _px(_rule(css, '.lite-card'), 'width'), _px(_rule(css, '.lite-card'), 'margin-right')
+    assert (content, card, gap) == (1208, 167, 22)
+    gutter = 48
+    assert 6 * card + 5 * gap == content - 2 * gutter == 1112
+    window = _rule(css, '.lite-shelf-window')
+    w_left, w_width = _px(window, 'margin-left'), _px(window, 'width')
+    t_left = _px(_rule(css, '.lite-shelf-track'), 'left')
+    assert w_left + t_left == gutter  # the first poster starts exactly on the gutter line
+    bleed_left, bleed_right = t_left, w_width - t_left - 1112
+    assert bleed_left == bleed_right == 16 and 16 < gap  # glow room, but the 7th poster stays outside the window
+    assert w_left + w_width == 1176 and gutter + 6 * (card + gap) > w_left + w_width  # 7th poster starts at 1182 > 1176
+    assert gutter - gap < w_left  # the previous poster ends at 26 < 32
+    assert _px(_rule(css, '.lite-card-poster'), 'width') == card and _px(_rule(css, '.lite-card-poster'), 'height') == 250
+    assert 'var CARD_STEP = 189;' in js and 'var SHELF_VISIBLE = 6;' in js
+    assert 'row.items.length - SHELF_VISIBLE' in js and 'row.col - (SHELF_VISIBLE - 1)' in js
+    assert 'var SHELF_ROW_H = 348;' in js and _px(_rule(css, '.lite-shelf'), 'height') + 14 == 348
+    assert 'var QUICK_ROW_H = 80;' in js
+
+
+def test_chip_row_starts_on_the_same_48px_line_and_has_glow_room():
+    css = _read('tv-lite.css')
+    quick = _rule(css, '.lite-quick')
+    assert _px(quick, 'margin') == 4 or 'margin: 4px 0 0 32px' in quick
+    assert 'padding: 10px 0 0 16px' in quick and 'width: 1144px' in quick and 'box-sizing: border-box' in quick
+    assert 32 + 16 == 48 and _px(quick, 'height') == 76
+
+
+def test_grids_have_six_columns_with_no_right_margin_on_the_last_poster():
+    css = _read('tv-lite.css')
+    cards = _rule(css, '.lite-grid-cards')
+    assert 'padding: 0 48px 60px 48px' in cards
+    item = _rule(css, '.lite-grid-cards .lite-card')
+    assert _px(item, 'margin-right') == 22
+    assert 'margin-right: 0' in _rule(css, '.lite-grid-cards .lite-card:nth-child(6n)')
+    assert 'margin-right: 0' in _rule(css, '#lite-search-results .lite-card:nth-child(6n)')
+    # 6 * 167 + 5 * 22 = 1112 = the inner width of the container: the 6th poster does not wrap
+    assert 6 * 167 + 5 * 22 == 1208 - 96
+    genres = _rule(css, '.lite-genre-tile')
+    assert _px(genres, 'width') == 263 and 4 * 263 + 3 * 20 == 1112
+    assert 'margin-right: 0' in _rule(css, '.lite-genres-grid .lite-genre-tile:nth-child(4n)')
+    assert 'padding: 0 48px' in _rule(css, '.lite-genres-grid')
+    js = _read('tv-lite.js')
+    assert 'var GRID_ROW_STEP = 298;' in js and '* 273' not in js and 250 + 26 + 22 == 298
+
+
+def test_action_buttons_wrap_instead_of_leaving_the_screen():
+    css = _read('tv-lite.css')
+    actions = _rule(css, '.lite-watch-actions')
+    assert 'min-height: 54px' in actions and 'height:' not in actions.replace('min-height', '')
+    assert 'margin-bottom: 8px' in _rule(css, '.lite-watch-actions .lite-btn')
+
+
+@pytest.mark.parametrize('name', ['tv-lite.css'])
+def test_css_stays_inside_webkit_537(name):
+    css = _read(name)
+    stripped = re.sub(r'/\*.*?\*/', '', css, flags=re.S)
+    for forbidden in ('var(', 'clamp(', 'min(', 'max(', 'gap:', 'aspect-ratio', 'inset:', ':is(', ':where(', 'backdrop-filter'):
+        assert forbidden not in stripped, forbidden
+    assert not re.search(r'--[a-z][\w-]*\s*:', stripped)  # no custom properties
+    assert not re.search(r'[\d.]+(rem|vw|vh|em)\b', stripped), re.findall(r'[\d.]+(?:rem|vw|vh|em)\b', stripped)[:3]
+
+
+def test_tv_lite_js_has_no_es6():
+    """Orsay (WebKit 537) runs ES5 only: no arrow functions, let/const, template strings, classes, spread, for-of."""
+    js = _read('tv-lite.js')
+    code = re.sub(r'/\*.*?\*/', '', js, flags=re.S)
+    code = '\n'.join(line for line in code.splitlines() if not line.strip().startswith('//'))
+    code = re.sub(r"'(?:\\.|[^'\\\n])*'", "''", code)
+    code = re.sub(r'"(?:\\.|[^"\\\n])*"', '""', code)
+    code = re.sub(r'/(?:\\.|[^/\\\n])+/[gimy]*(?=[,;).\s])', '/re/', code)
+    for pattern, label in ((r'=>', 'arrow'), (r'`', 'template'), (r'\b(?:let|const)\s+[A-Za-z_$]', 'let/const'),
+                           (r'\bclass\s+[A-Za-z_$]\w*\s*[{e]', 'class'), (r'\.\.\.[A-Za-z_$(\[]', 'spread'),
+                           (r'\bfor\s*\([^)]*\bof\b', 'for-of'), (r'\.(?:includes|startsWith|endsWith|padStart|padEnd|repeat)\(', 'es6 string/array method'),
+                           (r'\bObject\.(?:assign|entries|values)\(', 'es6 Object'), (r'\.(?:find|findIndex)\(', 'es6 find'),
+                           (r'\basync\b|\bawait\b', 'async')):
+        match = re.search(pattern, code)
+        assert not match, (label, code[max(0, match.start() - 60):match.end() + 60])

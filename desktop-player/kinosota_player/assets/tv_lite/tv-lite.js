@@ -23,7 +23,9 @@
     var TOKEN_KEY = 'tg_stream_access_token';
     var SHELF_LIMIT = 20;
     var SEEK_STEP = 30;
-    var CARD_STEP = 172;          /* .lite-card width (150) + margin-right (22) */
+    var CARD_STEP = 189;          /* .lite-card width (167) + margin-right (22) */
+    var SHELF_VISIBLE = 6;        /* whole posters in the shelf window (6 * 167 + 5 * 22 = 1112px) */
+    var GRID_ROW_STEP = 298;      /* poster 250 + title 26 + row gap 22 */
     var REQUEST_TIMEOUT_MS = 20000;
     var EXIT_FALLBACK_MS = 600;
     var BAR_HIDE_MS = 4000;
@@ -1207,8 +1209,9 @@
         /* Pointer hover only moves the highlight: scrolling under a resting cursor would make the focus jump. */
         if (skipScroll) { scheduleLazy(); return; }
         if (row.track) {
-            var maxStart = Math.max(0, row.items.length - 5);
-            var start = Math.min(Math.max(0, row.col - 1), maxStart);
+            /* 0.4.1: the window holds exactly SHELF_VISIBLE whole posters; it scrolls by whole posters only */
+            var maxStart = Math.max(0, row.items.length - SHELF_VISIBLE);
+            var start = Math.min(Math.max(0, row.col - (SHELF_VISIBLE - 1)), maxStart);
             setTransform(row.track, -start * CARD_STEP, 0);
         }
         var top = 0;
@@ -1221,13 +1224,13 @@
         } else if (state.hasFilters) {
             /* two filter rows, then card rows: the first card row shows the whole header, later ones scroll under it */
             var cardRow = state.row - state.filterRowCount;
-            top = cardRow <= 0 ? 0 : 142 + (cardRow - 1) * 273;
+            top = cardRow <= 0 ? 0 : 142 + (cardRow - 1) * GRID_ROW_STEP;
             if (cardRow > 0 && cardRow === 1) top = 142;
         } else {
             if (state.row <= 1) {
                 top = 0;
             } else {
-                top = (state.row - 1) * 273;
+                top = (state.row - 1) * GRID_ROW_STEP;
             }
         }
         setTransform($('lite-scroll'), 0, -top);
@@ -1708,9 +1711,9 @@
     };
     var QUICK_GENRE_NAMES = { boevik: 'Боевик', komedija: 'Комедия', fantastika: 'Фантастика', uzhasy: 'Ужасы', triller: 'Триллер' };
     var NEW_RELEASE_YEAR = new Date().getFullYear();
-    var SHELF_ROW_H = 324;  /* .lite-shelf height 310 + margin 14 */
+    var SHELF_ROW_H = 348;  /* .lite-shelf height 334 + margin 14 */
     var HERO_ROW_H = 344;
-    var QUICK_ROW_H = 70;   /* .lite-quick 56 + margin 14 */
+    var QUICK_ROW_H = 80;   /* .lite-quick 76 + margin 4 */
 
     /* ES5 port of frontend/src/utils/homeGenres.ts mergeHomeGenreCollections: legacy aliases with the same
        display name are merged, the first genre link and the API order stay, duplicate titles are dropped. */
