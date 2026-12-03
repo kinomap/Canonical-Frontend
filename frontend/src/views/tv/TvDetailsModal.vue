@@ -11,13 +11,14 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { apiClient } from '@/api/client'
 import { torrentPlaybackApi, torrentsApi, type ContainerAudioTrack, type TorrentRebuildOutcome, type TorrentSource, type TorrentSourcesView, type TorrentItem } from '@/api/torrents'
-import { PREP_POLL_MS, PREP_PROGRESS, stageLabel, stageOf, type PrepStatusItem } from '@/api/preparation'
+import { PREP_POLL_MS, PREP_PROGRESS, isActiveStage, stageLabel, stageOf, type PrepStatusItem } from '@/api/preparation'
 import { plural } from '@/utils/ruFormat'
 import { libraryApi } from '@/api/library'
 import { posterUrl } from '@/utils/poster'
 import { resolveTvKey, useTvNavigation, type TvRow, type TvSelectTarget } from '@/composables/useTvNavigation'
 import { parseTvPlayTarget, tvPlayerLocation, type TvPlayTarget } from './tvPlayback'
 import { setLibraryKeySaved } from './tvLibraryFlags'
+import TvFlag from './TvFlag.vue'
 import { episodeProgressKey, readEpisodeProgress, seriesProgressKey, type EpisodeProgress } from './tvEpisodeProgress'
 import TvIcon from './TvIcon.vue'
 import type { TvIconName } from './tvIcons'
@@ -52,13 +53,13 @@ const saved = ref<boolean | null>(null)
 // Telegram catalogue: one file per title, so the card shows what is really there (no quality / language choice).
 const catalogQuality = ref('')
 const catalogSize = ref(0)
-// TMDB id of a catalogue title (the server returns it since PR #44): it unlocks the Kinoteka bookmark.
-const catalogTmdbId = ref<number | null>(null)
 // Torrent preparation (the «Смотреть» auto-prepare): live status, polling, the viewer's audio pick.
 const sourcesKnown = ref(false)
 const viewInLibrary = ref<boolean | null>(null)
 const prep = ref<PrepStatusItem | null>(null)
 const preparing = ref(false)
+/** True while the running preparation is a rebuild (drives the «Пересобираем…» label). */
+const prepRebuildActive = ref(false)
 const audioOpen = ref(false)
 const audioIndex = ref(0)
 const audioTrack = ref<number | null>(null)
@@ -73,20 +74,26 @@ const seasons = computed(() => [...new Set(episodes.value.map(item => item.seaso
 const activeSeason = computed(() => seasons.value[seasonIndex.value] ?? seasons.value[0] ?? null)
 const seasonEpisodes = computed(() => episodes.value.filter(item => item.season === activeSeason.value))
 
-/** The Kinoteka record of this title: torrents always have it, catalogue titles when the server gave a TMDB id. */
-const libraryRef = computed<{ kind: 'movie' | 'tv'; id: number } | null>(() => {
+/**
+ * The Kinoteka record of this title. Torrent titles: the TMDB Kinoteka (`movie|tv:<tmdb>`). Telegram-catalogue
+ * titles: the isolated catalogue Kinoteka by the catalogue UUID (`catalog:movie|series:<uuid>`), so the bookmark
+ * works even when the title has no tmdb_id and always matches the flag on the poster.
+ */
+interface LibraryRef { source: 'torrent' | 'catalog'; kind: 'movie' | 'tv' | 'series'; id: number | string; wire: string; key: string }
+const libraryRef = computed<LibraryRef | null>(() => {
   const current = target.value
   if (!current) return null
-  if (current.src === 'torrent') return { kind: current.kind, id: Number(current.id) }
-  return catalogTmdbId.value ? { kind: current.kind === 'movie' ? 'movie' : 'tv', id: catalogTmdbId.value } : null
+  if (current.src === 'torrent') return { source: 'torrent', kind: current.kind, id: Number(current.id), wire: `${current.kind}:${current.id}`, key: `${current.kind}:${current.id}` }
+  const kind = current.kind === 'movie' ? 'movie' : 'series'
+  return { source: 'catalog', kind, id: current.id, wire: `${kind}:${current.id}`, key: `catalog:${kind}:${current.id}` }
 })
 
 const actions = computed<DetailsAction[]>(() => [
   { id: 'watch', label: isSeries.value ? 'Смотреть' : 'Смотреть фильм', icon: 'play' },
   ...(libraryRef.value
-    ? [{ id: 'bookmark' as const, label: saved.value ? 'В Кинотеке' : 'В закладки / Кинотеку', icon: (saved.value ? 'check' : 'bookmark') as TvIconName }]
+    ? [{ id: 'bookmark' as const, label: saved.value ? 'В Кинотеке' : 'В Кинотеку', icon: (saved.value ? 'check' : 'bookmark') as TvIconName }]
     : []),
-  ...(isTorrent.value ? [{ id: 'rebuild' as const, label: 'Пересобрать', icon: 'refresh' as TvIconName, title: 'Пересобрать источник' }] : []),
+  ...(isTorrent.value ? [{ id: 'rebuild' as const, label: preparing.value && prepRebuildActive.value ? 'Пересобираем…' : 'Пересобрать источник', icon: 'refresh' as TvIconName, title: 'Пересобрать источник' }] : []),
 ])
 
 function qualityRank(source: TorrentSource): number {
@@ -287,7 +294,10 @@ const readyLine = computed(() => {
 const prepPercent = computed(() => {
   const item = prep.value
   if (!item) return 0
-  const value = typeof item.progress === 'number' ? item.progress : (PREP_PROGRESS[item.status] ?? 0)
+  // A release of the chosen quality / voice that is queued or loading reports its own live progress.
+  const live = resolveSource(prepEpisode)
+  const own = live && (live.state === 'queued' || live.state === 'loading') && typeof live.progress === 'number' && live.progress > 0 && live.progress < 100 && live.progress !== 1 ? live.progress : null
+  const value = own ?? (typeof item.progress === 'number' ? item.progress : (PREP_PROGRESS[item.status] ?? 0))
   return Math.max(0, Math.min(100, Math.round(value > 0 && value <= 1 ? value * 100 : value)))
 })
 const prepText = computed(() => (prep.value ? stageLabel(prep.value) : '') || 'Подготовка…')
@@ -412,6 +422,14 @@ function stopPrep() {
   pollTimer = undefined
   preparing.value = false
   prepRebuild = false
+  prepRebuildActive.value = false
+}
+
+/** The server is already preparing / rebuilding this title (also when somebody else started it). */
+function serverBusy(view: Pick<TorrentSourcesView, 'sources' | 'status' | 'rebuilding' | 'discovering'> | null | undefined): boolean {
+  if (!view) return false
+  return !!view.rebuilding || !!view.discovering || isActiveStage(view.status)
+    || (view.sources ?? []).some(source => source.state === 'queued' || source.state === 'loading')
 }
 
 function applySources(view: TorrentSourcesView) {
@@ -426,7 +444,8 @@ function applySources(view: TorrentSourcesView) {
 
 async function startPrepare(episode?: DetailsEpisode) {
   const current = target.value
-  if (!current || current.src !== 'torrent' || preparing.value) return
+  if (!current || current.src !== 'torrent') return
+  if (preparing.value) { if (!prepRebuild) prepAutoplay = true; return }
   const gen = ++prepGen
   preparing.value = true
   prepEpisode = episode ?? null
@@ -508,6 +527,7 @@ async function rebuildSource() {
   prepEpisode = current.kind === 'tv' ? (focusedEpisode.value ?? continueEpisode.value ?? seasonEpisodes.value[0] ?? null) : null
   prepAutoplay = false
   prepRebuild = true
+  prepRebuildActive.value = true
   prepPolls = 0
   prepDead = 0
   prep.value = { status: 'searching', playable: false, progress: PREP_PROGRESS.searching, label: REBUILD_MESSAGES.rebuilding }
@@ -515,11 +535,14 @@ async function rebuildSource() {
     const { rebuild: outcome, ...fresh } = await torrentPlaybackApi.rebuild(current.kind, Number(current.id), selectedSourceId.value)
     if (gen !== prepGen) return
     applySources(fresh as TorrentSourcesView)
-    if (!fresh.rebuilding) {
+    if ((fresh as TorrentSourcesView).status) prep.value = (fresh as TorrentSourcesView).status
+    // `busy` / `cooldown` with a build already running on the server keeps the live bar going.
+    if (!serverBusy(fresh as TorrentSourcesView)) {
       stopPrep()
       showNotice(REBUILD_MESSAGES[outcome] ?? REBUILD_MESSAGES.rebuilding)
       return
     }
+    if (outcome === 'busy' || outcome === 'cooldown') showNotice(REBUILD_MESSAGES[outcome])
   } catch (error) {
     if (gen !== prepGen) return
     stopPrep()
@@ -534,9 +557,11 @@ async function toggleBookmark() {
   if (!record) return
   const next = !saved.value
   try {
-    const result = await libraryApi.set(record.kind, record.id, next)
+    const result = record.source === 'catalog'
+      ? await libraryApi.set(record.kind as 'movie' | 'series', record.id, next, 'catalog')
+      : await libraryApi.set(record.kind as 'movie' | 'tv', record.id, next)
     saved.value = result.saved
-    setLibraryKeySaved(`${record.kind}:${record.id}`, result.saved)
+    setLibraryKeySaved(record.key, result.saved)
     showNotice(result.saved ? 'Добавлено в Кинотеку' : 'Убрано из Кинотеки')
   } catch (error) {
     const code = (error as { status?: number } | null)?.status
@@ -629,6 +654,23 @@ function torrentEpisodes(view: TorrentSourcesView | null, detail: TorrentItem | 
   return (detail?.season_list ?? []).filter(s => s.season > 0).flatMap(s => Array.from({ length: s.episodes }, (_, i) => make(s.season, i + 1)))
 }
 
+/** Opening a title that is already queued / loading / rebuilding on the server: the bar and the poll start by themselves. */
+let openedView: TorrentSourcesView | null = null
+function resumeActivePrep() {
+  const view = openedView
+  if (!view || preparing.value || !serverBusy(view)) return
+  const gen = ++prepGen
+  preparing.value = true
+  prepEpisode = null
+  prepAutoplay = false
+  prepRebuild = !!view.rebuilding
+  prepRebuildActive.value = prepRebuild
+  prepPolls = 0
+  prepDead = 0
+  prep.value = view.status ?? { status: 'searching', playable: false, progress: PREP_PROGRESS.searching }
+  pollTimer = setTimeout(() => { void pollPrep(gen) }, PREP_POLL_MS)
+}
+
 async function load() {
   const current = target.value
   if (!current) { status.value = 'error'; return }
@@ -644,6 +686,7 @@ async function load() {
       applyTorrent(detail.value)
       const sourcesView = view.status === 'fulfilled' ? view.value : null
       sources.value = sourcesView?.sources ?? []
+      openedView = sourcesView
       sourcesKnown.value = !!sourcesView
       viewInLibrary.value = typeof sourcesView?.in_library === 'boolean' ? sourcesView.in_library : null
       selectedSourceId.value = sourcesView?.selected_source_id ?? sortSources(sources.value)[0]?.source_id ?? null
@@ -662,7 +705,6 @@ async function load() {
       overview.value = movie.overview ?? ''
       catalogQuality.value = movie.quality ?? ''
       catalogSize.value = movie.file_size ?? 0
-      catalogTmdbId.value = movie.tmdb_id ?? null
     } else {
       const series = await apiClient.getSeriesDetail(current.id)
       title.value = series.title
@@ -673,7 +715,6 @@ async function load() {
       rating.value = series.rating && series.rating > 0 ? series.rating : null
       genres.value = (series.genres ?? []).map(g => g.name)
       overview.value = series.overview ?? ''
-      catalogTmdbId.value = series.tmdb_id ?? null
       episodes.value = [...series.seasons]
         .sort((a, b) => a.season_number - b.season_number)
         .flatMap(season => [...season.episodes]
@@ -684,12 +725,14 @@ async function load() {
     const record = libraryRef.value
     if (current.src === 'catalog' && record) {
       try {
-        const membership = await libraryApi.membership([`${record.kind}:${record.id}`])
-        saved.value = membership.saved.includes(`${record.kind}:${record.id}`)
+        const membership = await libraryApi.membership([record.wire], 'catalog')
+        saved.value = membership.saved.includes(record.wire)
+        setLibraryKeySaved(record.key, saved.value)
       } catch { saved.value = null }
     }
     if (isSeries.value) progress.value = readEpisodeProgress(seriesProgressKey(current))
     status.value = 'ready'
+    if (current.src === 'torrent') resumeActivePrep()
     const resume = continueEpisode.value
     if (resume) {
       const season = seasons.value.indexOf(resume.season)
@@ -761,7 +804,7 @@ defineExpose({ load, play })
               :key="action.id"
               type="button"
               class="tv-details-btn"
-              :class="{ primary: action.id === 'watch', 'icon-only': action.id === 'rebuild', busy: action.id === 'rebuild' && preparing, 'tv-focused': nav.isFocused('actions', index) }"
+              :class="{ primary: action.id === 'watch', busy: action.id === 'rebuild' && preparing, 'tv-focused': nav.isFocused('actions', index) }"
               :title="action.title"
               :aria-label="action.title ?? action.label"
               :data-tv-key="`actions:${index}`"
@@ -769,7 +812,7 @@ defineExpose({ load, play })
               @click="onSelect({ area: 'content', rowId: 'actions', index })"
             >
               <TvIcon v-if="action.icon" class="tv-details-btn-icon" :name="action.icon" size="1.2em" />
-              <span :class="{ 'tv-sr-only': action.id === 'rebuild' }">{{ action.label }}</span>
+              <span class="tv-details-btn-label">{{ action.label }}</span>
             </button>
           </div>
           <div v-if="isTorrent" class="tv-details-panel" data-testid="tv-details-panel">
@@ -800,7 +843,7 @@ defineExpose({ load, play })
                   :data-tv-key="`language:${index}`"
                   :data-testid="`tv-details-${chip.id.replace(':', '-')}`"
                   @click="onSelect({ area: 'content', rowId: 'language', index })"
-                >{{ chip.label }}</button>
+                ><TvFlag :code="chip.id.slice(2)" />{{ chip.label }}</button>
                 <button
                   type="button"
                   class="tv-details-pill"
@@ -979,10 +1022,10 @@ defineExpose({ load, play })
 .tv-details-pill.active { background: rgba(244, 212, 94, 0.18); color: #f4d45e; }
 .tv-details-pill.off { opacity: 0.4; text-decoration: line-through; }
 .tv-details-pill.off-static { opacity: 0.4; cursor: default; }
-.tv-details-btn.icon-only { padding: 1.4vh 1.4vw; }
-.tv-sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .tv-details-pill { display: inline-flex; align-items: center; gap: 0.4em; }
 .tv-details-btn.busy { opacity: 0.7; }
+/* Three text buttons (+ optional HD) must wrap, never run past the right edge of the screen. */
+.tv-details-actions { flex-wrap: wrap; }
 
 /* Episodes: grey = watched, yellow = new, framed + ▶ = where to continue. */
 .tv-details-episode.watched { opacity: 0.55; }

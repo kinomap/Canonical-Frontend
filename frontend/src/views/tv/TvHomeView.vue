@@ -24,6 +24,7 @@ import { setPortalMode } from './tvPortalMode'
 import { genreItemCard } from './tvShowcases'
 import { ensureLibraryMembership, isYellowKey, toggleCardFlagWithNotice } from './tvLibraryFlags'
 import { tvDetailsLocation } from './tvPlayback'
+import { posterUrl } from '@/utils/poster'
 
 interface TvShelfModel { id: string; title: string; cards: TvCard[] }
 
@@ -163,7 +164,7 @@ async function pickHero(item: MovieSummary | null) {
   if (!item) { heroLoading.value = false; return }
   const card = genreItemCard(item)
   heroCard.value = card
-  let detail: { backdrop?: string | null; overview?: string } = {}
+  let detail: { backdrop?: string | null; backdrop_url?: string | null; overview?: string } = {}
   try {
     detail = (card.play.kind === 'series' ? await apiClient.getSeriesDetail(item.id) : await apiClient.getMovie(item.id)) as typeof detail
   } catch { /* hero still shows with the poster-less gradient */ }
@@ -173,7 +174,7 @@ async function pickHero(item: MovieSummary | null) {
     year: item.year,
     rating: item.rating,
     overview: detail.overview,
-    backdrop: detail.backdrop ?? null,
+    backdrop: posterUrl(detail.backdrop ?? (detail as { backdrop_url?: string | null }).backdrop_url ?? null) ?? null,
     genres: item.genres ?? [],
   }
   heroLoading.value = false

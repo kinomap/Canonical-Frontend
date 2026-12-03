@@ -11,6 +11,7 @@ vi.mock('@/api/torrents', async (importOriginal) => {
   return { ...actual, torrentsApi: { genres: api.genres } }
 })
 
+import { setPortalMode } from '@/views/tv/tvPortalMode'
 import TvGenresView from '@/views/tv/TvGenresView.vue'
 import { genreIcon, genreTheme } from '@/views/tv/tvGenres'
 import { containsEmoji } from '@/views/tv/tvIcons'
@@ -39,6 +40,7 @@ const focused = () => wrapper!.findAll('.tv-focused').map(el => el.attributes('d
 describe('TvGenresView.vue', () => {
   beforeEach(async () => {
     Element.prototype.scrollIntoView = vi.fn()
+    sessionStorage.clear(); setPortalMode('tg')
     api.listGenres.mockReset().mockResolvedValue(NAMES.map((name, i) => ({ id: i + 1, name, slug: SLUGS[i] })))
     api.genres.mockReset().mockImplementation((kind: string) => Promise.resolve({ items: kind === 'movie'
       ? [{ id: 28, name: 'боевик' }, { id: 18, name: 'драма' }, { id: 16, name: 'мультфильм' }]
@@ -67,8 +69,8 @@ describe('TvGenresView.vue', () => {
     expect(wrapper!.get('[data-testid="tv-genre-animation"]').find('svg[data-icon="sparkles"]').exists()).toBe(true)
     expect(wrapper!.get('[data-testid="tv-genre-action"]').classes()).toContain('theme-fire')
     expect(containsEmoji(wrapper!.text())).toBe(false)
-    expect(wrapper!.get('[data-testid="tv-genres-tab-catalog"]').classes()).toContain('active')
-    expect(focused()).toEqual(['tabs:0'])
+    expect(wrapper!.find('[data-testid^="tv-genres-tab"]').exists()).toBe(false)
+    expect(wrapper!.get('[data-testid="tv-genres-heading"]').text()).toContain('Telegram')
   })
 
   it('maps genre names to vector stickers and gradients with a fallback', () => {
@@ -83,7 +85,6 @@ describe('TvGenresView.vue', () => {
 
   it('moves freely over the grid with the arrows, keeping the column, with the neon focus', async () => {
     await mountGenres()
-    press('ArrowDown'); await nextTick()
     expect(focused()).toEqual(['g0:0'])
     press('ArrowRight'); press('ArrowRight'); await nextTick()
     expect(focused()).toEqual(['g0:2'])
@@ -94,37 +95,37 @@ describe('TvGenresView.vue', () => {
     press('ArrowUp'); await nextTick()
     expect(focused()).toEqual(['g1:1'])
     expect(wrapper!.get('[data-tv-key="g1:1"]').classes()).toContain('tv-genre-card')
-    press('ArrowUp'); press('ArrowUp'); await nextTick()
-    expect(focused()).toEqual(['tabs:0'])
   })
 
   it('OK opens the showcase of the chosen catalogue genre', async () => {
     await mountGenres()
-    press('ArrowDown'); press('ArrowDown'); press('ArrowRight'); press('ArrowRight'); await nextTick()
+    press('ArrowRight'); press('ArrowRight'); press('ArrowDown'); await nextTick()
     expect(focused()).toEqual(['g1:2'])
     press('Enter'); await flushPromises()
     expect(router.currentRoute.value.path).toBe('/tv/genres/catalog/drama')
     expect(router.currentRoute.value.query).toEqual({ name: 'Драма' })
   })
 
-  it('switches to the torrent genres (TMDB films + series merged) and opens one with both kinds', async () => {
-    await mountGenres()
-    press('ArrowRight'); await flushPromises(); await nextTick()
+  it('the torrents mode shows ONLY torrent genres (TMDB films + series merged), no way to the other mode', async () => {
+    await mountGenres('torrents')
+    expect(api.listGenres).not.toHaveBeenCalled()
     expect(api.genres).toHaveBeenCalledWith('movie')
     expect(api.genres).toHaveBeenCalledWith('tv')
-    expect(router.currentRoute.value.query).toEqual({ source: 'torrents' })
-    expect(wrapper!.get('[data-testid="tv-genres-tab-torrents"]').classes()).toContain('active')
+    expect(wrapper!.get('[data-testid="tv-genres-heading"]').text()).toContain('Торренты')
+    expect(wrapper!.find('[data-testid^="tv-genres-tab"]').exists()).toBe(false)
     expect(wrapper!.findAll('.tv-genre-card').map(el => el.attributes('data-testid'))).toEqual(['tv-genre-28', 'tv-genre-18', 'tv-genre-16', 'tv-genre-10765'])
-    press('ArrowDown'); press('ArrowRight'); await nextTick()
+    press('ArrowRight'); await nextTick()
     press('Enter'); await flushPromises()
     expect(router.currentRoute.value.path).toBe('/tv/genres/torrents/18')
     expect(router.currentRoute.value.query).toEqual({ name: 'Драма', kinds: 'movie,tv' })
   })
 
-  it('opens straight on the torrent tab from the menu entry «Торрент-жанры»', async () => {
-    await mountGenres('torrents')
+  it('without ?source the remembered portal mode decides (never a hard-wired catalogue)', async () => {
+    setPortalMode('torrents')
+    await router.push('/tv/genres')
+    wrapper = mount(TvGenresView, { global: { plugins: [router] }, attachTo: document.body })
+    await flushPromises(); await nextTick()
     expect(api.listGenres).not.toHaveBeenCalled()
-    expect(focused()).toEqual(['tabs:1'])
     expect(wrapper!.findAll('.tv-genre-card')).toHaveLength(4)
   })
 

@@ -164,6 +164,7 @@ function focusedCard(): TvCard | undefined {
 
 /** Physical keyboard / TV text entry: printable characters go straight into the query. */
 function onType(event: KeyboardEvent) {
+  if (nav.menuOpen.value) return   // the open side menu owns the remote: no stray characters in the query
   if (isYellowKey(event)) {
     const card = focusedCard()
     if (card) { event.preventDefault(); void toggleCardFlagWithNotice(card, showNotice, router) }
