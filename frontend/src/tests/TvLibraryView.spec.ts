@@ -3,9 +3,9 @@ import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { createRouter, createMemoryHistory, type Router } from 'vue-router'
 import { nextTick } from 'vue'
 
-const h = vi.hoisted(() => ({ list: vi.fn(), authed: { value: true } }))
+const h = vi.hoisted(() => ({ list: vi.fn(), set: vi.fn(), authed: { value: true } }))
 
-vi.mock('@/api/library', () => ({ libraryApi: { list: h.list, membership: vi.fn(), set: vi.fn() } }))
+vi.mock('@/api/library', () => ({ libraryApi: { list: h.list, membership: vi.fn(), set: h.set } }))
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ isAuthenticated: { get value() { return h.authed.value } } }) }))
 
 import TvLibraryView from '@/views/tv/TvLibraryView.vue'
@@ -75,6 +75,27 @@ describe('TvLibraryView.vue (/tv/library)', () => {
     press('Enter'); await flushPromises()
     expect(router.currentRoute.value.path).toBe('/tv/details')
     expect(router.currentRoute.value.query.src).toBe('torrent')
+  })
+
+  it('every poster carries a gold flag; a click removes the title and refreshes the counts', async () => {
+    h.set.mockResolvedValue({ saved: false })
+    await mountAt()
+    const flags = wrapper!.findAll('[data-testid="tv-card-flag"]')
+    expect(flags).toHaveLength(3)
+    expect(flags[0].classes()).toContain('is-on')
+    await flags[0].trigger('click'); await flushPromises()
+    expect(h.set).toHaveBeenCalledWith('movie', 1, false)
+    expect(wrapper!.findAll('.tv-lib-card')).toHaveLength(2)
+    expect(wrapper!.findAll('[data-testid="tv-lib-kind"]').map(el => el.text())).toEqual(['Все2', 'Фильмы1', 'Сериалы1'])
+  })
+
+  it('the yellow key removes the focused poster from the Kinoteka', async () => {
+    h.set.mockResolvedValue({ saved: false })
+    await mountAt()
+    press('ArrowDown'); press('ArrowDown'); await nextTick()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Yellow', keyCode: 405, bubbles: true, cancelable: true })); await flushPromises()
+    expect(h.set).toHaveBeenCalledWith('movie', 1, false)
+    expect(wrapper!.findAll('.tv-lib-card')).toHaveLength(2)
   })
 
   it('an empty Kinoteka names the type and offers the catalogue', async () => {

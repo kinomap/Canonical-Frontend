@@ -17,6 +17,7 @@ import { TV_MENU_ITEMS } from './tvMenu'
 import { useTvMenu } from './useTvMenu'
 import { torrentCard, type TvCard } from './tvCards'
 import { tvDetailsLocation } from './tvPlayback'
+import { cardLibraryKey, isCardSaved, isYellowKey, setLibraryKeySaved, toggleCardFlagWithNotice } from './tvLibraryFlags'
 
 const GRID_COLUMNS = 6
 const KINDS: { kind?: TorrentKind; label: string }[] = [{ label: 'Все' }, { kind: 'movie', label: 'Фильмы' }, { kind: 'tv', label: 'Сериалы' }]
@@ -83,6 +84,7 @@ async function load() {
     const page = await libraryApi.list(1, kind.value, sort.value)
     if (version !== generation) return
     cards.value = (page.items ?? []).map(torrentCard)
+    for (const card of cards.value) { const key = cardLibraryKey(card); if (key) setLibraryKeySaved(key, true) }
     counts.value = page.counts ?? null
     status.value = 'ready'
   } catch (error) {
@@ -132,6 +134,26 @@ function openGrid(rowId: string, index: number) {
   if (card) void router.push(tvDetailsLocation(card.play))
 }
 
+/** Un-flag (or re-flag) a poster; removing drops the card from the grid and refreshes the counts. */
+async function flagCard(card: TvCard | undefined) {
+  if (!card) return
+  const wasSaved = isCardSaved(card)
+  await toggleCardFlagWithNotice(card, showNotice, router)
+  if (wasSaved && !isCardSaved(card)) {
+    cards.value = cards.value.filter(item => item.key !== card.key)
+    if (counts.value && card.libraryKind) counts.value = { ...counts.value, [card.libraryKind]: Math.max(0, counts.value[card.libraryKind] - 1) }
+  }
+}
+
+function onYellowKey(event: KeyboardEvent) {
+  if (!isYellowKey(event) || nav.area.value !== 'content' || !nav.currentRow.value) return
+  const rowId = nav.currentRow.value.id
+  if (!/^g\d+$/.test(rowId)) return
+  const key = nav.focusKey.value ?? ''
+  const card = gridRows.value[Number(rowId.slice(1))]?.[Number(key.slice(key.lastIndexOf(':') + 1))]
+  if (card) { event.preventDefault(); void flagCard(card) }
+}
+
 function onBack(): boolean {
   const back = (router.options.history.state as { back?: unknown } | undefined)?.back
   if (typeof back === 'string' && back.startsWith('/tv') && !back.startsWith('/tv/player')) router.back()
@@ -150,9 +172,11 @@ function onMenuClick(index: number) {
 onMounted(() => {
   document.documentElement.classList.add('tv-mode')
   void load()
+  window.addEventListener('keydown', onYellowKey)
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onYellowKey)
   generation++
   clearTimeout(noticeTimer)
   document.documentElement.classList.remove('tv-mode')
@@ -227,6 +251,18 @@ onBeforeUnmount(() => {
             <span class="tv-lib-poster">
               <img v-if="card.poster" :src="card.poster" alt="" loading="lazy" />
               <span v-else class="tv-lib-fallback">{{ card.title }}</span>
+              <span
+                v-if="cardLibraryKey(card)"
+                class="tv-card-flag"
+                :class="{ 'is-on': isCardSaved(card) }"
+                role="button"
+                data-testid="tv-card-flag"
+                :aria-pressed="isCardSaved(card)"
+                :aria-label="isCardSaved(card) ? 'Убрать из Кинотеки' : 'В Кинотеку'"
+                @click.stop="flagCard(card)"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4.5L5 21V4a1 1 0 0 1 1-1z" /></svg>
+              </span>
             </span>
             <span class="tv-lib-name">{{ card.title }}</span>
             <span class="tv-lib-meta">
@@ -309,6 +345,9 @@ onBeforeUnmount(() => {
 .tv-lib-fallback { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 12px; color: #9ca3af; font-weight: 700; text-align: center; }
 .tv-lib-name { padding: 0 6px; font-size: clamp(15px, 0.95vw, 26px); font-weight: 700; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .tv-lib-meta { display: flex; gap: 0.8em; padding: 0 6px 6px; color: #9ca3af; font-size: clamp(13px, 0.85vw, 22px); }
+.tv-card-flag { position: absolute; top: 6px; right: 6px; display: flex; align-items: center; justify-content: center; width: clamp(26px, 2vw, 48px); height: clamp(26px, 2vw, 48px); border-radius: 8px; background: rgba(7, 8, 11, 0.62); }
+.tv-card-flag svg { width: 62%; height: 62%; fill: none; stroke: #d1d5db; stroke-width: 2; }
+.tv-card-flag.is-on svg { fill: #ffc21a; stroke: #f4d45e; }
 .tv-lib-star { color: #f4d45e; }
 
 .tv-notice {

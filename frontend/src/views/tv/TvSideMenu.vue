@@ -143,6 +143,7 @@ watch(() => props.focusedIndex, async (index) => {
 
 .tv-menu-brand {
   display: flex;
+  overflow: hidden;
   align-items: center;
   gap: 14px;
   flex: none;
@@ -373,5 +374,21 @@ watch(() => props.focusedIndex, async (index) => {
   .tv-menu-status-text {
     transition: none;
   }
+}
+</style>
+
+<style>
+/* Remote focus ring shared by every TV screen (the side menu is mounted on all of them),
+   so a direct open of /tv/library or a showcase keeps a visible focus frame. */
+.tv-layer :focus {
+  outline: none;
+}
+
+.tv-layer .tv-focused {
+  position: relative;
+  z-index: 2;
+  transform: scale(1.05);
+  border-color: #00d2ff !important;
+  box-shadow: 0 0 0 3px #00d2ff, 0 0 28px rgba(0, 210, 255, 0.55), 0 18px 40px rgba(0, 0, 0, 0.7);
 }
 </style>
