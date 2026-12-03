@@ -1969,6 +1969,7 @@ def test_series_card_picks_season_and_episode_and_plays_the_chosen_one(tmp_path)
 var det = { card: { play: { kind: 'tv', id: '1' } }, episodes: [], epStart: -1 };
 var renders = [];
 function renderWatchCard(id) { renders.push(id); }
+function lastWatchedEpisode() { return null; }  // 0.4.0: no watch history in this run
 ''' + block + '''
 var out = {};
 // torrent view: 2 seasons, season 1 has 9 episodes; unplayable and malformed rows are dropped
@@ -2053,6 +2054,11 @@ function openPlayer(card) { opened = card; player.card = card; }
 function closePlayer() { player.card = null; }
 function advanceFromCommercial() {}
 function toast(text) { toasts.push(text); }
+// 0.4.0 helpers outside the extracted slices
+function lastWatchedEpisode() { return null; }
+function trackEpisodeProgress() {}
+function torrentNeedsPreparation(sel) { return !sel; }
+function stopPrepPoll() {}
 var api = {
     torrentSources: function () { return Promise.resolve({ episodes: [{ season: 1, episode: 1 }, { season: 2, episode: 3 }, { season: 2, episode: 4 }] }); },
     torrentTicket: function (body) { tickets.push(JSON.parse(JSON.stringify(body))); if (failSource && body.source_id) return Promise.reject(new Error('file_not_found')); return Promise.resolve({ stream_url: 'https://node/x' }); },
@@ -2341,7 +2347,7 @@ def test_copy_tv_log_button_puts_a_clean_timeline_on_the_clipboard_and_in_the_lo
         w.tv.diag_button.click()
     text = QApplication.clipboard().text()
     lines = text.splitlines()
-    assert lines[0].startswith('KINOSOTA Player 0.3.9') and 'intro_open' in lines[1] and lines[2].split()[0] == '1480'
+    assert lines[0].startswith('KINOSOTA Player 0.4.0') and 'intro_open' in lines[1] and lines[2].split()[0] == '1480'
     assert 'veil_fade' in lines[3] and lines[3].split()[0] == '6600' and 'ms=650' in lines[3]
     assert 'SECRET' not in text and 'tg-node' not in text and 'abc' not in text
     assert '3' in w.tv.message.text() and 'SECRET' not in caplog.text and 'intro_ev7_frame' in caplog.text
@@ -2923,11 +2929,11 @@ def test_pre_roll_ends_at_duration_minus_quarter_second_and_pre_eos_is_scheduled
     assert "reportTvDiag('seam'" in source and 'black_ms=' in source
 
 
-def test_version_is_039_and_the_tv_lite_cache_busters_stay():
+def test_version_is_040_and_the_tv_lite_cache_busters_move():
     from kinosota_player import __version__
     html = (ASSETS / 'index.html').read_text(encoding='utf-8')
-    assert __version__ == '0.3.9'
-    assert 'tv-lite.js?v=16' in html and 'tv-lite.css?v=16' in html and 'v=15' not in html
+    assert __version__ == '0.4.0'
+    assert 'tv-lite.js?v=40' in html and 'tv-lite.css?v=40' in html and 'v=16' not in html
 
 
 def test_diag_timeline_is_split_per_play_and_pc_events_land_on_the_tv_clock():
@@ -3099,3 +3105,225 @@ def test_no_phone_check_texts_and_no_bare_container_stylesheets_remain():
         assert 'tv_probe_field' not in text and 'fw_probe_field' not in text and '_until_reached' not in text, p.name
         for rule in re.findall(r"setStyleSheet\(\s*'([^']*)'\s*\)", text):
             assert '{' in rule or not re.match(r'\s*background', rule), (p.name, rule)
+
+
+# ── 0.4.0 TV portal parity (TZ_TV_PORTAL_PARITY_040) ─────────────────────────────────────────────────────
+
+def _js_function(source, name):
+    """Return `function name(...) { ... }` from tv-lite.js by brace matching (strings / comments are simple there)."""
+    start = source.index('    function ' + name + '(')
+    i = source.index('{', start)
+    depth, quote = 0, ''
+    while True:
+        c = source[i]
+        if quote:
+            if c == '\\':
+                i += 1
+            elif c == quote:
+                quote = ''
+        elif c in '\'"':
+            quote = c
+        elif c == '{':
+            depth += 1
+        elif c == '}':
+            depth -= 1
+            if depth == 0:
+                return source[start:i + 1]
+        i += 1
+
+
+def _run_js(tmp_path, prelude, names, body):
+    source = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    script = tmp_path / 'parity.js'
+    script.write_text('"use strict";\n' + prelude + '\n' + '\n'.join(_js_function(source, n) for n in names) + '\nvar out = {};\n' + body
+                      + '\nconsole.log(JSON.stringify(out));\n', encoding='utf-8')
+    result = subprocess.run([shutil.which('node'), str(script)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+def test_040_left_menu_seam_icons_only_rail_and_kinoteka_item():
+    css = (ASSETS / 'tv-lite.css').read_text(encoding='utf-8')
+    html = (ASSETS / 'index.html').read_text(encoding='utf-8')
+    js = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    logo = css[css.index('.lite-logo {'):css.index('}', css.index('.lite-logo {'))]
+    topbar = css[css.index('.lite-topbar {'):css.index('}', css.index('.lite-topbar {'))]
+    viewport = css[css.index('.lite-viewport {'):css.index('}', css.index('.lite-viewport {'))]
+    assert 'height: 60px' in logo and 'box-sizing: border-box' in logo
+    assert 'height: 60px' in topbar and 'top: 60px' in viewport and 'height: 660px' in viewport
+    label = css[css.index('.lite-menu-label {'):css.index('}', css.index('.lite-menu-label {'))]
+    assert 'display: none' in label
+    assert '.lite-sidebar.is-expanded .lite-menu-label { display: inline-block; }' in css
+    assert '.lite-sidebar .wordmark { display: none; }' in css
+    assert 'data-id="library"' in html and '>Кинотека<' in html
+    assert "var MENU_ITEMS = ['search', 'home', 'movies', 'series', 'torrents', 'genres', 'library', 'auth', 'exit'];" in js
+    assert html.index('data-id="genres"') < html.index('data-id="library"') < html.index('data-id="auth"')
+
+
+def test_040_home_and_torrent_front_page_follow_the_site_order():
+    js = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    home = _js_function(js, 'loadHome')
+    assert home.index("id: 'newest', title: 'Новинки'") < home.index('mergeHomeGenreCollections(home.by_genre')
+    assert "buildHomeRows(state.hero, shelves, true)" in home and "'popular', title: 'Популярное'" not in home
+    rows = _js_function(js, 'buildHomeRows')
+    assert rows.index("state.rows.push({ id: 'hero'") < rows.index('renderQuickRow()') < rows.index('renderShelf(')
+    torrents = _js_function(js, 'loadTorrentHome')
+    assert torrents.index("title: 'Популярное'") < torrents.index("title: 'Новинки ' + NEW_RELEASE_YEAR") < torrents.index("title: 'Сериалы'")
+    assert "loadTorrentHome();" in _js_function(js, 'switchView')
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_040_merge_home_genre_collections_matches_the_site(tmp_path):
+    out = _run_js(tmp_path, '', ['mergeHomeGenreCollections'], '''
+var rows = [
+  { genre: { id: 1, slug: 'boevik', name: 'Боевик' }, movies: [{ id: 1 }, { id: 2 }] },
+  { genre: { id: 9, slug: 'action', name: '  Боевик ' }, movies: [{ id: 2 }, { id: 3 }, { id: 3, type: 'series' }] },
+  { genre: { id: 2, slug: 'komedija', name: 'Комедия' }, movies: [{ id: 4 }] }
+];
+var merged = mergeHomeGenreCollections(rows);
+out.names = merged.map(function (r) { return r.genre.name + '/' + r.genre.slug; });
+out.ids = merged[0].movies.map(function (m) { return (m.type || 'movie') + ':' + m.id; });
+''')
+    assert out['names'] == ['Боевик/boevik', 'Комедия/komedija']
+    assert out['ids'] == ['movie:1', 'movie:2', 'movie:3', 'series:3']
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_040_poster_flag_toggles_kinoteka_with_put_and_delete(tmp_path):
+    out = _run_js(tmp_path, '''
+var calls = [], toasts = [], token = 'tok';
+function readToken() { return token; }
+function toast(t) { toasts.push(t); }
+function addClass(n, c) { n.cls[c] = true; } function removeClass(n, c) { delete n.cls[c]; }
+var det = { card: null }, state = { view: 'home', detailsOpen: false, mode: 'browse', rows: [] };
+var pending = [];
+var api = {
+  favoriteAdd: function (k, id) { calls.push('PUT ' + k + ':' + id); return { then: function (ok) { pending.push(ok); return { 'catch': function () {} }; } }; },
+  favoriteRemove: function (k, id) { calls.push('DELETE ' + k + ':' + id); return { then: function (ok) { pending.push(ok); return { 'catch': function () {} }; } }; }
+};
+var MEMBERSHIP_CHUNK = 60;
+var libraryFlags = { nodes: {}, saved: {}, asked: {}, busy: {}, owner: 'tok' };
+function renderWatchCard() {} function loadLibraryView() {}
+''', ['libraryKeyOf', 'libraryRefOf', 'libraryOwnerCheck', 'setLibrarySaved', 'libraryChanged', 'toggleLibrary', 'toggleCardFlag'], '''
+var node = { cls: {} };
+libraryFlags.nodes['tv:1399'] = [node];
+var card = { lib: libraryRefOf('tv', 1399) };
+toggleCardFlag(card); out.on = !!node.cls['is-on']; pending.shift()();
+toggleCardFlag(card); out.off = !node.cls['is-on']; pending.shift()();
+token = ''; toggleCardFlag(card);
+out.calls = calls; out.toasts = toasts; out.badRef = libraryRefOf('movie', 'abc');
+''')
+    assert out['calls'] == ['PUT tv:1399', 'DELETE tv:1399']
+    assert out['on'] and out['off'] and out['badRef'] is None
+    assert out['toasts'][:2] == ['Добавлено в Кинотеку', 'Убрано из Кинотеки']
+    assert 'Войдите' in out['toasts'][2]
+
+
+def test_040_flags_are_on_every_poster_and_gold_when_saved():
+    js = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    css = (ASSETS / 'tv-lite.css').read_text(encoding='utf-8')
+    assert 'var flag = flagNode(card);' in _js_function(js, 'posterNode')
+    assert "lib: libraryRefOf('movie', movie.tmdb_id)" in js and "lib: libraryRefOf('tv', series.tmdb_id)" in js
+    assert "lib: libraryRefOf(item.kind === 'tv' ? 'tv' : 'movie', item.tmdb_id)" in js
+    assert '.lite-card-flag.is-on svg { fill: #ffce21; stroke: #ffce21; }' in css
+    assert "if (code === 405 || (isOrsay && code === 21)) return 'flag';" in js
+    assert "'/account/library?page=1&size=48'" in js
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_040_seeds_declension_quality_grid_and_und_language(tmp_path):
+    out = _run_js(tmp_path, '''
+var QUALITY_OTHER = 'Другое';
+function qualityLabel(s) { return s.quality; }
+function resolutionOf(label) { var m = /(\\d{3,4})p/.exec(label || ''); return m ? Number(m[1]) : (/4k/i.test(label) ? 2160 : 0); }
+function langCodeOf(s) { return s.languages && s.languages.length ? s.languages[0] : null; }
+function hasLang(s, code) { return (s.languages || []).indexOf(code) !== -1; }
+''', ['seedsText', 'qualityBucket', 'matchLang', 'langOf'], '''
+out.seeds = [0, 1, 2, 5, 11, 21, 22, 112, 124].map(seedsText);
+out.q = ['2160p HDR', '4K', '1080p WEB-DL', '720p', '480p', 'DVDRip'].map(function (q) { return qualityBucket({ quality: q }); });
+out.und = [matchLang({ languages: [] }, 'und'), matchLang({ languages: ['ru'] }, 'und'), langOf({ languages: [] }), langOf({ languages: ['en'] })];
+''')
+    assert out['seeds'] == ['0 сидов', '1 сид', '2 сида', '5 сидов', '11 сидов', '21 сид', '22 сида', '112 сидов', '124 сида']
+    assert out['q'] == ['2160p', '2160p', '1080p', '720p', '480p', 'Другое']
+    assert out['und'] == [True, False, 'und', 'en']
+
+
+def test_040_details_unify_tg_and_torrent_and_prepare_on_watch():
+    js = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    html = (ASSETS / 'index.html').read_text(encoding='utf-8')
+    card = _js_function(js, 'renderWatchCard')
+    assert "lWrap.appendChild(pillNode('🔊 Аудио', false, true));" in card  # TG: empty, inactive
+    assert "setText(ready, 'Готово к просмотру');" in card
+    assert "'Готово: старт ' + sel.start_ms + ' мс'" in card and 'renderPrepBar();' in card
+    play = _js_function(js, 'playSelected')
+    assert 'torrentNeedsPreparation(det.selected)' in play and 'copy.audioPref' in play
+    prep = _js_function(js, 'startTorrentPreparation')
+    assert 'api.favoriteAdd(' in prep and 'api.torrentDiscover(kind, id)' in prep and 'api.torrentPrepare(sel.source_id)' in prep
+    assert 'var PREP_POLL_MS = 2500;' in js
+    assert 'id="lite-details-prep"' in html and 'id="lite-audio-modal"' in html
+    assert html.index('id="lite-details-ready"') < html.index('id="lite-details-prep"')
+    assert 'openAudioModal();' in _js_function(js, 'cycleAudio')
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_040_watched_episodes_grey_new_yellow_and_the_last_one_highlighted(tmp_path):
+    out = _run_js(tmp_path, '''
+var store = {};
+var window = { localStorage: { getItem: function (k) { return k in store ? store[k] : null; }, setItem: function (k, v) { store[k] = v; } } };
+var WATCHED_KEY = 'kinosota.tv.watched.v1', WATCHED_MAX_SERIES = 80;
+''', ['seriesWatchKey', 'readWatchedMap', 'writeWatchedMap', 'watchedOf', 'noteEpisode', 'episodeStateClass', 'lastWatchedEpisode'], '''
+var card = { play: { src: 'catalog', kind: 'series', id: '42' } };
+noteEpisode(card, { season: 1, episode: 1 }, true);
+noteEpisode(card, { season: 1, episode: 2 }, false);
+var w = watchedOf(card);
+out.states = [{ season: 1, episode: 1 }, { season: 1, episode: 2 }, { season: 1, episode: 3 }].map(function (e) { return episodeStateClass(w, e); });
+out.last = lastWatchedEpisode(card, [{ season: 1, episode: 1 }, { season: 1, episode: 2 }]);
+''')
+    assert out['states'] == ['is-ep-seen', 'is-ep-last', 'is-ep-new']
+    assert out['last'] == {'season': 1, 'episode': 2}
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_040_orsay_audio_streams_fall_back_to_plugin_execute(tmp_path):
+    out = _run_js(tmp_path, '''
+var executed = [];
+var nativeSession = { kind: 'orsay', av: { }, plugin: { Execute: function (name, a, b) { executed.push([name, a, b === undefined ? null : b]); return name === 'GetTotalNumOfStreamID' ? 2 : 1; } } };
+''', ['orsayStreamCaller'], '''
+var call = orsayStreamCaller();
+out.total = call('GetTotalNumOfStreamID', 1);
+out.set = call('SetStreamID', 1, 1);
+out.executed = executed;
+nativeSession.av = { getTotalNumOfStreamID: function () { return 3; } };
+out.avFirst = orsayStreamCaller()('GetTotalNumOfStreamID', 1);
+''')
+    assert out['total'] == 2 and out['set'] == 1 and out['avFirst'] == 3
+    assert out['executed'] == [['GetTotalNumOfStreamID', 1, None], ['SetStreamID', 1, 1]]
+
+
+def test_040_rendering_start_rereads_tracks_and_applies_the_audio_choice():
+    js = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    assert 'rereadTracksOnRendering();' in _js_function(js, 'markFrame')
+    assert 'applyAudioPreference();' in _js_function(js, 'readEngineTracks')
+    assert 'selectEngineTrack(target)' in _js_function(js, 'applyAudioPreference')
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node is not installed')
+def test_040_runtime_home_by_genre_flags_membership_and_the_yellow_key():
+    """Boots the real tv-lite.js: merged by_genre shelves get Кинотека flags in one membership call; yellow = PUT."""
+    fixture = Path(__file__).parent / 'fixtures' / 'tv_lite_runtime.js'
+    result = subprocess.run([shutil.which('node'), str(fixture), str(ASSETS / 'tv-lite.js'), '1', 'bridge', '', 'stored', 'portal'],
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout.strip().splitlines()[-1])
+    assert report['bootError'] == ''
+    assert report['membership'] == ['movie:603,movie:11,movie:12,tv:1399']
+    assert report['flagRequests'] == ['PUT movie/603']
+
+
+def test_040_details_reset_clears_previous_voice_and_prep_poll():
+    js = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
+    opened = _js_function(js, 'openDetailsModal')
+    for needle in ('stopPrepPoll();', 'det.audioTrack = null;', "det.voice = '';"):
+        assert needle in opened
+    assert "det.voice = '';" in _js_function(js, 'selectQuality')
+    assert "det.voice = '';" in _js_function(js, 'selectLang')

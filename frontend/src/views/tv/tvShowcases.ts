@@ -64,6 +64,8 @@ export function genreItemCard(item: MovieSummary & { type?: 'movie' | 'series' }
     key: `series-${item.id}`,
     to: contentPath('series', item.id, item.title),
     play: { src: 'catalog', kind: 'series', id: item.id },
+    tmdbId: item.tmdb_id ?? null,
+    libraryKind: 'tv',
   }
 }
 
@@ -115,12 +117,12 @@ export function tvShowcase(id: TvShowcaseId, params: TvShowcaseParams = {}): TvS
     }
     case 'torrents':
       return {
-        title: 'Торрент хаб', subtitle: '4K и свежие релизы', hero: spotlight,
+        // 0.4.0: 1-в-1 с TorrentCatalogView.vue — Hero (spotlight) → Популярное → Новинки <год> → Сериалы
+        title: 'Торренты', subtitle: 'FHD и 4K раздачи', hero: spotlight,
         shelves: [
-          { id: 'movies', title: 'Популярные фильмы', load: torrentShelf('movie') },
-          { id: 'series', title: 'Популярные сериалы', load: torrentShelf('tv') },
-          { id: 'new', title: 'Новинки этого года', load: torrentShelf('movie', { year: String(year) }) },
-          { id: 'top', title: 'Высокий рейтинг (8.0+)', load: torrentShelf('movie', { rating: '8' }) },
+          { id: 'popular', title: 'Популярное', load: torrentShelf('movie') },
+          { id: 'new', title: `Новинки ${year}`, load: torrentShelf('movie', { year: String(year) }) },
+          { id: 'series', title: 'Сериалы', load: torrentShelf('tv') },
         ],
         emptyText: 'Торрент-каталог сейчас недоступен. Попробуйте чуть позже.',
       }

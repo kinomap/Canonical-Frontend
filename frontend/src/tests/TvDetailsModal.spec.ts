@@ -10,16 +10,20 @@ const api = vi.hoisted(() => ({
   sources: vi.fn(),
   membership: vi.fn(),
   set: vi.fn(),
+  prepareSource: vi.fn(),
+  discover: vi.fn(),
+  rebuild: vi.fn(),
 }))
 
 vi.mock('@/api/client', () => ({ apiClient: { getMovie: api.getMovie, getSeriesDetail: api.getSeriesDetail }, adRequest: vi.fn() }))
 vi.mock('@/api/torrents', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/torrents')>()
-  return { ...actual, torrentsApi: { detail: api.detail }, torrentPlaybackApi: { sources: api.sources } }
+  return { ...actual, torrentsApi: { detail: api.detail }, torrentPlaybackApi: { sources: api.sources, prepareSource: api.prepareSource, discover: api.discover, rebuild: api.rebuild } }
 })
 vi.mock('@/api/library', () => ({ libraryApi: { membership: api.membership, set: api.set } }))
 
 import TvDetailsModal from '@/views/tv/TvDetailsModal.vue'
+import { containsEmoji } from '@/views/tv/tvIcons'
 
 const source = (id: string, quality: string, seeders: number, extra: Record<string, unknown> = {}) => ({
   source_id: id, title: `Release ${quality}`, quality, source_type: 'WEB-DL', languages: ['ru'], seeders, size_bytes: 8 * 1024 ** 3,
@@ -98,13 +102,17 @@ describe('TvDetailsModal.vue', () => {
     api.getMovie.mockResolvedValue({ id: 'm1', title: 'Дьявол носит Prada 2', original_title: '', year: 2026, rating: 7, runtime: 120, poster: null, backdrop: null, overview: '', genres: [], quality: 'HD', file_size: 6 * 1024 ** 3 })
     await mountDetails({ src: 'catalog', kind: 'movie', id: 'm1' })
     expect(wrapper!.get('[data-testid="tv-details-catalog-selected"]').text()).toBe('✓ Источник: каталог KINOSOTA · HD · 6.0 ГБ')
-    expect(wrapper!.get('[data-testid="tv-details-catalog-ready"]').text()).toBe('Доступно в каталоге')
+    expect(wrapper!.get('[data-testid="tv-details-catalog-ready"]').text()).toBe('Готово к просмотру')
     expect(wrapper!.get('[data-testid="tv-details-catalog-panel"]').classes()).toContain('tv-details-panel')
     // nothing to choose: no quality / language / audio chips and no extra remote rows
     expect(wrapper!.find('[data-testid="tv-details-quality"]').exists()).toBe(false)
     expect(wrapper!.find('[data-testid="tv-details-language"]').exists()).toBe(false)
     expect(wrapper!.find('[data-testid="tv-details-audio"]').exists()).toBe(false)
     expect(wrapper!.find('[data-testid="tv-details-panel"]').exists()).toBe(false)
+    // the unified panel keeps the «🔊 Аудио» button, empty and inactive (no invented tracks)
+    const audio = wrapper!.get('[data-testid="tv-details-catalog-audio"]')
+    expect(audio.text()).toBe('Аудио')
+    expect(audio.attributes('disabled')).toBeDefined()
     press('ArrowDown'); await nextTick()
     expect(focused()).toEqual(['actions:0'])
   })
@@ -163,7 +171,7 @@ describe('TvDetailsModal.vue', () => {
     expect(wrapper!.get('[data-testid="tv-details-q-1"]').classes()).toContain('off')
     expect(chips('language')).toEqual(['RU', 'UA', 'EN', 'Аудио'])
     expect(wrapper!.get('[data-testid="tv-details-l-uk"]').classes()).toContain('off')
-    expect(wrapper!.get('[data-testid="tv-details-selected"]').text()).toBe('✓ Выбрано: 4K HDR WEB-DL · ▲ 40 сид · 8.0 ГБ')
+    expect(wrapper!.get('[data-testid="tv-details-selected"]').text()).toBe('✓ Выбрано: 4K HDR WEB-DL · ▲ 40 сидов · 8.0 ГБ')
     expect(wrapper!.get('[data-testid="tv-details-ready"]').text()).toBe('Готово: старт 4266 мс')
 
     press('ArrowDown'); await nextTick()
@@ -174,7 +182,15 @@ describe('TvDetailsModal.vue', () => {
     await wrapper!.get('[data-testid="tv-details-l-en"]').trigger('click')  // EN: the English release of the same quality
     expect(wrapper!.get('[data-testid="tv-details-l-en"]').classes()).toContain('active')
     expect(wrapper!.get('[data-testid="tv-details-selected"]').text()).toContain('▲ 200 сид')
-    await wrapper!.get('[data-testid="tv-details-audio"]').trigger('click')  // «Аудио» walks to the next voice-over of this quality
+    await wrapper!.get('[data-testid="tv-details-audio"]').trigger('click')  // «Аудио» opens the central «Выбор аудиодорожки» with the other voice-overs of this quality
+    const listed = wrapper!.findAll('[data-testid="tv-audio-option"]')
+    expect(listed).toHaveLength(2)
+    expect(listed[0].classes()).toContain('active')
+    expect(listed[0].text()).toContain('Original')
+    expect(listed[1].text()).toContain('▲ 900 сидов')
+    expect(wrapper!.get('[data-testid="tv-audio-modal"]').text()).toContain('Дубляж, МВО')
+    press('ArrowDown'); press('Enter'); await nextTick()
+    expect(wrapper!.find('[data-testid="tv-audio-modal"]').exists()).toBe(false)
     expect(wrapper!.get('[data-testid="tv-notice"]').text()).toBe('Озвучка: Дубляж, МВО')
     expect(wrapper!.get('[data-testid="tv-details-l-ru"]').classes()).toContain('active')
     await wrapper!.get('[data-testid="tv-details-q-1"]').trigger('click')  // a missing quality changes nothing
@@ -217,6 +233,172 @@ describe('TvDetailsModal.vue', () => {
     expect(wrapper!.find('[data-testid="tv-details-no-sources"]').exists()).toBe(true)
     press('Enter'); await flushPromises()
     expect(at()).toEqual({ path: '/tv/player', query: { src: 'torrent', kind: 'movie', id: '550' } })
+  })
+
+  it('catalogue title with a TMDB id gets the Kinoteka bookmark (membership read, toggle writes the library)', async () => {
+    api.getMovie.mockResolvedValue({ id: 'm1', tmdb_id: 603, title: 'Матрица', original_title: '', year: 1999, rating: 8, runtime: 100, poster: null, backdrop: null, overview: '', genres: [], quality: 'HD', file_size: 0 })
+    api.membership.mockResolvedValue({ saved: ['movie:603'] })
+    await mountDetails({ src: 'catalog', kind: 'movie', id: 'm1' })
+    expect(api.membership).toHaveBeenCalledWith(['movie:603'])
+    expect(wrapper!.get('[data-testid="tv-details-bookmark"]').text()).toContain('В Кинотеке')
+    expect(wrapper!.find('[data-testid="tv-details-rebuild"]').exists()).toBe(false)
+    api.set.mockResolvedValue({ saved: false })
+    press('ArrowRight'); press('Enter'); await flushPromises()
+    expect(api.set).toHaveBeenCalledWith('movie', 603, false)
+    expect(wrapper!.get('[data-testid="tv-details-bookmark"]').text()).toContain('В закладки')
+  })
+
+  it('a catalogue title without a TMDB id has no bookmark', async () => {
+    await mountDetails({ src: 'catalog', kind: 'movie', id: 'm1' })
+    expect(api.membership).not.toHaveBeenCalled()
+    expect(wrapper!.find('[data-testid="tv-details-bookmark"]').exists()).toBe(false)
+  })
+
+  it('episodes show three colours (watched grey, new yellow, current highlighted) and open on the episode to continue', async () => {
+    localStorage.setItem('kinosota:tv-episodes:v1', JSON.stringify({ 'catalog:s1': { w: ['1-1'], last: '1-1', t: 1 } }))
+    await mountDetails({ src: 'catalog', kind: 'series', id: 's1' })
+    const episode = (n: number) => wrapper!.get(`[data-testid="tv-details-episode-1-${n}"]`)
+    expect(episode(1).classes()).toContain('watched')
+    expect(episode(2).classes()).toEqual(expect.arrayContaining(['current']))  // the finished episode hands the highlight to the next one
+    expect(episode(2).text()).toContain('▶')
+    expect(focused()).toEqual(['episodes:1'])
+    press('Enter'); await flushPromises()
+    expect(at().query).toEqual({ src: 'catalog', kind: 'series', id: 's1', ep: 'e12' })
+    localStorage.clear()
+  })
+
+  it('episodes without saved progress are all «new»', async () => {
+    localStorage.clear()
+    await mountDetails({ src: 'catalog', kind: 'series', id: 's1' })
+    expect(wrapper!.findAll('.tv-details-episode.fresh')).toHaveLength(2)
+    expect(wrapper!.findAll('.tv-details-episode.watched, .tv-details-episode.current')).toHaveLength(0)
+    expect(focused()).toEqual(['actions:0'])
+  })
+
+  describe('torrent preparation', () => {
+    const view = (state: string, extra: Record<string, unknown> = {}, status: Record<string, unknown> = { status: 'playable', playable: true, progress: 100 }) => ({
+      allowed: true, in_library: false, selected_source_id: 'c1', episodes: [], status,
+      sources: [source('c1', '1080p', 50, { state, ...extra })],
+    })
+
+    beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }) })
+    afterEach(() => { vi.useRealTimers() })
+
+    it('«Смотреть» on a not ready release: library → prepare → poll every 2.5 s with a progress bar under the poster → the player opens by itself', async () => {
+      api.sources
+        .mockResolvedValueOnce(view('candidate', {}, { status: 'not_queued', playable: false }))
+        .mockResolvedValueOnce(view('loading', {}, { status: 'loading', playable: false, progress: 75 }))
+        .mockResolvedValue(view('ready', { start_ms: 1200 }))
+      api.prepareSource.mockResolvedValue({ source_id: 'c1', state: 'queued', progress: 0 })
+      await mountDetails({ src: 'torrent', kind: 'movie', id: '550' })
+      press('Enter'); await flushPromises()
+      expect(api.set).toHaveBeenCalledWith('movie', 550, true)
+      expect(api.prepareSource).toHaveBeenCalledWith('c1')
+      expect(router.currentRoute.value.path).toBe('/tv/details')
+      const bar = wrapper!.get('[data-testid="tv-details-progress"]')
+      expect(wrapper!.get('.tv-details-poster-col').element.contains(bar.element)).toBe(true)
+      expect(wrapper!.get('[data-testid="tv-details-progress-percent"]').text()).toBe('75%')
+      expect(wrapper!.get('[data-testid="tv-details-progress-label"]').text()).toBe('Проверка потока...')
+      const calls = api.sources.mock.calls.length
+      await vi.advanceTimersByTimeAsync(2499)
+      expect(api.sources.mock.calls.length).toBe(calls)
+      await vi.advanceTimersByTimeAsync(1); await flushPromises()
+      expect(at()).toEqual({ path: '/tv/player', query: { src: 'torrent', kind: 'movie', id: '550', source: 'c1' } })
+    })
+
+    it('Back while preparing cancels the poll for good', async () => {
+      api.sources.mockResolvedValueOnce(view('candidate')).mockResolvedValue(view('loading', {}, { status: 'loading', playable: false, progress: 40 }))
+      api.prepareSource.mockResolvedValue({ source_id: 'c1', state: 'queued', progress: 0 })
+      await mountDetails({ src: 'torrent', kind: 'movie', id: '550' })
+      press('Enter'); await flushPromises()
+      expect(wrapper!.find('[data-testid="tv-details-progress"]').exists()).toBe(true)
+      press('Escape'); await flushPromises()
+      expect(wrapper!.find('[data-testid="tv-details-progress"]').exists()).toBe(false)
+      const calls = api.sources.mock.calls.length
+      await vi.advanceTimersByTimeAsync(10000); await flushPromises()
+      expect(api.sources.mock.calls.length).toBe(calls)
+      expect(router.currentRoute.value.path).toBe('/tv/details')
+    })
+
+    it('no sources yet but the list loaded: discover is requested instead of prepare', async () => {
+      api.sources.mockResolvedValueOnce({ allowed: true, in_library: true, selected_source_id: null, episodes: [], sources: [], status: { status: 'searching', playable: false } })
+        .mockResolvedValue(view('ready'))
+      api.discover.mockResolvedValue({ result: 'queued' })
+      await mountDetails({ src: 'torrent', kind: 'movie', id: '550' })
+      press('Enter'); await flushPromises()
+      expect(api.discover).toHaveBeenCalledWith('movie', 550)
+      expect(api.prepareSource).not.toHaveBeenCalled()
+      expect(at().query.source).toBe('c1')
+    })
+
+    it('«🔄» rebuilds the source and polls until the new one is ready', async () => {
+      api.sources.mockResolvedValue(view('ready'))
+      api.rebuild.mockResolvedValue({ ...view('ready'), rebuilding: true, rebuild: 'rebuilding' })
+      await mountDetails({ src: 'torrent', kind: 'movie', id: '550' })
+      const rebuildBtn = wrapper!.get('[data-testid="tv-details-rebuild"]')
+      expect(rebuildBtn.attributes('aria-label')).toBe('Пересобрать источник')
+      expect(rebuildBtn.find('svg[data-icon="refresh"]').exists()).toBe(true)
+      expect(containsEmoji(wrapper!.text())).toBe(false)
+      press('ArrowRight'); press('ArrowRight'); await nextTick()
+      expect(focused()).toEqual(['actions:2'])
+      press('Enter'); await flushPromises()
+      expect(api.rebuild).toHaveBeenCalledWith('movie', 550, 'c1')
+      expect(wrapper!.find('[data-testid="tv-details-progress"]').exists()).toBe(true)
+      api.sources.mockResolvedValue({ ...view('ready'), rebuilding: false })
+      await vi.advanceTimersByTimeAsync(2500); await flushPromises()
+      expect(wrapper!.find('[data-testid="tv-details-progress"]').exists()).toBe(false)
+      expect(wrapper!.get('[data-testid="tv-notice"]').text()).toContain('Подобран новый источник')
+      expect(router.currentRoute.value.path).toBe('/tv/details')
+    })
+  })
+
+  it('seeders are declined (1 сид / 3 сида / 5 сидов); few seeders turn the line amber', async () => {
+    for (const [seeders, text, tone] of [[1, '▲ 1 сид', 'low'], [3, '▲ 3 сида', 'low'], [21, '▲ 21 сид', 'ok'], [25, '▲ 25 сидов', 'ok']] as const) {
+      api.sources.mockResolvedValue({ allowed: true, selected_source_id: null, episodes: [], sources: [source('x', '1080p', seeders)] })
+      await mountDetails({ src: 'torrent', kind: 'movie', id: '550' })
+      const line = wrapper!.get('[data-testid="tv-details-selected"]')
+      expect(line.text()).toContain(text)
+      expect(line.classes()).toContain(tone)
+      wrapper!.unmount(); wrapper = undefined
+    }
+  })
+
+  it('the audio button uses a vector icon, never an emoji', async () => {
+    await mountDetails({ src: 'torrent', kind: 'movie', id: '550' })
+    const audio = wrapper!.get('[data-testid="tv-details-audio"]')
+    expect(audio.find('svg[data-icon="audio"]').exists()).toBe(true)
+    expect(containsEmoji(wrapper!.text())).toBe(false)
+  })
+
+  it('releases without a named language add a UND pill', async () => {
+    api.sources.mockResolvedValue({ allowed: true, selected_source_id: null, episodes: [], sources: [source('u', '1080p', 50, { languages: [] }), source('r', '720p', 10)] })
+    await mountDetails({ src: 'torrent', kind: 'movie', id: '550' })
+    expect(wrapper!.findAll('[data-testid="tv-details-language"] .tv-details-pill').map(el => el.text())).toEqual(['RU', 'UA', 'EN', 'UND', 'Аудио'])
+    expect(wrapper!.get('[data-testid="tv-details-l-und"]').classes()).toContain('active')
+  })
+
+  it('the audio popup lists the file tracks; the pick goes to the player as audio_lang / audio_track; Back closes it', async () => {
+    api.sources.mockResolvedValue({ allowed: true, selected_source_id: 'a', episodes: [], sources: [source('a', '1080p', 50, { audio_tracks: [
+      { index: 0, language: 'ru', title: 'Дубляж', codec: 'ac3', channels: 6 },
+      { index: 1, language: 'en', title: 'Original', codec: 'aac', channels: 2 },
+    ] })] })
+    await mountDetails({ src: 'torrent', kind: 'movie', id: '550' })
+    press('ArrowDown'); press('ArrowDown'); press('ArrowRight'); press('ArrowRight'); press('ArrowRight'); await nextTick()
+    expect(focused()).toEqual(['language:3'])
+    press('Enter'); await nextTick()
+    const options = wrapper!.findAll('[data-testid="tv-audio-option"]')
+    expect(options).toHaveLength(2)
+    expect(options[0].text()).toContain('Дубляж')
+    expect(options[0].text()).toContain('AC3 · 5.1')
+    expect(options[1].text()).toContain('AAC · 2.0')
+    press('Escape'); await nextTick()
+    expect(wrapper!.find('[data-testid="tv-audio-modal"]').exists()).toBe(false)
+    press('Enter'); press('ArrowDown'); press('Enter'); await nextTick()
+    expect(wrapper!.get('[data-testid="tv-notice"]').text()).toBe('Озвучка: Original')
+    press('Escape'); await nextTick()
+    expect(focused()).toEqual(['actions:0'])
+    press('Enter'); await flushPromises()
+    expect(at()).toEqual({ path: '/tv/player', query: { src: 'torrent', kind: 'movie', id: '550', source: 'a', audio_lang: 'en', audio_track: '1' } })
   })
 
   it('shows an error when the title cannot be loaded; Back returns to the catalogue', async () => {

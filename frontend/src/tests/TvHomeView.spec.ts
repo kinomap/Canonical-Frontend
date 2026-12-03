@@ -52,7 +52,11 @@ describe('TvHomeView.vue', () => {
     api.list.mockReset().mockImplementation((filters: { collection?: string }) => Promise.resolve(filters.collection === 'spotlight'
       ? { items: [torrent(550, 'Бойцовский клуб', { genres: [{ id: 18, name: 'драма' }] })], refresh_at: new Date(Date.now() + 3600_000).toISOString() }
       : { items: [torrent(1, 'Торрент 1'), torrent(2, 'Торрент 2')] }))
-    api.getHomeCollections.mockReset().mockResolvedValue({ hero: null, popular: [movie('p1', 'Поп 1'), movie('p2', 'Поп 2'), movie('p3', 'Поп 3')], newest: [movie('n1', 'Нов 1')], top_rated: [], by_year: [], by_genre: [] })
+    api.getHomeCollections.mockReset().mockResolvedValue({ hero: null, popular: [movie('p1', 'Поп 1')], newest: [movie('n1', 'Нов 1'), movie('n2', 'Нов 2'), movie('n3', 'Нов 3')], top_rated: [], by_year: [], by_genre: [
+      { genre: { id: 1, name: 'Боевик', slug: 'boevik' }, movies: [movie('b1', 'Боевик 1'), { ...movie('b2', 'Боевик-сериал'), type: 'series' }] },
+      { genre: { id: 11, name: 'боевик ', slug: 'action' }, movies: [movie('b1', 'Боевик 1'), movie('b3', 'Боевик 3')] },
+      { genre: { id: 2, name: 'Комедия', slug: 'komedija' }, movies: [movie('k1', 'Комедия 1')] },
+    ] })
     api.listSeries.mockReset().mockResolvedValue({ items: [{ id: 's1', title: 'Сериал 1', original_title: '', year: 2020, poster_url: null, rating: 9, genres: [] }], total: 1, page: 1, page_size: 20, total_pages: 1 })
 
     router = createRouter({ history: createMemoryHistory(), routes: [
@@ -68,14 +72,42 @@ describe('TvHomeView.vue', () => {
     wrapper = undefined
   })
 
-  it('loads the spotlight hero and the four shelves from the existing API', async () => {
+  it('loads the hero, then «Новинки» first and the merged genre shelves like MainCatalogView', async () => {
     await mountHome()
     expect(api.list).toHaveBeenCalledWith({ kind: 'movie', collection: 'spotlight' }, expect.any(AbortSignal))
-    expect(api.list).toHaveBeenCalledWith({ kind: 'movie' })
-    expect(api.listSeries).toHaveBeenCalledWith({ sort: 'rating_desc', page_size: 20 })
+    expect(api.listSeries).not.toHaveBeenCalled()
     expect(wrapper!.get('[data-testid="tv-hero-title"]').text()).toBe('Бойцовский клуб')
-    const titles = wrapper!.findAll('.tv-shelf-title').map(el => el.text())
-    expect(titles).toEqual(['Популярное', 'Новинки', 'Топ сериалов', 'Торренты'])
+    expect(wrapper!.findAll('.tv-shelf-title').map(el => el.text())).toEqual(['Новинки', 'Боевик', 'Комедия'])
+    // the duplicate-named genre is merged: 3 unique titles, the series keeps its own card
+    expect(wrapper!.findAll('[data-tv-key^="genre-boevik:"]')).toHaveLength(3)
+  })
+
+  it('renders the quick categories row between the hero and the shelves', async () => {
+    await mountHome()
+    const chips = wrapper!.findAll('[data-testid="tv-quick"] .tv-quick-chip').map(el => el.text())
+    expect(chips).toEqual(['Новинки', 'Популярное', 'Фильмы', 'Сериалы', 'Боевик', 'Комедия', 'Фантастика', 'Ужасы', 'Триллер', 'Все жанры'])
+    press('ArrowDown'); await nextTick()
+    expect(focused()).toEqual(['quick:0'])
+    for (let i = 0; i < 3; i++) press('ArrowRight')
+    press('Enter'); await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/tv/series')
+  })
+
+  it('a genre chip opens the catalogue genre showcase, «Все жанры» the genres grid', async () => {
+    await mountHome()
+    press('ArrowDown')
+    for (let i = 0; i < 4; i++) press('ArrowRight')
+    press('Enter'); await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/tv/genres/catalog/boevik')
+    await router.push('/tv')
+    wrapper!.unmount()
+    sessionStorage.clear()
+    await mountHome()
+    press('ArrowDown'); press('ArrowLeft'); press('ArrowLeft')
+    await nextTick()
+    await wrapper!.get('[data-tv-key="quick:9"]').trigger('click'); await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/tv/genres')
+    expect(router.currentRoute.value.query).toEqual({ source: 'catalog' })
   })
 
   it('puts the primary remote focus on «Смотреть»', async () => {
@@ -86,15 +118,15 @@ describe('TvHomeView.vue', () => {
 
   it('walks the shelves with the arrows and opens the title card of the focused card with Enter', async () => {
     await mountHome()
-    press('ArrowDown'); press('ArrowRight'); await nextTick()
-    expect(focused()).toEqual(['popular:1'])
-    press('ArrowDown'); press('ArrowDown'); await nextTick()
-    expect(focused()).toEqual(['series:0'])
-    press('ArrowUp'); press('ArrowUp'); await nextTick()
-    expect(focused()).toEqual(['popular:1'])
+    press('ArrowDown'); press('ArrowDown'); press('ArrowRight'); await nextTick()
+    expect(focused()).toEqual(['newest:1'])
+    press('ArrowDown'); await nextTick()
+    expect(focused()).toEqual(['genre-boevik:0'])
+    press('ArrowUp'); await nextTick()
+    expect(focused()).toEqual(['newest:1'])
     press('Enter'); await flushPromises()
     expect(router.currentRoute.value.path).toBe('/tv/details')
-    expect(router.currentRoute.value.query).toEqual({ src: 'catalog', kind: 'movie', id: 'p2' })
+    expect(router.currentRoute.value.query).toEqual({ src: 'catalog', kind: 'movie', id: 'n2' })
   })
 
   it('«Смотреть» opens the title card of the spotlight title (never a blind start)', async () => {
@@ -106,7 +138,7 @@ describe('TvHomeView.vue', () => {
 
   it('opens the left menu with ArrowLeft from the first card and opens a section screen', async () => {
     await mountHome()
-    press('ArrowDown'); press('ArrowLeft'); await nextTick()
+    press('ArrowDown'); press('ArrowDown'); press('ArrowLeft'); await nextTick()
     expect(wrapper!.get('[data-testid="tv-menu"]').classes()).toContain('open')
     expect(focused()).toEqual(['menu:0'])
     const torrents = tvMenuIndex('torrents')
@@ -168,21 +200,22 @@ describe('TvHomeView.vue', () => {
 
   it('memory return: coming back from a title focuses the same card', async () => {
     await mountHome()
-    press('ArrowDown'); press('ArrowRight'); press('ArrowRight'); await nextTick()
-    expect(focused()).toEqual(['popular:2'])
+    press('ArrowDown'); press('ArrowDown'); press('ArrowRight'); press('ArrowRight'); await nextTick()
+    expect(focused()).toEqual(['newest:2'])
     press('Enter'); await flushPromises()
     wrapper!.unmount()
 
     await router.push('/tv')
     await mountHome()
-    expect(focused()).toEqual(['popular:2'])
+    expect(focused()).toEqual(['newest:2'])
   })
 
-  it('still works when some shelves fail to load', async () => {
+  it('still shows the hero and the quick categories when the collections fail to load', async () => {
     api.getHomeCollections.mockRejectedValue(new Error('down'))
     await mountHome()
-    expect(wrapper!.findAll('.tv-shelf-title').map(el => el.text())).toEqual(['Топ сериалов', 'Торренты'])
+    expect(wrapper!.findAll('.tv-shelf-title')).toHaveLength(0)
+    expect(wrapper!.find('[data-testid="tv-empty"]').exists()).toBe(true)
     press('ArrowDown'); await nextTick()
-    expect(focused()).toEqual(['series:0'])
+    expect(focused()).toEqual(['quick:0'])
   })
 })

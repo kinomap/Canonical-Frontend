@@ -546,6 +546,14 @@
         movies: function (page, filters) { return request('GET', '/movies?page=' + (page || 1) + '&page_size=24' + filterQuery('movies', filters)); },
         series: function (page, filters) { return request('GET', '/series?sort=' + filterSort('series', filters) + (page ? '&page=' + page : '') + '&page_size=' + SHELF_LIMIT + filterQuery('series', filters)); },
         torrents: function (page, filters) { return request('GET', '/torrents/catalog?kind=movie&page=' + (page || 1) + filterQuery('torrents', filters)); },
+        torrentsTv: function (page, filters) { return request('GET', '/torrents/catalog?kind=tv&page=' + (page || 1) + filterQuery('torrents', filters)); },
+        /* 0.4.0 Кинотека (GET /account/library: items + counts {movie, tv}; size <= 48) */
+        library: function (kind, sort) {
+            return request('GET', '/account/library?page=1&size=48' + (kind && kind !== 'all' ? '&kind=' + kind : '') + (sort && sort !== 'added' ? '&sort=' + sort : ''));
+        },
+        /* 0.4.0 automatic preparation on «Смотреть» (as useTorrentWatch: library → discover → prepare) */
+        torrentDiscover: function (kind, id) { return request('POST', '/torrents/sources/' + kind + '/' + encodeURIComponent(id) + '/discover', {}); },
+        torrentPrepare: function (sourceId) { return request('POST', '/torrents/sources/' + encodeURIComponent(sourceId) + '/prepare', {}); },
         torrentGenres: function () { return request('GET', '/torrents/genres?kind=movie'); },
         torrentRebuild: function (kind, id, sourceId) { return request('POST', '/torrents/sources/' + kind + '/' + encodeURIComponent(id) + '/rebuild', sourceId ? { source_id: sourceId } : {}); },
         favoriteState: function (key) { return request('GET', '/account/library/membership?keys=' + encodeURIComponent(key)); },
@@ -603,7 +611,7 @@
         arrowdown: 'down', down: 'down', enter: 'select', select: 'select', accept: 'select', ok: 'select',
         escape: 'back', backspace: 'back', goback: 'back', back: 'back', browserback: 'back', exit: 'back',
         mediaplaypause: 'playpause', mediaplay: 'play', mediapause: 'pause',
-        mediafastforward: 'forward', mediarewind: 'rewind', mediastop: 'stop'
+        mediafastforward: 'forward', mediarewind: 'rewind', mediastop: 'stop', colorf2yellow: 'flag'
     };
 
     function resolveKey(event, orsay) {
@@ -628,6 +636,9 @@
         if (code === 38 || code === 211 || code === 203 || code === 29460) return 'up';
         if (code === 40 || code === 212 || code === 204 || code === 29461) return 'down';
 
+        // 0.4.0 Yellow colour key (W3C/Tizen/webOS 405, Orsay KEY_YELLOW 21): Кинотека flag of the focused poster
+        if (code === 405 || (isOrsay && code === 21)) return 'flag';
+
         // Media keys
         if (code === 179 || code === 10252 || code === 463) return 'playpause';
         if (code === 415 || code === 250 || code === 71) return 'play';
@@ -641,7 +652,7 @@
     }
 
     var TIZEN_KEYS = ['MediaPlay', 'MediaPause', 'MediaPlayPause', 'MediaStop', 'MediaFastForward', 'MediaRewind', 'Return', 'Exit'];
-    var TIZEN_OPTIONAL_KEYS = ['Info', 'ColorF0Red', 'ColorF3Blue'];
+    var TIZEN_OPTIONAL_KEYS = ['Info', 'ColorF0Red', 'ColorF2Yellow', 'ColorF3Blue'];
 
     function registerTvKeys() {
         var input = null;
@@ -886,6 +897,7 @@
             poster: tmdbSize(movie.poster, 'w185'),
             posterHd: tmdbSize(movie.poster, 'w500'),
             tmdbId: movie.tmdb_id || null,
+            lib: libraryRefOf('movie', movie.tmdb_id),
             overview: movie.overview || '',
             play: { src: 'catalog', kind: 'movie', id: String(movie.id) }
         };
@@ -902,6 +914,8 @@
             poster: tmdbSize(series.poster_url, 'w185'),
             posterHd: tmdbSize(series.poster_url, 'w500'),
             overview: series.overview || '',
+            tmdbId: series.tmdb_id || null,
+            lib: libraryRefOf('tv', series.tmdb_id),
             play: { src: 'catalog', kind: 'series', id: String(series.id) }
         };
     }
@@ -921,6 +935,7 @@
             genres: genreNamesFromIds(item.genre_ids),
             runtime: item.runtime || 0,
             overview: item.overview || '',
+            lib: libraryRefOf(item.kind === 'tv' ? 'tv' : 'movie', item.tmdb_id),
             play: { src: 'torrent', kind: item.kind === 'tv' ? 'tv' : 'movie', id: String(item.tmdb_id) }
         };
     }
@@ -993,7 +1008,7 @@
     }
 
     /* ── State ── */
-    var MENU_ITEMS = ['search', 'home', 'movies', 'series', 'torrents', 'genres', 'auth', 'exit'];
+    var MENU_ITEMS = ['search', 'home', 'movies', 'series', 'torrents', 'genres', 'library', 'auth', 'exit'];
     var KB_LAYOUTS = {
         ru: [
             ['Й', 'Ц', 'У', 'К', 'Е', 'Н', 'Г', 'Ш', 'Щ', 'З', 'Х'],
@@ -1074,7 +1089,9 @@
         state.view = viewName;
         state.hasFilters = false;
         state.filterRowCount = 0;
-        var titles = { home: 'Главная', movies: 'Фильмы', series: 'Сериалы', torrents: 'Торренты', genres: 'Жанры', search: 'Поиск' };
+        state.shelfLayout = false;
+        state.backTo = '';
+        var titles = { home: 'Главная', movies: 'Фильмы', series: 'Сериалы', torrents: 'Торренты', genres: 'Жанры', library: 'Кинотека', search: 'Поиск' };
         setText($('lite-view-title'), titles[viewName] || 'KINOSOTA TV');
         hide($('lite-view-home'));
         hide($('lite-view-grid'));
@@ -1083,9 +1100,16 @@
         hide($('lite-status'));
 
         if (viewName === 'home') {
+            ++gridLoadId;
             show($('lite-view-home'));
             state.mode = 'browse';
+            /* 0.4.0: the shelves container is shared with the «Торренты» front page — rebuild home from cache */
+            if (state.homeBuild) buildHomeRows(state.homeBuild.hero, state.homeBuild.shelves, true);
+            else if (!loadingHome) loadHome();
             applyFocus();
+        } else if (viewName === 'library') {
+            state.mode = 'browse';
+            loadLibraryView(null);
         } else if (viewName === 'movies') {
             state.mode = 'browse';
             state.filters = defaultFilters();
@@ -1097,7 +1121,7 @@
         } else if (viewName === 'torrents') {
             state.mode = 'browse';
             state.filters = defaultFilters();
-            loadCatalogGrid('torrents', 'Каталог торрент-раздач (FHD / 4K)', api.torrents, torrentCard, true);
+            loadTorrentHome();
         } else if (viewName === 'genres') {
             state.mode = 'browse';
             loadGenresView();
@@ -1132,12 +1156,9 @@
             setTransform(row.track, -start * CARD_STEP, 0);
         }
         var top = 0;
-        if (state.view === 'home') {
-            if (state.row <= 1) {
-                top = 0;
-            } else {
-                top = 344 + (state.row - 2) * 324;
-            }
+        if (state.shelfLayout) {
+            /* 0.4.0: home (hero + quick categories + shelves) and the «Торренты» front page */
+            top = shelfScrollTop();
         } else if (state.view === 'genres') {
             if (state.row <= 4) top = 0;
             else top = (state.row - 4) * 84;
@@ -1264,6 +1285,8 @@
         if (card.rating) box.appendChild(el('span', 'lite-badge-rating', '★ ' + card.rating.toFixed(1)));
         if (card.quality) box.appendChild(el('span', 'lite-badge-quality', card.quality));
         if (card.lang) box.appendChild(el('span', 'lite-badge-lang', card.lang));
+        var flag = flagNode(card);
+        if (flag) box.appendChild(flag);
         return box;
     }
 
@@ -1323,9 +1346,14 @@
         var track = el('div', 'lite-shelf-track');
         var items = [];
         for (var i = 0; i < cards.length; i++) {
-            var item = el('div', 'lite-card');
-            item.appendChild(posterNode(cards[i]));
-            item.appendChild(el('div', 'lite-card-title', cards[i].title));
+            var item;
+            if (cards[i].more) {
+                item = moreTileNode(cards[i]);
+            } else {
+                item = el('div', 'lite-card');
+                item.appendChild(posterNode(cards[i]));
+                item.appendChild(el('div', 'lite-card-title', cards[i].title));
+            }
             track.appendChild(item);
             items.push(item);
         }
@@ -1335,19 +1363,27 @@
         return { node: shelf, track: track, items: items };
     }
 
-    function buildHomeRows(heroCard, shelves) {
+    /* 0.4.0: withQuick adds the site's quick categories under the hero; a shelf with `more` ends with a
+       «Смотреть все →» tile that opens the full grid (TorrentCatalogView rails do the same). */
+    function buildHomeRows(heroCard, shelves, withQuick) {
         state.rows = [];
+        state.shelfLayout = true;
+        resetFlagNodes();
         $('lite-shelves').innerHTML = '';
         var heroBtns = renderHero(heroCard);
         if (heroBtns && heroBtns.length) {
             state.rows.push({ id: 'hero', node: $('lite-hero'), items: heroBtns, cards: [heroCard, heroCard], track: null, col: 0 });
         }
+        if (withQuick) state.rows.push(renderQuickRow());
         for (var i = 0; i < shelves.length; i++) {
             if (!shelves[i].cards.length) continue;
-            var view = renderShelf(shelves[i].title, shelves[i].cards);
-            state.rows.push({ id: shelves[i].id, node: view.node, items: view.items, cards: shelves[i].cards, track: view.track, col: 0 });
+            var shelfCards = shelves[i].cards;
+            if (shelves[i].more) shelfCards = shelfCards.concat([{ more: shelves[i].more, title: shelves[i].more.title || shelves[i].title }]);
+            var view = renderShelf(shelves[i].title, shelfCards);
+            state.rows.push({ id: shelves[i].id, node: view.node, items: view.items, cards: shelfCards, track: view.track, col: 0 });
         }
         state.row = 0;
+        syncRowFlags();
         var status = $('lite-status');
         if (state.rows.length) {
             hide(status);
@@ -1366,23 +1402,531 @@
         setText(status, 'Загружаем подборки…');
         show(status);
 
-        return settleAll([api.spotlight(), api.home(), api.series(), api.torrents(), api.torrentGenres()]).then(function (results) {
+        /* 0.4.0 = MainCatalogView.vue: Hero → QuickCategories → «Новинки» first → by_genre (merged aliases) */
+        return settleAll([api.spotlight(), api.home(), api.torrentGenres()]).then(function (results) {
             loadingHome = false;
-            var genreList = results[4] && results[4].ok && results[4].value && results[4].value.items ? results[4].value.items : [];
+            var genreList = results[2] && results[2].ok && results[2].value && results[2].value.items ? results[2].value.items : [];
             for (var g = 0; g < genreList.length; g++) state.genreNames[genreList[g].id] = genreList[g].name;
             var spotlight = results[0].ok && results[0].value && results[0].value.items ? results[0].value.items[0] : null;
             var home = results[1].ok && results[1].value ? results[1].value : {};
-            var series = results[2].ok && results[2].value ? results[2].value.items : [];
-            var torrents = results[3].ok && results[3].value ? results[3].value.items : [];
 
             state.hero = spotlight ? torrentCard(spotlight) : (home.popular && home.popular[0] ? movieCard(home.popular[0]) : null);
-            buildHomeRows(state.hero, [
-                { id: 'popular', title: 'Популярное', cards: mapList(home.popular, movieCard) },
-                { id: 'newest', title: 'Новинки', cards: mapList(home.newest, movieCard) },
-                { id: 'series', title: 'Сериалы', cards: mapList(series, seriesCard) },
-                { id: 'torrents', title: 'Торренты', cards: mapList(torrents, torrentCard) }
-            ]);
+            var shelves = [{ id: 'newest', title: 'Новинки', cards: mapList(home.newest, catalogCard) }];
+            var byGenre = mergeHomeGenreCollections(home.by_genre || []);
+            for (var b = 0; b < byGenre.length; b++) {
+                var genre = byGenre[b].genre;
+                shelves.push({ id: 'genre-' + (genre.slug || genre.id), title: genre.name, cards: mapList(byGenre[b].movies, catalogCard), more: genre.slug ? { genre: genre.slug, name: genre.name, title: genre.name } : null });
+            }
+            state.homeBuild = { hero: state.hero, shelves: shelves };
+            if (state.view !== 'home') return;
+            buildHomeRows(state.hero, shelves, true);
         });
+    }
+
+    /* ── 0.4.0 Кинотека: a bookmark flag on every poster (PUT/DELETE /account/library/{kind}/{tmdb}) ──
+       Keys follow the site: 'movie:<tmdb>' / 'tv:<tmdb>'. TG movies carry tmdb_id, TG series get it from
+       SeriesSummarySchema.tmdb_id, torrent cards from the catalogue item. Grey outline = not saved, gold = saved. */
+    var FLAG_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18l-6-4.5L6 21z" stroke-linejoin="round"></path></svg>';
+    var MEMBERSHIP_CHUNK = 60;
+    var libraryFlags = { nodes: {}, saved: {}, asked: {}, busy: {}, owner: '' };
+
+    function libraryKeyOf(card) {
+        return card && card.lib && card.lib.id ? card.lib.kind + ':' + card.lib.id : '';
+    }
+
+    function libraryRefOf(kind, id) {
+        var n = Number(id);
+        return n > 0 && n <= 2147483647 && Math.floor(n) === n ? { kind: kind === 'tv' ? 'tv' : 'movie', id: n } : null;
+    }
+
+    /* A new login (or a logout) must not show the previous account's gold flags. */
+    function libraryOwnerCheck() {
+        var owner = readToken() || '';
+        if (owner === libraryFlags.owner) return;
+        libraryFlags.owner = owner;
+        libraryFlags.saved = {};
+        libraryFlags.asked = {};
+        for (var key in libraryFlags.nodes) {
+            if (!Object.prototype.hasOwnProperty.call(libraryFlags.nodes, key)) continue;
+            var list = libraryFlags.nodes[key];
+            for (var i = 0; i < list.length; i++) removeClass(list[i], 'is-on');
+        }
+    }
+
+    function resetFlagNodes() { libraryFlags.nodes = {}; }
+
+    function flagNode(card) {
+        var key = libraryKeyOf(card);
+        if (!key) return null;
+        var node = el('span', 'lite-card-flag' + (libraryFlags.saved[key] ? ' is-on' : ''));
+        node.innerHTML = FLAG_SVG;
+        node.liteCard = card;
+        if (!libraryFlags.nodes[key]) libraryFlags.nodes[key] = [];
+        libraryFlags.nodes[key].push(node);
+        return node;
+    }
+
+    function setLibrarySaved(key, saved) {
+        if (!key) return;
+        libraryFlags.saved[key] = !!saved;
+        libraryFlags.asked[key] = true;
+        var list = libraryFlags.nodes[key] || [];
+        for (var i = 0; i < list.length; i++) {
+            if (saved) addClass(list[i], 'is-on'); else removeClass(list[i], 'is-on');
+        }
+    }
+
+    function askMembership(keys) {
+        var i;
+        for (i = 0; i < keys.length; i++) libraryFlags.asked[keys[i]] = true;
+        api.favoriteState(keys.join(',')).then(function (res) {
+            var saved = res && res.saved ? res.saved : [];
+            for (var j = 0; j < keys.length; j++) setLibrarySaved(keys[j], saved.indexOf(keys[j]) !== -1);
+        })['catch'](function () {
+            for (var k = 0; k < keys.length; k++) libraryFlags.asked[keys[k]] = false;
+        });
+    }
+
+    /* One membership request per MEMBERSHIP_CHUNK unknown keys (the backend takes up to 100). */
+    function syncLibraryFlags(cards) {
+        libraryOwnerCheck();
+        if (!readToken() || !cards || !cards.length) return;
+        var keys = [];
+        for (var i = 0; i < cards.length; i++) {
+            var key = libraryKeyOf(cards[i]);
+            if (key && !libraryFlags.asked[key] && keys.indexOf(key) === -1) keys.push(key);
+        }
+        for (var s = 0; s < keys.length; s += MEMBERSHIP_CHUNK) askMembership(keys.slice(s, s + MEMBERSHIP_CHUNK));
+    }
+
+    function syncRowFlags() {
+        var all = [];
+        for (var r = 0; r < state.rows.length; r++) {
+            var cards = state.rows[r].cards || [];
+            for (var c = 0; c < cards.length; c++) if (cards[c] && cards[c].lib) all.push(cards[c]);
+        }
+        syncLibraryFlags(all);
+    }
+
+    function libraryChanged(key, saved) {
+        if (det.card && det.tmdb && det.tmdbKind + ':' + det.tmdb === key) {
+            det.saved = saved;
+            if (state.detailsOpen) renderWatchCard();
+        }
+        if (state.view === 'library' && !saved && state.detailsOpen) libraryView.dirty = true;
+        if (state.view === 'library' && !saved && !state.detailsOpen && state.mode === 'browse') {
+            var row = state.rows[state.row];
+            loadLibraryView({ row: state.row, col: row ? row.col : 0 });
+        }
+    }
+
+    function toggleLibrary(ref, done) {
+        var key = ref ? ref.kind + ':' + ref.id : '';
+        if (!key) { toast('Этот фильм пока нельзя сохранить в Кинотеку'); return; }
+        libraryOwnerCheck();
+        if (!readToken()) { toast('Войдите в аккаунт KINOSOTA, чтобы пользоваться Кинотекой'); return; }
+        if (libraryFlags.busy[key]) return;
+        var adding = !libraryFlags.saved[key];
+        libraryFlags.busy[key] = true;
+        setLibrarySaved(key, adding);
+        (adding ? api.favoriteAdd(ref.kind, ref.id) : api.favoriteRemove(ref.kind, ref.id)).then(function () {
+            libraryFlags.busy[key] = false;
+            toast(adding ? 'Добавлено в Кинотеку' : 'Убрано из Кинотеки');
+            libraryChanged(key, adding);
+            if (done) done(true, adding);
+        })['catch'](function (error) {
+            libraryFlags.busy[key] = false;
+            setLibrarySaved(key, !adding);
+            toast(error && (error.status === 401 || error.status === 403) ? 'Войдите в аккаунт KINOSOTA' : 'Не удалось изменить Кинотеку');
+            if (done) done(false, !adding);
+        });
+    }
+
+    function toggleCardFlag(card) {
+        if (!card || !card.lib) { toast('Этот фильм пока нельзя сохранить в Кинотеку'); return; }
+        toggleLibrary(card.lib);
+    }
+
+    function flagOfNode(node) {
+        while (node && node.nodeType === 1 && node !== document.body) {
+            if (hasClass(node, 'lite-card-flag')) return node;
+            if (hasClass(node, 'lite-card')) return null;
+            node = node.parentNode;
+        }
+        return null;
+    }
+
+    /* ── 0.4.0 Home 1-to-1 with the site: Hero → quick categories → «Новинки» → by_genre shelves ── */
+    var QUICK_CATEGORIES = [
+        { id: 'new', label: 'Новинки' }, { id: 'popular', label: 'Популярное' }, { id: 'movies', label: 'Фильмы' },
+        { id: 'series', label: 'Сериалы' }, { id: 'boevik', label: 'Боевик' }, { id: 'komedija', label: 'Комедия' },
+        { id: 'fantastika', label: 'Фантастика' }, { id: 'uzhasy', label: 'Ужасы' }, { id: 'triller', label: 'Триллер' },
+        { id: 'genres', label: 'Все жанры' }
+    ];
+    var QUICK_GENRE_NAMES = { boevik: 'Боевик', komedija: 'Комедия', fantastika: 'Фантастика', uzhasy: 'Ужасы', triller: 'Триллер' };
+    var NEW_RELEASE_YEAR = new Date().getFullYear();
+    var SHELF_ROW_H = 324;  /* .lite-shelf height 310 + margin 14 */
+    var HERO_ROW_H = 344;
+    var QUICK_ROW_H = 70;   /* .lite-quick 56 + margin 14 */
+
+    /* ES5 port of frontend/src/utils/homeGenres.ts mergeHomeGenreCollections: legacy aliases with the same
+       display name are merged, the first genre link and the API order stay, duplicate titles are dropped. */
+    function mergeHomeGenreCollections(rows) {
+        var groups = {};
+        var order = [];
+        for (var i = 0; rows && i < rows.length; i++) {
+            var row = rows[i];
+            if (!row || !row.genre) continue;
+            var name = String(row.genre.name || '').replace(/^\s+|\s+$/g, '').replace(/\s+/g, ' ');
+            var key = name.toLowerCase() || row.genre.slug || String(row.genre.id);
+            var group = groups[key];
+            if (!group) {
+                group = { collection: { genre: { id: row.genre.id, slug: row.genre.slug, name: name }, movies: [] }, seen: {} };
+                groups[key] = group;
+                order.push(key);
+            }
+            var movies = row.movies || [];
+            for (var m = 0; m < movies.length; m++) {
+                var movieKey = (movies[m].type || 'movie') + ':' + movies[m].id;
+                if (group.seen[movieKey]) continue;
+                group.seen[movieKey] = true;
+                group.collection.movies.push(movies[m]);
+            }
+        }
+        var out = [];
+        for (var o = 0; o < order.length; o++) out.push(groups[order[o]].collection);
+        return out;
+    }
+
+    /* /movies/home rows may hold series (type 'series'): they open as series, like on the site. */
+    function catalogCard(item) {
+        if (item && item.type === 'series') {
+            return seriesCard({
+                id: item.id, title: item.title, year: item.year, rating: item.rating,
+                poster_url: item.poster_url || item.poster, overview: item.overview, tmdb_id: item.tmdb_id, genres: item.genres
+            });
+        }
+        return movieCard(item);
+    }
+
+    function renderQuickRow() {
+        var line = el('div', 'lite-quick');
+        var row = { id: 'quick', node: line, items: [], cards: [], track: null, col: 0, noWrap: true };
+        for (var i = 0; i < QUICK_CATEGORIES.length; i++) {
+            var pill = el('span', 'lite-pill', QUICK_CATEGORIES[i].label);
+            line.appendChild(pill);
+            row.items.push(pill);
+            row.cards.push({ quick: QUICK_CATEGORIES[i].id });
+        }
+        $('lite-shelves').appendChild(line);
+        return row;
+    }
+
+    function leaveShelvesFor(view, backTo) {
+        hide($('lite-view-home'));
+        state.view = view;
+        state.backTo = backTo || '';
+        state.shelfLayout = false;
+    }
+
+    function openQuickCategory(id) {
+        if (id === 'movies' || id === 'series' || id === 'genres') { switchView(id); return; }
+        leaveShelvesFor('movies', 'home');
+        state.filters = defaultFilters();
+        if (id === 'new') {
+            state.filters.year = String(NEW_RELEASE_YEAR);
+            state.filters.sort = 'date';
+            loadCatalogGrid('movies', 'Новинки', api.movies, movieCard, true);
+        } else if (id === 'popular') {
+            loadCatalogGrid('movies', 'Популярное', api.movies, movieCard, true);
+        } else if (QUICK_GENRE_NAMES[id]) {
+            loadCatalogGrid('genre-' + id, 'Жанр: ' + QUICK_GENRE_NAMES[id], function () { return api.genreContent(id); }, catalogCard);
+        }
+    }
+
+    /* Shelf layouts (home and the «Торренты» front page): rows of different heights; the focused row is
+       kept fully visible at the bottom of the 660px viewport, as the old fixed formula did. */
+    function shelfRowHeight(row) {
+        if (!row) return SHELF_ROW_H;
+        if (row.id === 'hero') return HERO_ROW_H;
+        if (row.id === 'quick') return QUICK_ROW_H;
+        return SHELF_ROW_H;
+    }
+
+    function shelfScrollTop() {
+        if (state.row <= 1) return 0;
+        var offset = 0;
+        for (var r = 0; r < state.row; r++) offset += shelfRowHeight(state.rows[r]);
+        return Math.max(0, offset + shelfRowHeight(state.rows[state.row]) - 648);
+    }
+
+    function moreTileNode(card) {
+        var item = el('div', 'lite-card lite-card-more');
+        var box = el('div', 'lite-card-poster');
+        box.appendChild(el('div', 'lite-card-more-text', 'Смотреть все →'));
+        item.appendChild(box);
+        item.appendChild(el('div', 'lite-card-title', card.title));
+        return item;
+    }
+
+    function openMoreShelf(more) {
+        var from = state.view;
+        leaveShelvesFor(more.genre ? 'movies' : 'torrents', from);
+        state.filters = defaultFilters();
+        if (more.genre) {
+            loadCatalogGrid('genre-' + more.genre, 'Жанр: ' + more.name, function () { return api.genreContent(more.genre); }, catalogCard);
+            return;
+        }
+        if (more.year) state.filters.year = String(more.year);
+        if (more.year) state.filters.sort = 'date';
+        loadCatalogGrid('torrents', more.title, more.kind === 'tv' ? api.torrentsTv : api.torrents, torrentCard, true);
+    }
+
+    /* ── 0.4.0 «Торренты» front page = TorrentCatalogView: Hero → Популярное → Новинки <year> → Сериалы ── */
+    function loadTorrentHome() {
+        var myLoad = ++gridLoadId;
+        show($('lite-view-home'));
+        state.rows = [];
+        state.row = 0;
+        $('lite-shelves').innerHTML = '';
+        hide($('lite-hero'));
+        var status = $('lite-status');
+        setText(status, 'Загружаем торренты…');
+        show(status);
+        settleAll([api.spotlight(), api.torrents(1, null), api.torrents(1, { year: String(NEW_RELEASE_YEAR), sort: 'date' }), api.torrentsTv(1, null), api.torrentGenres()]).then(function (results) {
+            if (myLoad !== gridLoadId || state.view !== 'torrents') return;
+            var genreList = results[4] && results[4].ok && results[4].value && results[4].value.items ? results[4].value.items : [];
+            for (var g = 0; g < genreList.length; g++) state.genreNames[genreList[g].id] = genreList[g].name;
+            function itemsOf(r) { return r && r.ok && r.value && r.value.items ? r.value.items : []; }
+            var spotlight = itemsOf(results[0])[0];
+            buildHomeRows(spotlight ? torrentCard(spotlight) : null, [
+                { id: 't-popular', title: 'Популярное', cards: mapList(itemsOf(results[1]), torrentCard), more: { kind: 'movie', title: 'Популярное' } },
+                { id: 't-new', title: 'Новинки ' + NEW_RELEASE_YEAR, cards: mapList(itemsOf(results[2]), torrentCard), more: { kind: 'movie', year: NEW_RELEASE_YEAR, title: 'Новинки ' + NEW_RELEASE_YEAR } },
+                { id: 't-tv', title: 'Сериалы', cards: mapList(itemsOf(results[3]), torrentCard), more: { kind: 'tv', title: 'Сериалы' } }
+            ], false);
+        });
+    }
+
+    /* ── 0.4.0 «Кинотека» (as LibraryView.vue): Все / Фильмы / Сериалы with counters + 3 sort orders ── */
+    var LIBRARY_KINDS = [{ id: 'all', label: 'Все' }, { id: 'movie', label: 'Фильмы' }, { id: 'tv', label: 'Сериалы' }];
+    var LIBRARY_SORTS = [{ id: 'added', label: 'Сначала новые' }, { id: 'rating', label: 'По рейтингу' }, { id: 'title', label: 'По названию' }];
+    var libraryView = { kind: 'all', sort: 'added', counts: null };
+
+    function libraryCount(kind) {
+        var counts = libraryView.counts;
+        if (!counts) return null;
+        var movie = Number(counts.movie) || 0;
+        var tv = Number(counts.tv) || 0;
+        return kind === 'movie' ? movie : (kind === 'tv' ? tv : movie + tv);
+    }
+
+    function buildLibraryRows(box) {
+        box.innerHTML = '';
+        var first = el('div', 'lite-filter-line');
+        var second = el('div', 'lite-filter-line');
+        var rowA = { id: 'filters-0', node: first, items: [], cards: [], track: null, col: 0, noWrap: true };
+        var rowB = { id: 'filters-1', node: second, items: [], cards: [], track: null, col: 0, noWrap: true };
+        first.appendChild(el('span', 'lite-filter-label', 'ТИП'));
+        for (var i = 0; i < LIBRARY_KINDS.length; i++) {
+            var opt = LIBRARY_KINDS[i];
+            var pill = el('span', 'lite-pill' + (opt.id === libraryView.kind ? ' is-active' : ''), opt.label);
+            var count = libraryCount(opt.id);
+            if (count !== null) pill.appendChild(el('span', 'lite-pill-count', String(count)));
+            first.appendChild(pill);
+            rowA.items.push(pill);
+            rowA.cards.push({ filter: 'libkind', value: opt.id });
+        }
+        second.appendChild(el('span', 'lite-filter-label', 'СОРТИРОВКА'));
+        for (var j = 0; j < LIBRARY_SORTS.length; j++) {
+            var so = LIBRARY_SORTS[j];
+            var sPill = el('span', 'lite-pill' + (so.id === libraryView.sort ? ' is-active' : ''), so.label);
+            second.appendChild(sPill);
+            rowB.items.push(sPill);
+            rowB.cards.push({ filter: 'libsort', value: so.id });
+        }
+        box.appendChild(first);
+        box.appendChild(second);
+        return [rowA, rowB];
+    }
+
+    function libraryNotice(container, title, text, button, action) {
+        var box = el('div', 'lite-library-empty');
+        box.appendChild(el('div', 'lite-library-empty-title', title));
+        if (text) box.appendChild(el('div', 'lite-library-empty-text', text));
+        var btn = el('span', 'lite-btn lite-btn-primary', button);
+        box.appendChild(el('br'));
+        box.appendChild(btn);
+        container.appendChild(box);
+        state.rows.push({ id: 'library-action', node: box, items: [btn], cards: [{ action: action }], track: null, col: 0 });
+    }
+
+    function appendGridRows(viewId, cards, container) {
+        var items = [];
+        var COLS = 6;
+        for (var i = 0; i < cards.length; i++) {
+            var cardNode = el('div', 'lite-card');
+            cardNode.appendChild(posterNode(cards[i]));
+            cardNode.appendChild(el('div', 'lite-card-title', cards[i].title));
+            container.appendChild(cardNode);
+            items.push(cardNode);
+        }
+        for (var r = 0; r < Math.ceil(items.length / COLS); r++) {
+            state.rows.push({ id: viewId + '-' + r, node: items[r * COLS], items: items.slice(r * COLS, (r + 1) * COLS), cards: cards.slice(r * COLS, (r + 1) * COLS), track: null, col: 0 });
+        }
+    }
+
+    function loadLibraryView(keep) {
+        var myLoad = ++gridLoadId;
+        state.grid = null;
+        state.shelfLayout = false;
+        libraryOwnerCheck();
+        resetFlagNodes();
+        show($('lite-view-grid'));
+        setText($('lite-grid-title'), 'Кинотека');
+        var container = $('lite-grid-cards');
+        container.innerHTML = '';
+        var box = $('lite-filters');
+        var status = $('lite-status');
+        hide(status);
+        state.rows = [];
+        state.row = 0;
+        if (!readToken()) {
+            box.innerHTML = '';
+            hide(box);
+            state.hasFilters = false;
+            state.filterRowCount = 0;
+            libraryNotice(container, 'Войдите, чтобы открыть Кинотеку', 'Нажмите на флажок у фильма или сериала, чтобы сохранить его.', 'Войти', 'auth');
+            state.mode = 'browse';
+            applyFocus();
+            return;
+        }
+        var filterRows = buildLibraryRows(box);
+        show(box);
+        state.hasFilters = true;
+        state.filterRowCount = filterRows.length;
+        state.rows = filterRows.slice(0);
+        state.row = keep && keep.row < filterRows.length ? keep.row : 0;
+        if (keep && state.rows[state.row]) state.rows[state.row].col = keep.col;
+        setText(status, 'Загружаем Кинотеку…');
+        show(status);
+        applyFocus();
+        api.library(libraryView.kind, libraryView.sort).then(function (res) {
+            if (myLoad !== gridLoadId || state.view !== 'library') return;
+            hide(status);
+            if (res && res.counts) {
+                libraryView.counts = res.counts;
+                var fresh = buildLibraryRows(box);
+                for (var f = 0; f < fresh.length; f++) { fresh[f].col = state.rows[f].col; state.rows[f] = fresh[f]; }
+            }
+            var cards = [];
+            var list = res && res.items ? res.items : [];
+            for (var i = 0; i < list.length; i++) {
+                var card = torrentCard(list[i]);
+                if (!card) continue;
+                cards.push(card);
+                setLibrarySaved(libraryKeyOf(card), true);
+            }
+            if (!cards.length) {
+                var empty = libraryView.kind === 'movie' ? 'Фильмов в Кинотеке пока нет' : (libraryView.kind === 'tv' ? 'Сериалов в Кинотеке пока нет' : 'Здесь будет ваша Кинотека');
+                libraryNotice(container, empty, 'Нажмите на флажок у фильма или сериала, чтобы сохранить его.', 'Выбрать фильм', 'catalog');
+            } else {
+                appendGridRows('library', cards, container);
+            }
+            if (keep && keep.row >= filterRows.length) {
+                state.row = Math.min(keep.row, state.rows.length - 1);
+                if (state.rows[state.row]) state.rows[state.row].col = keep.col;
+            } else if (!keep) {
+                state.row = filterRows.length;
+            }
+            state.mode = 'browse';
+            applyFocus();
+        })['catch'](function (error) {
+            if (myLoad !== gridLoadId) return;
+            if (error && (error.status === 401 || error.status === 403)) {
+                setText(status, 'Сессия завершилась. Войдите в аккаунт KINOSOTA ещё раз.');
+            } else {
+                setText(status, 'Не удалось загрузить Кинотеку. Нажмите OK, чтобы повторить.');
+            }
+            show(status);
+        });
+    }
+
+    function applyLibraryChoice(choice) {
+        var keepRow = state.row;
+        var keepCol = state.rows[state.row] ? state.rows[state.row].col : 0;
+        if (choice.filter === 'libkind') libraryView.kind = choice.value;
+        else libraryView.sort = choice.value;
+        loadLibraryView({ row: keepRow, col: keepCol });
+    }
+
+    /* ── 0.4.0 Series: watched episodes (grey), new ones (yellow) and the one the viewer stopped on. ──
+       Kept on the TV (localStorage), per series: { w: {'1:2': 1}, last: '1:3', at: ms }. */
+    var WATCHED_KEY = 'kinosota.tv.watched.v1';
+    var WATCHED_MAX_SERIES = 80;
+
+    function seriesWatchKey(card) {
+        return card && card.play ? String(card.play.src || 'tg') + ':' + card.play.kind + ':' + card.play.id : '';
+    }
+
+    function readWatchedMap() {
+        var map = null;
+        try { map = JSON.parse(window.localStorage.getItem(WATCHED_KEY) || '{}'); } catch (e) { map = null; }
+        return map && typeof map === 'object' ? map : {};
+    }
+
+    function writeWatchedMap(map) {
+        var keys = [];
+        for (var k in map) if (Object.prototype.hasOwnProperty.call(map, k)) keys.push(k);
+        if (keys.length > WATCHED_MAX_SERIES) {
+            keys.sort(function (a, b) { return (map[b].at || 0) - (map[a].at || 0); });
+            for (var i = WATCHED_MAX_SERIES; i < keys.length; i++) delete map[keys[i]];
+        }
+        try { window.localStorage.setItem(WATCHED_KEY, JSON.stringify(map)); } catch (e) {}
+    }
+
+    function watchedOf(card) {
+        var key = seriesWatchKey(card);
+        var entry = key ? readWatchedMap()[key] : null;
+        return entry && typeof entry === 'object' ? entry : { w: {}, last: '', at: 0 };
+    }
+
+    function noteEpisode(card, pick, finished) {
+        var key = seriesWatchKey(card);
+        if (!key || !pick || !pick.season && pick.season !== 0) return;
+        var map = readWatchedMap();
+        var entry = map[key] && typeof map[key] === 'object' ? map[key] : { w: {}, last: '', at: 0 };
+        if (!entry.w || typeof entry.w !== 'object') entry.w = {};
+        var epKey = pick.season + ':' + pick.episode;
+        entry.last = epKey;
+        if (finished) entry.w[epKey] = 1;
+        entry.at = new Date().getTime();
+        map[key] = entry;
+        writeWatchedMap(map);
+    }
+
+    function episodeStateClass(watched, ep) {
+        var epKey = ep.season + ':' + ep.episode;
+        if (watched.last === epKey) return 'is-ep-last';
+        if (watched.w && watched.w[epKey]) return 'is-ep-seen';
+        return 'is-ep-new';
+    }
+
+    function lastWatchedEpisode(card, list) {
+        var last = watchedOf(card).last;
+        if (!last) return null;
+        for (var i = 0; i < list.length; i++) if (list[i].season + ':' + list[i].episode === last) return list[i];
+        return null;
+    }
+
+    /* Film phase reached → this is the episode the viewer is on; 90% or the end → it counts as watched. */
+    function trackEpisodeProgress(finished) {
+        var card = player.card;
+        if (!card || !isSeriesCard(card) || !card.play.pick || player.phase !== 'film') return;
+        if (finished) {
+            if (player.episodeDone) return;
+            player.episodeDone = true;
+        }
+        noteEpisode(card, card.play.pick, !!finished);
     }
 
     /* ── Catalog Grid View ── */
@@ -1431,6 +1975,8 @@
     function loadCatalogGrid(viewId, title, fetchFn, mapper, filterable, keep) {
         var myLoad = ++gridLoadId;
         state.grid = { viewId: viewId, title: title, fetchFn: fetchFn, mapper: mapper, filterable: !!filterable };
+        state.shelfLayout = false;
+        resetFlagNodes();
         show($('lite-view-grid'));
         setText($('lite-grid-title'), title);
         var container = $('lite-grid-cards');
@@ -1485,6 +2031,7 @@
             }
             if (!keep) state.row = filterRows.length;
             state.mode = 'browse';
+            syncRowFlags();
             applyFocus();
         })['catch'](function () {
             if (myLoad !== gridLoadId) return;
@@ -1621,6 +2168,7 @@
                 var container = $('lite-search-results');
                 container.innerHTML = '';
                 state.searchCards = cards;
+                syncLibraryFlags(cards);
                 state.searchNodes = [];
                 state.resIndex = 0;
                 if (!cards.length) {
@@ -1658,6 +2206,7 @@
     function onSearchResultsKey(action) {
         var n = (state.searchCards || []).length;
         var i = state.resIndex;
+        if (action === 'flag') { if (state.searchCards[i]) toggleCardFlag(state.searchCards[i]); return true; }
         if (action === 'left') {
             if (i % SEARCH_COLS > 0) state.resIndex = i - 1;
             else { state.mode = 'menu'; renderMenu(); return true; }
@@ -1694,6 +2243,8 @@
         episodes: [], epStart: -1, fileSize: 0,
         card: null, token: 0, tmdb: null, tmdbKind: null, info: null, view: null, sources: [],
         selected: null, quality: null, lang: null, saved: false, busy: false,
+        /* 0.4.0: preparation polling on «Смотреть», the audio track / voice picked in the «🔊 Аудио» popup */
+        prep: { active: false, timer: null, token: -1, autoplay: false, prepared: {} }, audioTrack: null, voice: '',
         rows: [], row: 1, col: 0,
         /* v15: frame of the catalogue file the TV would play ('1924x1082') and, on Orsay when it is above
            1920x1080, a ready <= 1080p torrent of the same title ({ tmdb, source }) offered before the ads. */
@@ -1754,6 +2305,288 @@
         return false;
     }
 
+    /* ── 0.4.0 unified details card: torrent quality grid / languages (+UND) / seeds / preparation / audio ── */
+    var QUALITY_GRID = ['2160p', '1080p', '720p', '480p'];
+    var QUALITY_OTHER = 'Другое';
+    var LANG_UND = { code: 'und', api: 'und', flag: '🏳', label: 'UND', name: 'язык не указан' };
+    var PREP_POLL_MS = 2500;
+    var PREP_STAGE_LABELS = { idle: '', queued: 'В очереди...', searching: 'Поиск источников...', checking: 'Проверка потока...', ready: 'Готово', not_found: 'Раздачи на трекерах пока не найдены', failed: 'Подготовка временно не удалась', locked: '' };
+    var PREP_STATUS_STAGE = { not_queued: 'idle', queued: 'queued', retrying: 'queued', searching: 'searching', loading: 'checking', partial: 'ready', playable: 'ready', unavailable: 'not_found' };
+    var PREP_PROGRESS = { not_queued: 0, unavailable: 0, queued: 10, retrying: 10, searching: 35, loading: 75, partial: 100, playable: 100 };
+    var PREP_HINT = 'Готовим раздачу — кнопка станет активной автоматически';
+
+    function qualityBucket(source) {
+        var res = resolutionOf(qualityLabel(source));
+        if (res >= 1500) return '2160p';
+        if (res >= 900) return '1080p';
+        if (res >= 600) return '720p';
+        if (res > 0) return '480p';
+        return QUALITY_OTHER;
+    }
+
+    function matchLang(source, code) {
+        if (!code) return true;
+        if (code === 'und') return !langCodeOf(source);
+        return hasLang(source, code);
+    }
+
+    function langOf(source) { return source ? (langCodeOf(source) || 'und') : null; }
+
+    function anySourceWithQuality(bucket) {
+        for (var i = 0; i < det.sources.length; i++) if (qualityBucket(det.sources[i]) === bucket) return true;
+        return false;
+    }
+
+    /* «сид» / «сида» / «сидов» */
+    function seedsText(n) {
+        n = Math.max(0, Math.floor(Number(n) || 0));
+        var mod10 = n % 10;
+        var mod100 = n % 100;
+        var word = 'сидов';
+        if (mod10 === 1 && mod100 !== 11) word = 'сид';
+        else if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) word = 'сида';
+        return n + ' ' + word;
+    }
+
+    function seedsLow(source) {
+        return !source || (Number(source.seeders) || 0) < 5 || source.health === 'degraded';
+    }
+
+    function prepStageOf(status) {
+        if (!status) return 'idle';
+        return status.stage || PREP_STATUS_STAGE[status.status] || 'idle';
+    }
+
+    function prepPercent(status, sel) {
+        if (sel && sel.state === 'loading' && typeof sel.progress === 'number') {
+            return Math.max(0, Math.min(100, Math.round(sel.progress * (sel.progress > 1 ? 1 : 100))));
+        }
+        if (!status) return 0;
+        if (typeof status.progress === 'number') return Math.max(0, Math.min(100, Math.round(status.progress)));
+        return PREP_PROGRESS[status.status] || 0;
+    }
+
+    /* No release yet, or one the server reports as not ready (candidate / queued / loading / failed). A release
+       without a state (legacy payloads) keeps the 0.3.x path: straight to the ticket. */
+    function torrentNeedsPreparation(sel) {
+        if (!sel) return true;
+        return sel.state === 'candidate' || sel.state === 'queued' || sel.state === 'loading' || sel.state === 'failed';
+    }
+
+    function selectedIsReady(sel) {
+        return !!(sel && (sel.state === 'ready' || typeof sel.start_ms === 'number'));
+    }
+
+    /* The bar under the poster (TorrentProgress.vue): stage label + percent over a green→amber bar. */
+    function renderPrepBar() {
+        var box = $('lite-details-prep');
+        if (!box) return;
+        var card = det.card;
+        var sel = det.selected;
+        var status = det.view && det.view.status ? det.view.status : null;
+        var stage = prepStageOf(status);
+        var active = !!(det.prep && det.prep.active) || (sel && (sel.state === 'queued' || sel.state === 'loading')) ||
+            !!(det.view && (det.view.discovering || det.view.rebuilding)) || stage === 'queued' || stage === 'searching' || stage === 'checking';
+        if (!card || !isTorrentCard(card) || selectedIsReady(sel) || !active) {
+            hide(box);
+            return;
+        }
+        var pct = prepPercent(status, sel);
+        if (det.prep && det.prep.active && pct < 5) pct = 5;
+        var label = (status && status.label) || PREP_STAGE_LABELS[stage] || (sel && sel.state === 'loading' ? PREP_STAGE_LABELS.checking : PREP_STAGE_LABELS.queued);
+        if (det.view && (det.view.discovering || det.view.rebuilding) && !(status && status.label)) label = PREP_STAGE_LABELS.searching;
+        setText($('lite-details-prep-label'), label);
+        setText($('lite-details-prep-pct'), pct + '%');
+        $('lite-details-prep-fill').style.width = pct + '%';
+        show(box);
+    }
+
+    /* ── Automatic preparation on «Смотреть» (useTorrentWatch): library → discover → prepare + poll 2500 ms ── */
+    function stopPrepPoll() {
+        if (det.prep && det.prep.timer) clearTimeout(det.prep.timer);
+        det.prep = { active: false, timer: null, token: -1, autoplay: false };
+    }
+
+    function schedulePrepPoll() {
+        var token = det.token;
+        if (det.prep.timer) clearTimeout(det.prep.timer);
+        det.prep.timer = setTimeout(function () {
+            det.prep.timer = null;
+            if (token !== det.token || !state.detailsOpen || !det.prep.active) return;
+            api.torrentSources(det.card.play.kind, det.card.play.id).then(function (view) {
+                if (token !== det.token || !det.prep.active) return;
+                applySources(view, true);
+                afterPrepTick(token);
+            })['catch'](function () {
+                if (token === det.token && det.prep.active) schedulePrepPoll();
+            });
+        }, PREP_POLL_MS);
+    }
+
+    function afterPrepTick(token) {
+        if (token !== det.token) return;
+        var sel = det.selected;
+        if (selectedIsReady(sel)) {
+            var autoplay = det.prep.autoplay;
+            stopPrepPoll();
+            renderWatchCard();
+            if (autoplay && state.detailsOpen && state.mode === 'details') {
+                toast('Раздача готова — запускаем');
+                playSelected();
+            }
+            return;
+        }
+        var stage = prepStageOf(det.view && det.view.status);
+        if (!det.sources.length && !(det.view && (det.view.discovering || det.view.rebuilding)) && (stage === 'not_found' || stage === 'failed')) {
+            stopPrepPoll();
+            renderWatchCard();
+            toast(PREP_STAGE_LABELS[stage]);
+            return;
+        }
+        if (sel && (sel.state === 'candidate' || sel.state === 'failed') && !det.prep.prepared[sel.source_id]) {
+            det.prep.prepared[sel.source_id] = true;
+            api.torrentPrepare(sel.source_id)['catch'](function () {});
+        }
+        schedulePrepPoll();
+    }
+
+    function startTorrentPreparation() {
+        var card = det.card;
+        var token = det.token;
+        var view = det.view;
+        if (view && view.allowed === false) { openProModal(); return; }
+        stopPrepPoll();
+        det.prep = { active: true, timer: null, token: token, autoplay: true, prepared: {} };
+        renderWatchCard();
+        var kind = card.play.kind;
+        var id = card.play.id;
+        var sel = det.selected;
+        var chain;
+        if (sel && (sel.state === 'queued' || sel.state === 'loading')) {
+            chain = null;
+        } else if (sel && sel.source_id) {
+            det.prep.prepared[sel.source_id] = true;
+            chain = api.torrentPrepare(sel.source_id);
+        } else {
+            /* nothing to prepare yet: the title joins Кинотека (as on the site) and the trackers are searched */
+            var ref = libraryRefOf(kind, id);
+            var lib = view && view.in_library === false && readToken() && ref ? api.favoriteAdd(ref.kind, ref.id).then(function () {
+                setLibrarySaved(ref.kind + ':' + ref.id, true);
+                if (det.tmdb && det.tmdbKind + ':' + det.tmdb === ref.kind + ':' + ref.id) det.saved = true;
+            })['catch'](function () {}) : null;
+            chain = lib ? lib.then(function () { return api.torrentDiscover(kind, id); }) : api.torrentDiscover(kind, id);
+        }
+        var next = function () {
+            if (token !== det.token || !det.prep.active) return;
+            schedulePrepPoll();
+        };
+        if (chain) chain.then(next)['catch'](function (error) {
+            if (token !== det.token) return;
+            if (error && error.status === 403) { stopPrepPoll(); renderWatchCard(); openProModal(); return; }
+            next();
+        });
+        else next();
+    }
+
+    /* ── «🔊 Аудио»: the central popup (voiceOptions / pickVoice of useTorrentWatch) ── */
+    var audioModal = { open: false, options: [], nodes: [], index: 0 };
+
+    function trackLangCode(track) {
+        var raw = String((track && (track.language || track.lang)) || '').toLowerCase();
+        if (raw === 'rus' || raw === 'ru') return 'ru';
+        if (raw === 'ukr' || raw === 'uk' || raw === 'ua') return 'ua';
+        if (raw === 'eng' || raw === 'en') return 'en';
+        return '';
+    }
+
+    function audioOptions() {
+        var out = [];
+        var sel = det.selected;
+        var tracks = sel && sel.audio_tracks ? sel.audio_tracks : [];
+        for (var t = 0; t < tracks.length; t++) {
+            var tr = tracks[t] || {};
+            var meta = [];
+            if (tr.language) meta.push(String(tr.language).toUpperCase());
+            if (tr.codec) meta.push(String(tr.codec).toUpperCase());
+            if (tr.channels) meta.push(tr.channels + ' кан.');
+            var index = typeof tr.index === 'number' ? tr.index : t;
+            out.push({ kind: 'track', source: sel, track: index, lang: trackLangCode(tr), title: tr.title || ('Дорожка ' + (t + 1)), meta: meta.join(' · '),
+                active: det.audioTrack === index || (det.audioTrack === null && t === 0) });
+        }
+        for (var i = 0; i < det.sources.length; i++) {
+            var s = det.sources[i];
+            if (det.quality && qualityBucket(s) !== det.quality) continue;
+            if (s === sel && tracks.length) continue;
+            var m = [];
+            var code = langOf(s);
+            m.push(code === 'und' ? 'UND' : code.toUpperCase());
+            m.push(seedsText(s.seeders));
+            var size = formatSize(s.size_bytes);
+            if (size) m.push(size);
+            out.push({ kind: 'voice', source: s, track: null, lang: code, title: voiceNameOf(s) + ' — ' + qualityLabel(s), meta: m.join(' · '), active: s === sel });
+        }
+        return out;
+    }
+
+    function openAudioModal() {
+        if (!det.card || !isTorrentCard(det.card)) return;
+        var options = audioOptions();
+        if (!options.length) { toast('Звуковые дорожки этого релиза пока неизвестны'); return; }
+        audioModal.open = true;
+        audioModal.options = options;
+        audioModal.nodes = [];
+        audioModal.index = 0;
+        var list = $('lite-audio-list');
+        list.innerHTML = '';
+        for (var i = 0; i < options.length; i++) {
+            var node = el('div', 'lite-audio-item' + (options[i].active ? ' is-active' : ''));
+            node.appendChild(el('span', 'lite-audio-meta', options[i].meta));
+            node.appendChild(document.createTextNode((options[i].active ? '✓ ' : '') + clip(options[i].title, 44)));
+            list.appendChild(node);
+            audioModal.nodes.push(node);
+            if (options[i].active) audioModal.index = i;
+        }
+        setText($('lite-audio-sub'), (det.quality ? 'Качество ' + det.quality + ' · ' : '') + options.length + ' вариант(ов)');
+        show($('lite-audio-modal'));
+        applyAudioFocus();
+    }
+
+    function applyAudioFocus() {
+        for (var i = 0; i < audioModal.nodes.length; i++) {
+            if (i === audioModal.index) addClass(audioModal.nodes[i], 'is-focused'); else removeClass(audioModal.nodes[i], 'is-focused');
+        }
+        var list = $('lite-audio-list');
+        if (list) list.scrollTop = Math.max(0, (audioModal.index - 4) * 56);
+    }
+
+    function closeAudioModal(silent) {
+        if (!audioModal.open) return;
+        audioModal.open = false;
+        hide($('lite-audio-modal'));
+        if (!silent) applyDetailsFocus();
+    }
+
+    function chooseAudioOption() {
+        var option = audioModal.options[audioModal.index];
+        if (!option) return;
+        det.selected = option.source;
+        det.quality = qualityBucket(option.source);
+        det.lang = option.lang || langOf(option.source);
+        det.audioTrack = option.kind === 'track' ? option.track : null;
+        det.voice = option.kind === 'voice' ? voiceNameOf(option.source) : option.title;
+        closeAudioModal(true);
+        renderWatchCard('audio');
+        toast('Аудио: ' + clip(option.title, 60));
+    }
+
+    function onAudioModalKey(action) {
+        if (action === 'up') { if (audioModal.index > 0) audioModal.index -= 1; applyAudioFocus(); return true; }
+        if (action === 'down') { if (audioModal.index < audioModal.nodes.length - 1) audioModal.index += 1; applyAudioFocus(); return true; }
+        if (action === 'select') { chooseAudioOption(); return true; }
+        if (action === 'back' || action === 'left' || action === 'right') { closeAudioModal(); return true; }
+        return true;
+    }
+
     function isTorrentCard(card) { return !!(card && card.play && card.play.src === 'torrent'); }
 
     /* ── v15: catalogue files above 1920x1080 on Orsay ──
@@ -1807,18 +2640,14 @@
     }
 
     function qualityOptions() {
-        var seen = {};
-        var out = [];
-        for (var i = 0; i < det.sources.length; i++) {
-            var label = qualityLabel(det.sources[i]);
-            if (!seen[label]) { seen[label] = true; out.push(label); }
-        }
-        out.sort(function (a, b) { return resolutionOf(b) - resolutionOf(a); });
+        /* 0.4.0: the fixed grid 2160p / 1080p / 720p / 480p (missing ones are struck through) */
+        var out = QUALITY_GRID.slice(0);
+        if (anySourceWithQuality(QUALITY_OTHER)) out.push(QUALITY_OTHER);
         return out;
     }
 
     function anySourceWithLang(code) {
-        for (var i = 0; i < det.sources.length; i++) if (hasLang(det.sources[i], code)) return true;
+        for (var i = 0; i < det.sources.length; i++) if (matchLang(det.sources[i], code)) return true;
         return false;
     }
 
@@ -1827,9 +2656,9 @@
         var byQuality = null;
         for (var i = 0; i < det.sources.length; i++) {
             var s = det.sources[i];
-            if (quality && qualityLabel(s) !== quality) continue;
+            if (quality && qualityBucket(s) !== quality) continue;
             if (!byQuality) byQuality = s;
-            if (!lang || hasLang(s, lang)) return s;
+            if (!lang || matchLang(s, lang)) return s;
         }
         return byQuality;
     }
@@ -1895,7 +2724,8 @@
     function setEpisodes(list) {
         det.episodes = list || [];
         if (!det.episodes.length) return;
-        var current = pickedEpisode();
+        /* 0.4.0: the card opens on the episode the viewer stopped on (season + episode window follow it) */
+        var current = lastWatchedEpisode(det.card, det.episodes) || pickedEpisode();
         if (!current) current = det.episodes[0];
         det.card.play.pick = current;
         det.epStart = -1;
@@ -1971,8 +2801,12 @@
             epWrap.appendChild(prev);
             epNodes.push({ node: prev, id: 'ep:prev' });
         }
+        /* 0.4.0: watched = grey, not watched = yellow, the episode the viewer stopped on = ▶ solid button */
+        var watched = watchedOf(det.card);
         for (var m = start; m < Math.min(list.length, start + EP_WINDOW); m++) {
-            var eNode = pillNode(String(list[m].episode), list[m].episode === pick.episode, false);
+            var epState = episodeStateClass(watched, list[m]);
+            var eNode = pillNode((epState === 'is-ep-last' ? '▶ ' : '') + list[m].episode, list[m].episode === pick.episode, false);
+            addClass(eNode, epState);
             epWrap.appendChild(eNode);
             epNodes.push({ node: eNode, id: 'e:' + list[m].season + ':' + list[m].episode });
         }
@@ -1986,7 +2820,7 @@
         return { seasons: seasonNodes, episodes: epNodes };
     }
 
-    function applySources(view) {
+    function applySources(view, keepSelection) {
         det.view = view || null;
         if (det.card && det.card.play && det.card.play.kind === 'tv') setEpisodes(normalizeEpisodes(view && view.episodes));
         det.sources = [];
@@ -1995,15 +2829,20 @@
             if (list[i] && list[i].state !== 'failed' && list[i].health !== 'dead') det.sources.push(list[i]);
         }
         var sel = null;
+        /* 0.4.0: while the preparation is polled the viewer's own choice (quality / voice) stays */
+        var keepId = keepSelection && det.selected ? det.selected.source_id : null;
+        for (var h = 0; h < det.sources.length && keepId && !sel; h++) if (det.sources[h].source_id === keepId) sel = det.sources[h];
+        var kept = !!sel;
         for (var j = 0; j < det.sources.length && !sel; j++) {
             if (view && view.selected_source_id && det.sources[j].source_id === view.selected_source_id) sel = det.sources[j];
         }
         for (var k = 0; k < det.sources.length && !sel; k++) if (det.sources[k]['default']) sel = det.sources[k];
         if (!sel && det.sources.length) sel = det.sources[0];
-        sel = orsayFullHdSource(sel);
+        if (!kept) sel = orsayFullHdSource(sel);
         det.selected = sel;
-        det.quality = sel ? qualityLabel(sel) : null;
-        det.lang = sel ? langCodeOf(sel) : null;
+        det.quality = sel ? qualityBucket(sel) : null;
+        det.lang = sel ? langOf(sel) : null;
+        if (!kept) det.audioTrack = null;
         renderWatchCard();
     }
 
@@ -2025,19 +2864,24 @@
     }
 
     function selectQuality(label) {
+        if (!anySourceWithQuality(label)) { toast('Релиза в качестве ' + label + ' нет'); return; }
         det.quality = label;
         var next = pickSource(label, det.lang);
-        if (next && det.lang && !hasLang(next, det.lang)) det.lang = langCodeOf(next);
+        if (next && det.lang && !matchLang(next, det.lang)) det.lang = langOf(next);
         det.selected = next;
+        det.audioTrack = null;
+        det.voice = '';
         renderWatchCard('q:' + label);
     }
 
     function selectLang(code) {
         if (!anySourceWithLang(code)) { toast('Озвучка на этом языке не найдена'); return; }
         var next = pickSource(det.quality, code);
-        if (!next || !hasLang(next, code)) next = pickSource(null, code);
-        if (next) { det.selected = next; det.quality = qualityLabel(next); }
+        if (!next || !matchLang(next, code)) next = pickSource(null, code);
+        if (next) { det.selected = next; det.quality = qualityBucket(next); }
         det.lang = code;
+        det.audioTrack = null;
+        det.voice = '';
         renderWatchCard('l:' + code);
     }
 
@@ -2051,18 +2895,9 @@
     }
 
     /* The «Аудио» pill walks through the other releases of the chosen quality, one voice-over at a time. */
+    /* 0.4.0: «🔊 Аудио» opens the central popup instead of cycling blindly */
     function cycleAudio() {
-        var pool = [];
-        for (var i = 0; i < det.sources.length; i++) {
-            if (!det.quality || qualityLabel(det.sources[i]) === det.quality) pool.push(det.sources[i]);
-        }
-        if (pool.length < 2) { toast('Других звуковых дорожек нет'); return; }
-        var at = 0;
-        for (var j = 0; j < pool.length; j++) if (pool[j] === det.selected) at = j;
-        det.selected = pool[(at + 1) % pool.length];
-        det.lang = langCodeOf(det.selected);
-        renderWatchCard('audio');
-        toast('Озвучка: ' + voiceNameOf(det.selected));
+        openAudioModal();
     }
 
     function pillNode(label, active, disabled) {
@@ -2094,7 +2929,8 @@
             if (sel) {
                 line.appendChild(document.createTextNode('✓ Выбрано: ' + qualityLabel(sel)));
                 line.appendChild(document.createTextNode(' • '));
-                line.appendChild(el('span', 'is-seeds', '▲ ' + (sel.seeders || 0) + ' сидов'));
+                line.appendChild(el('span', 'is-seeds' + (seedsLow(sel) ? ' is-low' : ''), '▲ ' + seedsText(sel.seeders)));
+                if (det.voice) line.appendChild(document.createTextNode(' • 🔊 ' + clip(det.voice, 40)));
                 var size = formatSize(sel.size_bytes);
                 if (size) line.appendChild(document.createTextNode(' • ' + size));
                 if (sel.warning) line.appendChild(el('span', 'is-warn', '  ' + clip(sel.warning, 90)));
@@ -2104,11 +2940,14 @@
                 } else if (sel.state === 'ready') {
                     setText(ready, 'Готово к просмотру');
                     addClass(ready, 'is-ok');
-                } else if (sel.state === 'loading') {
-                    setText(ready, 'Готовится: ' + Math.round((sel.progress || 0) * (sel.progress > 1 ? 1 : 100)) + '%');
+                } else if (det.prep.active || sel.state === 'loading' || sel.state === 'queued') {
+                    setText(ready, PREP_HINT);
                 } else {
-                    setText(ready, 'Источник найден');
+                    setText(ready, 'Источник найден — нажмите «Смотреть»');
                 }
+            } else if (det.prep.active) {
+                line.appendChild(document.createTextNode('Подбираем раздачу…'));
+                setText(ready, PREP_HINT);
             } else if (det.view) {
                 line.appendChild(document.createTextNode((det.view.discovering || det.view.rebuilding) ? 'Подбираем раздачу…' : 'Раздача пока не найдена. Нажмите 🔄, чтобы подобрать заново.'));
                 setText(ready, (det.view.discovering || det.view.rebuilding) ? 'Подбираем раздачу…' : 'Раздача не найдена');
@@ -2126,10 +2965,12 @@
                 setText(ready, hdAlt ? 'Есть версия ' + qualityLabel(hdAlt.source) + ' (торрент)' : 'Видео больше 1080p');
                 if (hdAlt) addClass(ready, 'is-ok');
             } else {
-                setText(ready, 'Доступно в каталоге');
+                /* nothing to prepare: the TG file is ready at once */
+                setText(ready, 'Готово к просмотру');
                 addClass(ready, 'is-ok');
             }
         }
+        renderPrepBar();
 
         /* quality and language pills (torrent releases only) */
         var qWrap = $('lite-quality-pills');
@@ -2138,23 +2979,37 @@
         lWrap.innerHTML = '';
         var qNodes = [];
         var lNodes = [];
-        var qLabels = torrent ? qualityOptions() : [];
+        /* 0.4.0: one layout for TG and torrents. Torrent: the 2160/1080/720/480 grid + RU/UA/EN (+UND) with the
+           missing ones struck through and skipped by the focus, and a working «🔊 Аудио». TG: the real file quality
+           and an empty, inactive «🔊 Аудио» — nothing is invented. */
+        var qLabels = torrent ? (det.sources.length ? qualityOptions() : []) : (card.quality ? [card.quality] : []);
         var q;
+        var qShown = 0;
         for (q = 0; q < qLabels.length; q++) {
-            var qNode = pillNode(qLabels[q], qLabels[q] === det.quality, false);
+            var qMissing = torrent && !anySourceWithQuality(qLabels[q]);
+            var qNode = pillNode(qLabels[q], torrent ? qLabels[q] === det.quality : true, false);
+            if (qMissing) addClass(qNode, 'is-missing');
             qWrap.appendChild(qNode);
-            qNodes.push({ node: qNode, id: 'q:' + qLabels[q] });
+            qShown += 1;
+            if (torrent && !qMissing) qNodes.push({ node: qNode, id: 'q:' + qLabels[q] });
         }
-        if (qNodes.length) show($('lite-quality-row')); else hide($('lite-quality-row'));
+        if (qShown) show($('lite-quality-row')); else hide($('lite-quality-row'));
         if (torrent && det.sources.length) {
-            for (var l = 0; l < LANGS.length; l++) {
-                var lNode = pillNode(LANGS[l].flag + ' ' + LANGS[l].label, det.lang === LANGS[l].code, !anySourceWithLang(LANGS[l].code));
+            var langs = LANGS.slice(0);
+            if (anySourceWithLang('und')) langs.push(LANG_UND);
+            for (var l = 0; l < langs.length; l++) {
+                var lMissing = !anySourceWithLang(langs[l].code);
+                var lNode = pillNode(langs[l].flag + ' ' + langs[l].label, det.lang === langs[l].code, false);
+                if (lMissing) addClass(lNode, 'is-missing');
                 lWrap.appendChild(lNode);
-                lNodes.push({ node: lNode, id: 'l:' + LANGS[l].code });
+                if (!lMissing) lNodes.push({ node: lNode, id: 'l:' + langs[l].code });
             }
-            var audioNode = pillNode('🔊 Аудио', false, false);
+            var audioNode = pillNode('🔊 Аудио', !!det.voice, false);
             lWrap.appendChild(audioNode);
             lNodes.push({ node: audioNode, id: 'audio' });
+            show($('lite-lang-row'));
+        } else if (!torrent) {
+            lWrap.appendChild(pillNode('🔊 Аудио', false, true));
             show($('lite-lang-row'));
         } else {
             hide($('lite-lang-row'));
@@ -2244,6 +3099,9 @@
     function openDetailsModal(card) {
         if (!card) return;
         det.token += 1;
+        stopPrepPoll();
+        det.audioTrack = null;
+        det.voice = '';
         var token = det.token;
         det.card = card;
         state.detailsCard = card;
@@ -2256,7 +3114,8 @@
         state.mode = 'details';
         var torrent = isTorrentCard(card);
         det.tmdb = card.tmdbId || (torrent ? Number(card.play.id) : null) || null;
-        det.tmdbKind = torrent ? card.play.kind : (det.tmdb ? 'movie' : null);
+        /* 0.4.0: a TG series is saved as 'tv:<tmdb>' (SeriesSummarySchema.tmdb_id), a TG movie as 'movie:<tmdb>' */
+        det.tmdbKind = torrent ? card.play.kind : (det.tmdb ? (card.play.kind === 'series' ? 'tv' : 'movie') : null);
         det.info = {
             year: card.year || null, countries: [], genres: (card.genres || []).slice(0), tagline: '', runtime: card.runtime || 0,
             seasons: 0, overview: card.overview || '', backdrop: card.backdropHd || card.backdrop || '', rating: card.rating || null
@@ -2292,6 +3151,7 @@
             api.seriesDetail(card.play.id).then(function (res) {
                 if (token !== det.token || !res) return;
                 mergeInfo({ overview: res.overview || '', backdrop: tmdbSize(res.backdrop_url, 'w1280'), genres: genreNamesOf(res.genres), seasons: res.seasons ? res.seasons.length : 0 });
+                if (res.tmdb_id && !det.tmdb) { det.tmdb = res.tmdb_id; det.tmdbKind = 'tv'; loadFavoriteState(token); }
                 setEpisodes(episodesFromSeriesDetail(res));
                 renderWatchCard();
             })['catch'](function () {});
@@ -2329,6 +3189,7 @@
             if (token !== det.token) return;
             var saved = res && res.saved ? res.saved : [];
             det.saved = saved.indexOf(det.tmdbKind + ':' + det.tmdb) !== -1;
+            setLibrarySaved(det.tmdbKind + ':' + det.tmdb, det.saved);
             renderWatchCard();
         })['catch'](function () {});
     }
@@ -2336,27 +3197,29 @@
     function closeDetailsModal() {
         det.token += 1;
         state.detailsOpen = false;
+        stopPrepPoll();
+        closeAudioModal(true);
         hide($('lite-details'));
         restoreFocus();
+        if (state.view === 'library' && libraryView.dirty) {
+            libraryView.dirty = false;
+            var at = state.rows[state.row];
+            loadLibraryView({ row: state.row, col: at ? at.col : 0 });
+        }
     }
 
+    /* 0.4.0: the details flag and the poster flags are one Кинотека state (toggleLibrary). */
     function toggleFavorite() {
         if (!det.tmdb || det.busy) return;
-        if (!readToken()) { toast('Войдите в аккаунт KINOSOTA, чтобы сохранять в избранное'); return; }
-        det.busy = true;
         var token = det.token;
-        var adding = !det.saved;
-        var call = adding ? api.favoriteAdd(det.tmdbKind, det.tmdb) : api.favoriteRemove(det.tmdbKind, det.tmdb);
-        call.then(function () {
+        det.busy = true;
+        toggleLibrary(libraryRefOf(det.tmdbKind, det.tmdb), function (ok, saved) {
             det.busy = false;
             if (token !== det.token) return;
-            det.saved = adding;
+            det.saved = saved;
             renderWatchCard('fav');
-            toast(adding ? 'Добавлено в избранное' : 'Убрано из избранного');
-        })['catch'](function (error) {
-            det.busy = false;
-            toast(error && (error.status === 401 || error.status === 403) ? 'Войдите в аккаунт KINOSOTA' : 'Не удалось изменить избранное');
         });
+        if (!libraryFlags.busy[det.tmdbKind + ':' + det.tmdb]) det.busy = false;
     }
 
     var REBUILD_TEXT = {
@@ -2385,6 +3248,13 @@
     function playSelected() {
         var card = det.card;
         if (!card) return;
+        /* 0.4.0: a torrent that is not ready yet is prepared automatically (the button stays «Смотреть») */
+        if (isTorrentCard(card) && torrentNeedsPreparation(det.selected)) {
+            if (!det.prep.active) startTorrentPreparation();
+            else toast(PREP_HINT);
+            return;
+        }
+        stopPrepPoll();
         var copy = {};
         for (var key in card) if (Object.prototype.hasOwnProperty.call(card, key)) copy[key] = card[key];
         var picked = card.play.pick;
@@ -2394,6 +3264,8 @@
             pick: picked ? { season: picked.season, episode: picked.episode, id: picked.id || null, size: picked.size || 0 } : null
         };
         copy.release = det.selected || null;
+        /* 0.4.0: the voice / track chosen in «🔊 Аудио» goes to the player (applied on the first track list) */
+        copy.audioPref = isTorrentCard(card) && (det.audioTrack !== null || det.lang) ? { index: det.audioTrack, lang: det.lang && det.lang !== 'und' ? det.lang : '' } : null;
         copy.sourceRes = isTorrentCard(card) ? '' : det.sourceRes;
         copy.hdAlt = isTorrentCard(card) ? null : det.hdAlt;
         openPlayer(copy);
@@ -2602,12 +3474,25 @@
        AVPlay av.getTotalNumOfStreamID(1), SEF Execute('GetTotalNumOfStreamID', 1), Player GetTotalNumOfStreamID(1). */
     function orsayStreamCaller() {
         var kind = nativeSession.kind;
-        if ((kind === 'orsay' || kind === 'orsay-sdk') && nativeSession.av) {
+        if ((kind === 'orsay' || kind === 'orsay-sdk') && (nativeSession.av || nativeSession.plugin)) {
             var av = nativeSession.av;
+            var plugin = nativeSession.plugin;
             return function (name, a, b) {
-                var fn = av[name.charAt(0).toLowerCase() + name.slice(1)];
-                if (typeof fn !== 'function') return null;
-                return b === undefined ? fn.call(av, a) : fn.call(av, a, b);
+                var fn = av ? av[name.charAt(0).toLowerCase() + name.slice(1)] : null;
+                if (typeof fn === 'function') {
+                    try {
+                        return b === undefined ? fn.call(av, a) : fn.call(av, a, b);
+                    } catch (eAv) {
+                        if (!plugin || typeof plugin.Execute !== 'function') throw eAv;
+                    }
+                }
+                /* 0.4.0: the AVPlay JS wrapper of 2013-2014 firmwares has no stream-ID methods — the same commands
+                   go through the player plugin: nativeSession.plugin.Execute('GetTotalNumOfStreamID', 1) and
+                   nativeSession.plugin.Execute('SetStreamID', 1, index). */
+                if (plugin && typeof plugin.Execute === 'function') {
+                    return b === undefined ? plugin.Execute(name, a) : plugin.Execute(name, a, b);
+                }
+                return null;
             };
         }
         if (kind === 'orsay-sef' && nativeSession.sef) {
@@ -2695,6 +3580,41 @@
         }
         player.tracks = list;
         renderTrackStatus();
+        applyAudioPreference();
+    }
+
+    /* 0.4.0: the voice / track picked in the details «🔊 Аудио» popup is applied once per film, on the first
+       track list that has more than one track (by the release track index, else by language). */
+    function applyAudioPreference() {
+        var pref = player.card && player.card.audioPref;
+        if (!pref || player.audioPrefDone || player.tracks.length < 2) return;
+        player.audioPrefDone = true;
+        var target = -1;
+        var i;
+        if (typeof pref.index === 'number') {
+            for (i = 0; i < player.tracks.length && target < 0; i++) if (player.tracks[i].index === pref.index) target = i;
+        }
+        if (target < 0 && pref.lang) {
+            var want = pref.lang === 'ua' ? ['UKR', 'UK', 'UA'] : (pref.lang === 'en' ? ['ENG', 'EN'] : ['RUS', 'RU']);
+            for (i = 0; i < player.tracks.length && target < 0; i++) {
+                var label = String(player.tracks[i].label || '').toUpperCase();
+                for (var w = 0; w < want.length; w++) if (label.indexOf(want[w]) !== -1) { target = i; break; }
+            }
+        }
+        if (target >= 0 && !player.tracks[target].active) {
+            try { selectEngineTrack(target); } catch (e) { debugLog('warn', 'audio pref: ' + (e && e.message)); }
+        }
+    }
+
+    /* 0.4.0: RENDERING_START (7) re-reads the tracks; some Orsay firmwares only fill the stream table a moment
+       later, so an empty list is read once more. */
+    function rereadTracksOnRendering() {
+        readEngineTracks();
+        if (player.tracks.length) return;
+        var cardRef = player.card;
+        setTimeout(function () {
+            if (cardRef && player.card === cardRef && player.phase === 'film' && !player.tracks.length) readEngineTracks();
+        }, 1500);
     }
 
     function selectEngineTrack(listIndex) {
@@ -3447,6 +4367,11 @@
             }
         }
         var duration = player.duration || 0;
+        /* 0.4.0: an episode counts as watched at 90% or within the last 60 s */
+        if (!player.episodeDone && player.phase === 'film' && duration > 120 &&
+            ((player.currentTime || 0) >= duration * 0.9 || duration - (player.currentTime || 0) <= 60)) {
+            trackEpisodeProgress(true);
+        }
         var current = player.currentTime || 0;
         $('lite-progress-fill').style.width = duration ? Math.min(1184, Math.round(current / duration * 1184)) + 'px' : '0';
         if (!player.scrubbing) setText($('lite-player-time'), formatTime(current) + ' / ' + formatTime(duration));
@@ -3709,7 +4634,9 @@
         playerMessage('');
         hide($('lite-player-actions'));
         sendAdImpression();
-        readEngineTracks();
+        /* 0.4.0: RENDERING_START (7) → re-read the audio streams (plugin Execute fallback on Orsay) */
+        rereadTracksOnRendering();
+        trackEpisodeProgress(false);
     }
 
     function codecHint(card) {
@@ -5848,6 +6775,7 @@
     }
 
     function onPlaybackEnded() {
+        if (player.phase === 'film') trackEpisodeProgress(true);
         if (player.phase === 'intro' || player.phase === 'ad') {
             advanceFromCommercial('ended');
             return;
@@ -6252,6 +7180,8 @@
     function openPlayer(card) {
         if (!card) return;
         player.card = card;
+        player.audioPrefDone = false;  /* 0.4.0: «🔊 Аудио» choice is applied once per film */
+        player.episodeDone = false;    /* 0.4.0: watched-episode mark, once per film */
         player.clickAt = new Date().getTime();
         player.bridgeWarmOff = false;
         bridgeWarmClear();
@@ -6612,6 +7542,8 @@
     /* ── Details Screen Key Handling ── */
     function onDetailsKey(action) {
         var rows = det.rows;
+        if (audioModal.open) return onAudioModalKey(action);
+        if (action === 'flag') { toggleFavorite(); return true; }
         if (action === 'back') { closeDetailsModal(); return true; }
         if (!rows.length) return false;
         if (action === 'left') {
@@ -6677,8 +7609,19 @@
             var row = state.rows[state.row];
             if (!row || !row.cards || !row.cards[row.col]) return true;
             var chosen = row.cards[row.col];
-            if (chosen.filter) {
+            if (chosen.filter === 'libkind' || chosen.filter === 'libsort') {
+                applyLibraryChoice(chosen);
+            } else if (chosen.filter) {
                 applyFilterChoice(chosen);
+            } else if (chosen.quick) {
+                openQuickCategory(chosen.quick);
+            } else if (chosen.more) {
+                openMoreShelf(chosen.more);
+            } else if (chosen.action === 'auth') {
+                openAuthModal();
+            } else if (chosen.action === 'catalog') {
+                state.menuIndex = MENU_ITEMS.indexOf('torrents');
+                switchView('torrents');
             } else if (state.row === 0 && row.id === 'hero') {
                 if (row.col === 0) {
                     openPlayer(chosen);
@@ -6690,12 +7633,26 @@
                 openDetailsModal(chosen);
             } else if (chosen.slug) {
                 // Genre tile clicked: open movies of this genre
-                loadCatalogGrid('genre-' + chosen.slug, 'Жанр: ' + chosen.name, function () { return api.genreContent(chosen.slug); }, movieCard);
+                hide($('lite-view-genres'));
+                state.view = 'movies';
+                state.backTo = 'genres';
+                loadCatalogGrid('genre-' + chosen.slug, 'Жанр: ' + chosen.name, function () { return api.genreContent(chosen.slug); }, catalogCard);
             }
             return true;
         }
+        if (action === 'flag') {
+            /* 0.4.0: the yellow key (or a click on the flag) adds / removes the focused poster in Кинотека */
+            var fRow = state.rows[state.row];
+            var fCard = fRow && fRow.cards ? fRow.cards[fRow.col] : null;
+            if (fCard && fCard.play) toggleCardFlag(fCard);
+            return true;
+        }
         if (action === 'back') {
-            if (state.view !== 'home') {
+            if (state.backTo) {
+                var backTo = state.backTo;
+                state.backTo = '';
+                switchView(backTo);
+            } else if (state.view !== 'home') {
                 switchView('home');
             } else if (state.row > 0) {
                 state.row = 0;
@@ -6717,7 +7674,8 @@
     function isInteractive(node) {
         return hasClass(node, 'lite-card') || hasClass(node, 'lite-menu-item') || hasClass(node, 'lite-btn') ||
             hasClass(node, 'lite-pill') || hasClass(node, 'lite-back') || hasClass(node, 'lite-kb-key') ||
-            hasClass(node, 'lite-genre-tile') || hasClass(node, 'lite-progress') || hasClass(node, 'lite-player-audio');
+            hasClass(node, 'lite-genre-tile') || hasClass(node, 'lite-progress') || hasClass(node, 'lite-player-audio') ||
+            hasClass(node, 'lite-audio-item');
     }
 
     function interactiveOf(node) {
@@ -6848,6 +7806,18 @@
     function onPointerClick(event) {
         /* Some TVs follow OK on the D-pad with a synthetic click at the last pointer position: the key already acted. */
         if (new Date().getTime() - pointer.keyAt < 400) return;
+        /* 0.4.0: a click on the bookmark flag of a poster toggles Кинотека and does not open the card */
+        var flagHit = state.mode !== 'player' ? flagOfNode(event.target || event.srcElement) : null;
+        if (flagHit && flagHit.liteCard) { toggleCardFlag(flagHit.liteCard); return; }
+        if (audioModal.open) {
+            var audioHit = interactiveOf(event.target || event.srcElement);
+            if (audioHit && hasClass(audioHit, 'lite-audio-item')) {
+                for (var ai = 0; ai < audioModal.nodes.length; ai++) if (audioModal.nodes[ai] === audioHit) { audioModal.index = ai; chooseAudioOption(); }
+            } else {
+                closeAudioModal();
+            }
+            return;
+        }
         var node = interactiveOf(event.target || event.srcElement);
         var t = node ? locateTarget(node) : null;
         if (!t) {

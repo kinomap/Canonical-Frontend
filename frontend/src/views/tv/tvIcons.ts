@@ -94,6 +94,8 @@ export const TV_ICONS = {
   // ── Generic ──
   bookmark: { paths: [], accent: ['M6 3h12v18l-6-4.5L6 21z'] },
   play: { paths: [], accent: ['M7 4.5v15l12.5-7.5z'] },
+  audio: { paths: ['M16 9a4.5 4.5 0 0 1 0 6', 'M18.8 6.4a8.5 8.5 0 0 1 0 11.2'], accent: ['M4 9.5h3.5L12 5.5v13l-4.5-4H4z'] },
+  refresh: { paths: ['M20 6v5h-5', 'M4 18v-5h5', 'M19 11a7 7 0 0 0-12-3.5L4 11', 'M5 13a7 7 0 0 0 12 3.5L20 13'] },
   check: { paths: ['M8 12.4l2.8 2.8L16.4 9.6'], accent: [circle(12, 12, 9)] },
   alert: { paths: ['M12 8v5', 'M12 16.2v.3'], accent: [circle(12, 12, 9)] },
 } satisfies Record<string, TvIconShape>

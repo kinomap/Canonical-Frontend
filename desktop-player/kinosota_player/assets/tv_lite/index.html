@@ -11,7 +11,7 @@
   Lampa-grade Smart TV interface for 2012–2017 Smart TVs (Samsung Orsay WebKit 537, LG Netcast/webOS, Android boxes).
   Strict ES5, hardware accelerated CSS without backdrop-filter, XHR with Promise polyfill.
 -->
-<link rel="stylesheet" href="tv-lite.css?v=16">
+<link rel="stylesheet" href="tv-lite.css?v=40">
 </head>
 <body>
 <!-- Samsung Orsay (2012-2014) core Infolink objects declared statically and off-screen (Lampa core/orsay.js parity).
@@ -54,6 +54,10 @@
             <div class="lite-menu-item" data-id="genres">
                 <span class="lite-menu-icon"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1"/><rect x="13" y="4" width="7" height="7" rx="1"/><rect x="4" y="13" width="7" height="7" rx="1"/><rect x="13" y="13" width="7" height="7" rx="1"/></svg></span>
                 <span class="lite-menu-label">Жанры</span>
+            </div>
+            <div class="lite-menu-item" data-id="library">
+                <span class="lite-menu-icon"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h12v18l-6-4.5L6 21z"/></svg></span>
+                <span class="lite-menu-label">Кинотека</span>
             </div>
             <div class="lite-menu-item" data-id="auth">
                 <span class="lite-menu-icon"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M16 7l3 3M14 9l2 2"/></svg></span>
@@ -122,6 +126,10 @@
                     <img id="lite-details-poster" class="lite-details-poster" src="" alt="">
                 </div>
                 <div id="lite-details-ready" class="lite-details-ready"></div>
+                <div id="lite-details-prep" class="lite-details-prep is-hidden">
+                    <div class="lite-details-prep-head"><span id="lite-details-prep-label"></span><span id="lite-details-prep-pct" class="lite-details-prep-pct"></span></div>
+                    <div class="lite-details-prep-track"><div id="lite-details-prep-fill" class="lite-details-prep-fill"></div></div>
+                </div>
             </div>
             <div class="lite-details-info">
                 <div id="lite-details-orig" class="lite-details-kicker"></div>
@@ -137,7 +145,7 @@
                     <div class="lite-watch-actions">
                         <span id="lite-act-play" class="lite-btn lite-btn-primary is-focused">&#9654; Смотреть</span>
                         <span id="lite-act-hd" class="lite-btn is-hidden">Открыть 1080p (торрент)</span>
-                        <span id="lite-act-fav" class="lite-btn lite-btn-icon" title="В избранное">&#128278;</span>
+                        <span id="lite-act-fav" class="lite-btn lite-btn-icon" title="В Кинотеку">&#128278;</span>
                         <span id="lite-act-rebuild" class="lite-btn lite-btn-icon" title="Пересобрать раздачу">&#128260;</span>
                     </div>
                     <div id="lite-details-selected" class="lite-details-selected"></div>
@@ -250,9 +258,17 @@
         </div>
     </div>
 
+    <div id="lite-audio-modal" class="lite-audio-modal is-hidden">
+        <div class="lite-audio-box">
+            <div class="lite-audio-title">&#128266; Озвучка и звуковая дорожка</div>
+            <div id="lite-audio-sub" class="lite-audio-sub"></div>
+            <div id="lite-audio-list" class="lite-audio-list"></div>
+            <div class="lite-audio-hint">OK — выбрать · Назад — закрыть</div>
+        </div>
+    </div>
     <div id="lite-toast" class="lite-toast is-hidden"></div>
 </div>
 <script src="bridge-config.js"></script>
-<script src="tv-lite.js?v=16"></script>
+<script src="tv-lite.js?v=40"></script>
 </body>
 </html>

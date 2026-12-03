@@ -63,7 +63,9 @@ describe('TvSideMenu.vue', () => {
     await wrapper.setProps({ open: true })
     expect(wrapper.get('[data-testid="tv-menu"]').classes()).toContain('open')
     expect(wrapper.findAll('.tv-menu-heading').map(el => el.text())).toEqual(TV_MENU_SECTIONS.map(s => s.title).filter(Boolean))
-    expect(wrapper.text()).toContain('KINOSOTA TV')
+    expect(wrapper.text()).toContain('KINOSOTA')
+    expect(wrapper.find('[data-testid="tv-menu-mascot"] img').attributes('src')).toBe('/cinema/v3/mascot-80.webp')
+    expect(wrapper.find('.tv-menu-logo').text()).toBe('')
   })
 
   it('gives every entry a remote key; headings never take the focus', () => {

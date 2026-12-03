@@ -7,17 +7,21 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { apiClient } from '@/api/client'
-import { torrentsApi } from '@/api/torrents'
+import { mergeHomeGenreCollections } from '@/utils/homeGenres'
 import { resolveTvKey, useTvNavigation, type TvRow, type TvSelectTarget } from '@/composables/useTvNavigation'
 import { useTvSpotlight } from '@/composables/useTvSpotlight'
 import TvSideMenu from './TvSideMenu.vue'
 import TvSpotlightHero from './TvSpotlightHero.vue'
 import TvShelf from './TvShelf.vue'
+import TvQuickCategories from './TvQuickCategories.vue'
+import { TV_QUICK_CATEGORIES } from './tvQuickCategories'
 import TvExitModal from './TvExitModal.vue'
 import { TV_MENU_ITEMS } from './tvMenu'
 import { useTvMenu } from './useTvMenu'
 import { exitToLauncher } from './tvLauncher'
-import { movieCard, seriesCard, torrentCard, type TvCard } from './tvCards'
+import { movieCard, type TvCard } from './tvCards'
+import { genreItemCard } from './tvShowcases'
+import { ensureLibraryMembership, isYellowKey, toggleCardFlagWithNotice } from './tvLibraryFlags'
 import { tvDetailsLocation } from './tvPlayback'
 
 interface TvShelfModel { id: string; title: string; cards: TvCard[] }
@@ -28,17 +32,14 @@ const router = useRouter()
 const root = ref<HTMLElement | null>(null)
 const { hero, loading: heroLoading, refreshHero } = useTvSpotlight()
 
-const shelves = ref<TvShelfModel[]>([
-  { id: 'popular', title: 'Популярное', cards: [] },
-  { id: 'newest', title: 'Новинки', cards: [] },
-  { id: 'series', title: 'Топ сериалов', cards: [] },
-  { id: 'torrents', title: 'Торренты', cards: [] },
-])
+// Same order as the site's MainCatalogView: «Новинки» first, then the merged genre shelves (by_genre).
+const shelves = ref<TvShelfModel[]>([{ id: 'newest', title: 'Новинки', cards: [] }])
 const shelvesLoading = ref(true)
 const visibleShelves = computed(() => shelves.value.filter(shelf => shelf.cards.length > 0))
 
 const rows = computed<TvRow[]>(() => [
   { id: 'hero', size: hero.value ? 1 : 0 },
+  { id: 'quick', size: TV_QUICK_CATEGORIES.length },
   ...shelves.value.map(shelf => ({ id: shelf.id, size: shelf.cards.length })),
 ])
 
@@ -51,6 +52,11 @@ function showNotice(text: string) {
 }
 
 function openContent(rowId: string, index: number) {
+  if (rowId === 'quick') {
+    const category = TV_QUICK_CATEGORIES[index]
+    if (category) void router.push(category.to)
+    return
+  }
   if (rowId === 'hero') {
     if (hero.value) void router.push(tvDetailsLocation({ src: 'torrent', kind: hero.value.kind, id: String(hero.value.tmdb_id) }))
     return
@@ -104,7 +110,23 @@ function onBack(): boolean {
 
 const nav = useTvNavigation({ rows, menuSize: TV_MENU_ITEMS.length, memoryKey: 'home', onSelect, onBack, root, listen: false })
 
+function focusedCard(): TvCard | undefined {
+  const row = nav.currentRow.value
+  if (nav.area.value !== 'content' || !row) return undefined
+  const index = focusedIndexOf(row.id)
+  return shelves.value.find(shelf => shelf.id === row.id)?.cards[index]
+}
+
+function flagCard(card: TvCard | undefined) {
+  void toggleCardFlagWithNotice(card, showNotice, router)
+}
+
 function onKeydown(event: KeyboardEvent) {
+  if (!exitOpen.value && isYellowKey(event)) {
+    const card = focusedCard()
+    if (card) { event.preventDefault(); flagCard(card) }
+    return
+  }
   if (!exitOpen.value) { nav.onKeydown(event); return }
   const action = resolveTvKey(event)
   if (!action) return
@@ -130,24 +152,21 @@ function onMenuClick(index: number) {
   openMenuItem(index)
 }
 
-function setShelf(id: string, cards: TvCard[]) {
-  const shelf = shelves.value.find(item => item.id === id)
-  if (shelf) shelf.cards = cards.slice(0, SHELF_LIMIT)
-}
-
 async function loadShelves() {
-  const [home, series, torrents] = await Promise.allSettled([
-    apiClient.getHomeCollections(),
-    apiClient.listSeries({ sort: 'rating_desc', page_size: SHELF_LIMIT }),
-    torrentsApi.list({ kind: 'movie' }),
-  ])
-  if (home.status === 'fulfilled') {
-    setShelf('popular', (home.value.popular ?? []).map(movieCard))
-    setShelf('newest', (home.value.newest ?? []).map(movieCard))
+  try {
+    const home = await apiClient.getHomeCollections()
+    const genreShelves = mergeHomeGenreCollections(home.by_genre ?? [])
+      .filter(row => row.movies.length > 0)
+      .map(row => ({ id: `genre-${row.genre.slug || row.genre.id}`, title: row.genre.name, cards: row.movies.slice(0, SHELF_LIMIT).map(genreItemCard) }))
+    shelves.value = [
+      { id: 'newest', title: 'Новинки', cards: (home.newest ?? []).slice(0, SHELF_LIMIT).map(movieCard) },
+      ...genreShelves,
+    ]
+  } catch {
+    // keep the empty «Новинки» shelf: the screen shows the «unavailable» notice
   }
-  if (series.status === 'fulfilled') setShelf('series', (series.value.items ?? []).map(seriesCard))
-  if (torrents.status === 'fulfilled') setShelf('torrents', (torrents.value.items ?? []).map(torrentCard))
   shelvesLoading.value = false
+  void ensureLibraryMembership(shelves.value.flatMap(shelf => shelf.cards))
 }
 
 onMounted(() => {
@@ -181,6 +200,8 @@ onBeforeUnmount(() => {
         @watch="openContent('hero', 0)"
       />
 
+      <TvQuickCategories :focused-index="focusedIndexOf('quick')" @select="index => openContent('quick', index)" />
+
       <TvShelf
         v-for="shelf in visibleShelves"
         :id="shelf.id"
@@ -189,6 +210,7 @@ onBeforeUnmount(() => {
         :cards="shelf.cards"
         :focused-index="focusedIndexOf(shelf.id)"
         @select="index => openContent(shelf.id, index)"
+        @flag="index => flagCard(shelf.cards[index])"
       />
 
       <p v-if="shelvesLoading" class="tv-status">Загружаем подборки…</p>

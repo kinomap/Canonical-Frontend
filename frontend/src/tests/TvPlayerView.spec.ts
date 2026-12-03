@@ -195,6 +195,73 @@ describe('TvPlayerView.vue', () => {
     expect(wrapper!.get('[data-testid="tv-video"]').attributes('src')).toBe('https://stream.example/550.mp4')
   })
 
+  describe('audio picked on the title card and series progress', () => {
+    type FakeTrack = { enabled: boolean; label: string; language: string }
+    const fakeTracks = (): FakeTrack[] => [{ enabled: true, label: 'Русский', language: 'ru' }, { enabled: false, label: 'English', language: 'en' }]
+    const attach = (tracks: FakeTrack[]) => {
+      const video = wrapper!.get('[data-testid="tv-video"]').element
+      Object.defineProperty(video, 'audioTracks', { configurable: true, value: Object.assign(tracks, {}) })
+      return video
+    }
+
+    beforeEach(() => localStorage.clear())
+    afterEach(() => localStorage.clear())
+
+    it('audio_track from the card is applied once, when the film reports its tracks; a later manual switch is never overridden', async () => {
+      await mountPlayer({ src: 'torrent', kind: 'movie', id: '550', audio_track: '1', audio_lang: 'en' })
+      const tracks = fakeTracks()
+      const video = attach(tracks)
+      video.dispatchEvent(new Event('loadedmetadata'))
+      expect(tracks.map(track => track.enabled)).toEqual([false, true])
+      tracks[0].enabled = true; tracks[1].enabled = false  // the viewer switches back by hand
+      video.dispatchEvent(new Event('loadedmetadata'))
+      expect(tracks.map(track => track.enabled)).toEqual([true, false])
+    })
+
+    it('audio_lang alone picks the track that names that language', async () => {
+      await mountPlayer({ src: 'torrent', kind: 'movie', id: '550', audio_lang: 'en' })
+      const tracks = fakeTracks()
+      attach(tracks).dispatchEvent(new Event('loadedmetadata'))
+      expect(tracks.map(track => track.enabled)).toEqual([false, true])
+    })
+
+    it('without audio_* in the query the default track stays', async () => {
+      await mountPlayer({ src: 'torrent', kind: 'movie', id: '550' })
+      const tracks = fakeTracks()
+      attach(tracks).dispatchEvent(new Event('loadedmetadata'))
+      expect(tracks.map(track => track.enabled)).toEqual([true, false])
+    })
+
+    const stored = () => JSON.parse(localStorage.getItem('kinosota:tv-episodes:v1') ?? '{}')['torrent:1408']
+
+    it('a torrent episode becomes «continue here» at start and is marked watched at >= 90 %', async () => {
+      await mountPlayer({ src: 'torrent', kind: 'tv', id: '1408', season: '2', episode: '3' })
+      expect(stored()).toMatchObject({ last: '2-3', w: [] })
+      position = 0.5 * DURATION
+      wrapper!.get('[data-testid="tv-video"]').element.dispatchEvent(new Event('timeupdate'))
+      expect(stored().w).toEqual([])
+      position = 0.9 * DURATION
+      wrapper!.get('[data-testid="tv-video"]').element.dispatchEvent(new Event('timeupdate'))
+      expect(stored()).toMatchObject({ last: '2-3', w: ['2-3'] })
+      wrapper!.get('[data-testid="tv-video"]').element.dispatchEvent(new Event('timeupdate'))
+      expect(stored().w).toEqual(['2-3'])
+    })
+
+    it('the end of the episode marks it watched', async () => {
+      await mountPlayer({ src: 'torrent', kind: 'tv', id: '1408', season: '1', episode: '1' })
+      wrapper!.get('[data-testid="tv-video"]').element.dispatchEvent(new Event('ended'))
+      await flushPromises()
+      expect(stored().w).toEqual(['1-1'])
+    })
+
+    it('films leave no series progress', async () => {
+      await mountPlayer({ src: 'torrent', kind: 'movie', id: '550' })
+      wrapper!.get('[data-testid="tv-video"]').element.dispatchEvent(new Event('ended'))
+      await flushPromises()
+      expect(localStorage.getItem('kinosota:tv-episodes:v1')).toBeNull()
+    })
+  })
+
   it('OK pauses and resumes; the pause keeps the controls on screen', async () => {
     await mountPlayer(movieQuery)
     press('Enter'); await nextTick()

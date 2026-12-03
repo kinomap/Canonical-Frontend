@@ -46,8 +46,9 @@ html, body {
 
 .lite-logo {
     height: 60px;
-    line-height: 60px;
+    line-height: 59px;
     padding-left: 19px;
+    box-sizing: border-box;
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
 
@@ -118,11 +119,16 @@ html, body {
 }
 
 .lite-menu-label {
-    display: inline-block;
+    /* 0.4.0: the collapsed 72px rail shows icons only — no clipped letters next to them */
+    display: none;
     margin-left: 14px;
     vertical-align: middle;
     font-weight: bold;
 }
+
+.lite-sidebar.is-expanded .lite-menu-label { display: inline-block; }
+.lite-sidebar .wordmark { display: none; }
+.lite-sidebar.is-expanded .wordmark { display: inline; }
 
 /* ── Main Content Container ── */
 .lite-content {
@@ -139,8 +145,9 @@ html, body {
     top: 0;
     left: 0;
     width: 1208px;
-    height: 52px;
-    line-height: 52px;
+    /* 0.4.0: one 60px seam with .lite-logo */
+    height: 60px;
+    line-height: 59px;
     padding: 0 40px;
     box-sizing: border-box;
     z-index: 5;
@@ -158,10 +165,10 @@ html, body {
 
 .lite-viewport {
     position: absolute;
-    top: 52px;
+    top: 60px;
     left: 0;
     width: 1208px;
-    height: 668px;
+    height: 660px;
     overflow: hidden;
 }
 
@@ -372,8 +379,8 @@ html, body {
 
 .lite-badge-quality {
     position: absolute;
-    top: 6px;
-    right: 6px;
+    bottom: 6px;
+    left: 6px;
     padding: 2px 6px;
     border-radius: 4px;
     background: rgba(8, 11, 17, 0.94);
@@ -1366,3 +1373,224 @@ body.lite-native-plane .lite-video {
     -webkit-transition: none;
     transition: none;
 }
+
+/* ── 0.4.0: portal parity ── */
+
+/* Bookmark flag on every poster (top-right): grey outline = not in Кинотека, gold = saved. */
+.lite-card-flag {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 30px;
+    height: 34px;
+    border-radius: 6px;
+    background: rgba(8, 11, 17, 0.82);
+    text-align: center;
+    cursor: pointer;
+    z-index: 2;
+}
+
+.lite-card-flag svg {
+    display: inline-block;
+    width: 18px;
+    height: 22px;
+    margin-top: 6px;
+    fill: none;
+    stroke: #cbd5e1;
+    stroke-width: 2;
+}
+
+.lite-card-flag.is-on { background: rgba(255, 206, 33, 0.18); }
+.lite-card-flag.is-on svg { fill: #ffce21; stroke: #ffce21; }
+.lite-card.is-focused .lite-card-flag { box-shadow: 0 0 0 2px rgba(255, 206, 33, 0.55); }
+
+/* Quick categories under the hero (like the site's QuickCategories). */
+.lite-quick {
+    position: relative;
+    width: 1208px;
+    height: 56px;
+    margin-top: 14px;
+    white-space: nowrap;
+    overflow: hidden;
+}
+
+.lite-quick .lite-pill { margin-right: 12px; }
+
+/* Кинотека: kind + sort pills reuse .lite-filter-line; counters inside the pills. */
+.lite-pill-count {
+    display: inline-block;
+    margin-left: 8px;
+    padding: 0 8px;
+    height: 22px;
+    line-height: 22px;
+    border-radius: 11px;
+    background: rgba(255, 255, 255, 0.14);
+    font-size: 13px;
+}
+
+.lite-pill.is-focused .lite-pill-count { background: rgba(0, 0, 0, 0.18); }
+
+.lite-library-empty {
+    padding: 80px 40px 0 40px;
+    text-align: center;
+    color: #cbd5e1;
+    font-size: 20px;
+}
+
+.lite-library-empty .lite-btn { margin-top: 24px; }
+
+/* Preparation progress under the details poster (as on the site's TorrentProgress). */
+.lite-details-prep {
+    margin-top: 12px;
+    width: 300px;
+}
+
+.lite-details-prep-head {
+    height: 20px;
+    font-size: 14px;
+    font-weight: bold;
+    color: #cbd5e1;
+}
+
+.lite-details-prep-pct { float: right; color: #ffce21; }
+
+.lite-details-prep-track {
+    margin-top: 6px;
+    height: 6px;
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.12);
+    overflow: hidden;
+}
+
+.lite-details-prep-fill {
+    width: 0;
+    height: 6px;
+    border-radius: 3px;
+    background: #22c55e;
+    background: -webkit-linear-gradient(left, #4caf7d, #e8a030);
+    background: linear-gradient(to right, #4caf7d, #e8a030);
+    -webkit-transition: width 0.4s ease-out;
+    transition: width 0.4s ease-out;
+}
+
+.lite-details-prep.is-ready .lite-details-prep-fill { background: #22c55e; }
+.lite-details-prep.is-ready .lite-details-prep-pct { color: #4ade80; }
+
+/* Unavailable quality / language: struck through, not focusable. */
+.lite-pill.is-missing {
+    opacity: 0.35;
+    text-decoration: line-through;
+}
+
+/* Series episodes: watched = grey, not watched = yellow, the one the viewer stopped on = solid button. */
+.lite-pill.is-ep-new {
+    background: rgba(255, 206, 33, 0.16);
+    color: #ffe07a;
+}
+
+.lite-pill.is-ep-seen {
+    background: rgba(148, 163, 184, 0.14);
+    color: #64748b;
+}
+
+.lite-pill.is-ep-last {
+    background: #f59e0b;
+    color: #111827;
+    box-shadow: 0 0 0 2px #fff8eb;
+}
+
+.lite-pill.is-ep-new.is-focused,
+.lite-pill.is-ep-seen.is-focused,
+.lite-pill.is-ep-last.is-focused {
+    background: #ffce21;
+    color: #000000;
+}
+
+/* Central «🔊 Аудио» popup: voice-overs / audio tracks of the chosen release. */
+.lite-audio-modal {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 1280px;
+    height: 720px;
+    z-index: 60;
+    background: rgba(0, 0, 0, 0.72);
+}
+
+.lite-audio-box {
+    position: absolute;
+    top: 130px;
+    left: 340px;
+    width: 600px;
+    padding: 28px 32px;
+    box-sizing: border-box;
+    border-radius: 18px;
+    background: #0f172a;
+    border: 1px solid rgba(255, 206, 33, 0.35);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.8);
+}
+
+.lite-audio-title {
+    font-size: 24px;
+    font-weight: 800;
+    color: #ffffff;
+}
+
+.lite-audio-sub {
+    margin-top: 6px;
+    font-size: 14px;
+    color: #94a3b8;
+}
+
+.lite-audio-list {
+    margin-top: 18px;
+    max-height: 340px;
+    overflow: hidden;
+}
+
+.lite-audio-item {
+    height: 48px;
+    line-height: 48px;
+    margin-bottom: 8px;
+    padding: 0 18px;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.07);
+    color: #e2e8f0;
+    font-size: 18px;
+    font-weight: bold;
+    white-space: nowrap;
+    overflow: hidden;
+    cursor: pointer;
+}
+
+.lite-audio-item.is-active { color: #ffce21; box-shadow: inset 0 0 0 2px #ffce21; }
+.lite-audio-item.is-focused { background: #ffce21; color: #000000; }
+.lite-audio-item .lite-audio-meta { float: right; font-size: 14px; font-weight: normal; opacity: 0.8; }
+
+.lite-audio-hint {
+    margin-top: 12px;
+    font-size: 13px;
+    color: #64748b;
+}
+
+.lite-card-more .lite-card-poster {
+    background: rgba(255, 255, 255, 0.06);
+    border: 2px dashed rgba(255, 206, 33, 0.45);
+    box-sizing: border-box;
+}
+
+.lite-card-more-text {
+    position: absolute;
+    top: 45%;
+    left: 0;
+    width: 100%;
+    text-align: center;
+    color: #ffce21;
+    font-size: 18px;
+    font-weight: bold;
+}
+
+.lite-library-empty-title { font-size: 26px; font-weight: 800; color: #ffffff; }
+.lite-library-empty-text { margin-top: 10px; font-size: 18px; color: #94a3b8; }
+.is-seeds.is-low { color: #f59e0b; }
+.is-seeds { color: #4ade80; }
