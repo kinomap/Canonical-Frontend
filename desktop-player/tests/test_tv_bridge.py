@@ -3206,7 +3206,7 @@ var api = {
 var MEMBERSHIP_CHUNK = 60;
 var libraryFlags = { nodes: {}, saved: {}, asked: {}, busy: {}, owner: 'tok' };
 function renderWatchCard() {} function loadLibraryView() {}
-''', ['libraryKeyOf', 'libraryRefOf', 'libraryOwnerCheck', 'setLibrarySaved', 'libraryChanged', 'toggleLibrary', 'toggleCardFlag'], '''
+''', ['refKey', 'detLibRef', 'libraryKeyOf', 'libraryRefOf', 'libraryOwnerCheck', 'setLibrarySaved', 'libraryChanged', 'toggleLibrary', 'toggleCardFlag'], '''
 var node = { cls: {} };
 libraryFlags.nodes['tv:1399'] = [node];
 var card = { lib: libraryRefOf('tv', 1399) };
@@ -3225,7 +3225,7 @@ def test_040_flags_are_on_every_poster_and_gold_when_saved():
     js = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
     css = (ASSETS / 'tv-lite.css').read_text(encoding='utf-8')
     assert 'var flag = flagNode(card);' in _js_function(js, 'posterNode')
-    assert "lib: libraryRefOf('movie', movie.tmdb_id)" in js and "lib: libraryRefOf('tv', series.tmdb_id)" in js
+    assert "lib: catalogRefOf('movie', movie.id)" in js and "lib: catalogRefOf('series', series.id)" in js  # 0.4.1: TG = catalogue Kinoteka by UUID
     assert "lib: libraryRefOf(item.kind === 'tv' ? 'tv' : 'movie', item.tmdb_id)" in js
     assert '.lite-card-flag.is-on svg { fill: #ffce21; stroke: #ffce21; }' in css
     assert "if (code === 405 || (isOrsay && code === 21)) return 'flag';" in js
@@ -3318,8 +3318,10 @@ def test_040_runtime_home_by_genre_flags_membership_and_the_yellow_key():
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout.strip().splitlines()[-1])
     assert report['bootError'] == ''
-    assert report['membership'] == ['movie:603,movie:11,movie:12,tv:1399']
-    assert report['flagRequests'] == ['PUT movie/603']
+    # 0.4.1: «Главная» is Telegram: the hero is a catalogue title, flags live in the catalogue Kinoteka by UUID, no torrent request at all
+    assert report['membership'] == ['movie:11111111-1111-4111-8111-111111111111,movie:22222222-2222-4222-8222-222222222222,series:33333333-3333-4333-8333-333333333333']
+    assert report['flagRequests'] == ['PUT catalog/movie/11111111-1111-4111-8111-111111111111']
+    assert report['torrentRequests'] == []
 
 
 def test_040_details_reset_clears_previous_voice_and_prep_poll():

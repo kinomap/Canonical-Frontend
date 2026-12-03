@@ -173,11 +173,12 @@ try {
         var u = list[p0].url;
         if (list[p0].readyState === 4) continue;
         if (/collection=spotlight/.test(u)) answer(list[p0], 200, { items: [{ tmdb_id: 603, kind: 'movie', title: 'Матрица', year: 1999 }] });
-        else if (/movies\/home/.test(u)) answer(list[p0], 200, { popular: [], newest: [{ id: 'm1', title: 'Новый', tmdb_id: 11 }], by_genre: [
-          { genre: { id: 1, slug: 'boevik', name: 'Боевик' }, movies: [{ id: 'm2', title: 'Боевик 1', tmdb_id: 12 }] },
-          { genre: { id: 9, slug: 'action', name: 'Боевик' }, movies: [{ id: 'm3', title: 'Боевик 2', type: 'series', tmdb_id: 1399 }] }] });
+        else if (/movies\/home/.test(u)) answer(list[p0], 200, { popular: [], newest: [{ id: '11111111-1111-4111-8111-111111111111', title: 'Новый', tmdb_id: 11 }], by_genre: [
+          { genre: { id: 1, slug: 'boevik', name: 'Боевик' }, movies: [{ id: '22222222-2222-4222-8222-222222222222', title: 'Боевик 1', tmdb_id: 12 }] },
+          { genre: { id: 9, slug: 'action', name: 'Боевик' }, movies: [{ id: '33333333-3333-4333-8333-333333333333', title: 'Боевик 2', type: 'series', tmdb_id: 1399 }] }] });
         else if (/torrents\/genres/.test(u)) answer(list[p0], 200, { items: [] });
-        else if (/account\/library\/membership/.test(u)) answer(list[p0], 200, { saved: ['movie:11'] });
+        else if (/account\/library\/membership/.test(u)) answer(list[p0], 200, { saved: ['movie:22222222-2222-4222-8222-222222222222'] });
+        else if (/\/movies\/[0-9a-f-]{36}/.test(u)) answer(list[p0], 200, { backdrop: null, overview: '', genres: [] });
         else if (/account\/library\//.test(u)) answer(list[p0], 200, { ok: true });
       }
       flush();
@@ -189,7 +190,8 @@ try {
     docListeners.filter(function (l) { return l.type === 'keydown'; }).forEach(function (l) { l.fn({ keyCode: 405, which: 405, preventDefault: function () {}, stopPropagation: function () {} }); });
     flush();
     tick(6, function () {
-    extra.flagRequests = sent.filter(function (r) { return /account\/library\/(movie|tv)\//.test(r.url); }).map(function (r) { return r.method + ' ' + r.url.replace(/^.*account\/library\//, ''); });
+    extra.flagRequests = sent.filter(function (r) { return /account\/library\/(catalog\/)?(movie|tv|series)\//.test(r.url); }).map(function (r) { return r.method + ' ' + r.url.replace(/^.*account\/library\//, ''); });
+    extra.torrentRequests = sent.filter(function (r) { return /\/torrents\//.test(r.url); }).map(function (r) { return r.url; });
     emit();
     });
     });

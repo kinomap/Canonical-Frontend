@@ -548,17 +548,22 @@
         torrents: function (page, filters) { return request('GET', '/torrents/catalog?kind=movie&page=' + (page || 1) + filterQuery('torrents', filters)); },
         torrentsTv: function (page, filters) { return request('GET', '/torrents/catalog?kind=tv&page=' + (page || 1) + filterQuery('torrents', filters)); },
         /* 0.4.0 Кинотека (GET /account/library: items + counts {movie, tv}; size <= 48) */
-        library: function (kind, sort) {
-            return request('GET', '/account/library?page=1&size=48' + (kind && kind !== 'all' ? '&kind=' + kind : '') + (sort && sort !== 'added' ? '&sort=' + sort : ''));
+        library: function (kind, sort, source) {
+            return request('GET', '/account/library?page=1&size=48' + (kind && kind !== 'all' ? '&kind=' + kind : '') + (sort && sort !== 'added' ? '&sort=' + sort : '') + (source === 'catalog' ? '&source=catalog' : ''));
         },
         /* 0.4.0 automatic preparation on «Смотреть» (as useTorrentWatch: library → discover → prepare) */
         torrentDiscover: function (kind, id) { return request('POST', '/torrents/sources/' + kind + '/' + encodeURIComponent(id) + '/discover', {}); },
         torrentPrepare: function (sourceId) { return request('POST', '/torrents/sources/' + encodeURIComponent(sourceId) + '/prepare', {}); },
         torrentGenres: function () { return request('GET', '/torrents/genres?kind=movie'); },
         torrentRebuild: function (kind, id, sourceId) { return request('POST', '/torrents/sources/' + kind + '/' + encodeURIComponent(id) + '/rebuild', sourceId ? { source_id: sourceId } : {}); },
-        favoriteState: function (key) { return request('GET', '/account/library/membership?keys=' + encodeURIComponent(key)); },
-        favoriteAdd: function (kind, id) { return request('PUT', '/account/library/' + kind + '/' + encodeURIComponent(id)); },
-        favoriteRemove: function (kind, id) { return request('DELETE', '/account/library/' + kind + '/' + encodeURIComponent(id)); },
+        /* 0.4.1: the Telegram Kinoteka (source=catalog) is separate from the torrent one: it is keyed by the catalogue UUID */
+        favoriteState: function (key, source) { return request('GET', '/account/library/membership?' + (source === 'catalog' ? 'source=catalog&' : '') + 'keys=' + encodeURIComponent(key)); },
+        favoriteAdd: function (kind, id, source) { return request('PUT', '/account/library/' + (source === 'catalog' ? 'catalog/' : '') + kind + '/' + encodeURIComponent(id)); },
+        favoriteRemove: function (kind, id, source) { return request('DELETE', '/account/library/' + (source === 'catalog' ? 'catalog/' : '') + kind + '/' + encodeURIComponent(id)); },
+        /* 0.4.1: torrent search / genres of the «Торренты» mode (the Telegram mode uses /search and /genres) */
+        torrentsSearch: function (kind, q) { return request('GET', '/torrents/catalog?kind=' + (kind === 'tv' ? 'tv' : 'movie') + '&page=1&q=' + encodeURIComponent(String(q || '').slice(0, 120))); },
+        torrentsGenre: function (kind, genreId, page) { return request('GET', '/torrents/catalog?kind=' + (kind === 'tv' ? 'tv' : 'movie') + '&page=' + (page || 1) + '&genre=' + encodeURIComponent(genreId)); },
+        torrentGenreList: function (kind) { return request('GET', '/torrents/genres?kind=' + (kind === 'tv' ? 'tv' : 'movie')); },
         genres: function () { return request('GET', '/genres'); },
         genreContent: function (slug, page) { return request('GET', '/movies?genre=' + encodeURIComponent(slug) + '&page=' + (page || 1)); },
         search: function (q) { return request('GET', '/search?q=' + encodeURIComponent(q) + '&page=1&page_size=30'); },
@@ -897,7 +902,7 @@
             poster: tmdbSize(movie.poster, 'w185'),
             posterHd: tmdbSize(movie.poster, 'w500'),
             tmdbId: movie.tmdb_id || null,
-            lib: libraryRefOf('movie', movie.tmdb_id),
+            lib: catalogRefOf('movie', movie.id),
             overview: movie.overview || '',
             play: { src: 'catalog', kind: 'movie', id: String(movie.id) }
         };
@@ -915,7 +920,7 @@
             posterHd: tmdbSize(series.poster_url, 'w500'),
             overview: series.overview || '',
             tmdbId: series.tmdb_id || null,
-            lib: libraryRefOf('tv', series.tmdb_id),
+            lib: catalogRefOf('series', series.id),
             play: { src: 'catalog', kind: 'series', id: String(series.id) }
         };
     }
@@ -1042,6 +1047,19 @@
 
     /* ── State ── */
     var MENU_ITEMS = ['search', 'home', 'movies', 'series', 'torrents', 'genres', 'library', 'auth', 'exit'];
+
+    /* 0.4.1: two isolated portals. «Главная» = Telegram catalogue (mode 'tg'), «Торренты» = torrents (mode 'torrents').
+       Поиск / Фильмы / Сериалы / Жанры / Кинотека always work inside the active mode; only these two entries switch it. */
+    var PORTAL_KEY = 'kinosota.tv.portal.v1';
+    function readPortalMode() {
+        try { return window.sessionStorage.getItem(PORTAL_KEY) === 'torrents' ? 'torrents' : 'tg'; } catch (e) { return 'tg'; }
+    }
+    var portal = { mode: readPortalMode() };
+    function setPortalMode(mode) {
+        portal.mode = mode === 'torrents' ? 'torrents' : 'tg';
+        try { window.sessionStorage.setItem(PORTAL_KEY, portal.mode); } catch (e) {}
+    }
+    function portalLabel() { return portal.mode === 'torrents' ? 'Торренты' : 'Telegram'; }
     var KB_LAYOUTS = {
         ru: [
             ['Й', 'Ц', 'У', 'К', 'Е', 'Н', 'Г', 'Ш', 'Щ', 'З', 'Х'],
@@ -1062,7 +1080,7 @@
     }
     var KB_ROWS = buildKeyboard('ru');
     var SEARCH_COLS = 6;
-    var SEARCH_DEBOUNCE = 400;
+    var SEARCH_DEBOUNCE = 220;  /* 0.4.1: a request from the FIRST typed character, short pause after the last key */
 
     var state = {
         mode: 'browse',        /* browse | menu | details | search | genres | auth | player | exit */
@@ -1119,13 +1137,16 @@
             openExit();
             return;
         }
+        if (viewName === 'home') setPortalMode('tg');
+        else if (viewName === 'torrents') setPortalMode('torrents');
         state.view = viewName;
         state.hasFilters = false;
         state.filterRowCount = 0;
         state.shelfLayout = false;
         state.backTo = '';
         var titles = { home: 'Главная', movies: 'Фильмы', series: 'Сериалы', torrents: 'Торренты', genres: 'Жанры', library: 'Кинотека', search: 'Поиск' };
-        setText($('lite-view-title'), titles[viewName] || 'KINOSOTA TV');
+        /* the active portal is always named in the header */
+        setText($('lite-view-title'), (titles[viewName] || 'KINOSOTA TV') + (viewName === 'torrents' ? '' : ' · ' + portalLabel()));
         hide($('lite-view-home'));
         hide($('lite-view-grid'));
         hide($('lite-view-search'));
@@ -1146,11 +1167,13 @@
         } else if (viewName === 'movies') {
             state.mode = 'browse';
             state.filters = defaultFilters();
-            loadCatalogGrid('movies', 'Каталог фильмов', api.movies, movieCard, true);
+            if (portal.mode === 'torrents') loadCatalogGrid('torrents', 'Торрент-фильмы', api.torrents, torrentCard, true);
+            else loadCatalogGrid('movies', 'Каталог фильмов', api.movies, movieCard, true);
         } else if (viewName === 'series') {
             state.mode = 'browse';
             state.filters = defaultFilters();
-            loadCatalogGrid('series', 'Каталог сериалов', api.series, seriesCard, true);
+            if (portal.mode === 'torrents') loadCatalogGrid('torrents', 'Торрент-сериалы', api.torrentsTv, torrentCard, true);
+            else loadCatalogGrid('series', 'Каталог сериалов', api.series, seriesCard, true);
         } else if (viewName === 'torrents') {
             state.mode = 'browse';
             state.filters = defaultFilters();
@@ -1430,6 +1453,7 @@
     }
 
     var loadingHome = false;
+    var HERO_ENRICH_MS = 1500;
     function loadHome() {
         if (loadingHome) return null;
         loadingHome = true;
@@ -1437,24 +1461,54 @@
         setText(status, 'Загружаем подборки…');
         show(status);
 
-        /* 0.4.0 = MainCatalogView.vue: Hero → QuickCategories → «Новинки» first → by_genre (merged aliases) */
-        return settleAll([api.spotlight(), api.home(), api.torrentGenres()]).then(function (results) {
-            loadingHome = false;
-            var genreList = results[2] && results[2].ok && results[2].value && results[2].value.items ? results[2].value.items : [];
-            for (var g = 0; g < genreList.length; g++) state.genreNames[genreList[g].id] = genreList[g].name;
-            var spotlight = results[0].ok && results[0].value && results[0].value.items ? results[0].value.items[0] : null;
-            var home = results[1].ok && results[1].value ? results[1].value : {};
-
-            state.hero = spotlight ? torrentCard(spotlight) : (home.popular && home.popular[0] ? movieCard(home.popular[0]) : null);
+        /* 0.4.0 = MainCatalogView.vue: Hero → QuickCategories → «Новинки» first → by_genre (merged aliases).
+           0.4.1: «Главная» is the Telegram portal: the hero is a Telegram title, nothing torrent is requested. */
+        return settleAll([api.home()]).then(function (results) {
+            var home = results[0].ok && results[0].value ? results[0].value : {};
+            var heroItem = home.hero || (home.popular && home.popular[0]) || (home.newest && home.newest[0]) || null;
             var shelves = [{ id: 'newest', title: 'Новинки', cards: mapList(home.newest, catalogCard) }];
             var byGenre = mergeHomeGenreCollections(home.by_genre || []);
             for (var b = 0; b < byGenre.length; b++) {
                 var genre = byGenre[b].genre;
-                shelves.push({ id: 'genre-' + (genre.slug || genre.id), title: genre.name, cards: mapList(byGenre[b].movies, catalogCard), more: genre.slug ? { genre: genre.slug, name: genre.name, title: genre.name } : null });
+                shelves.push({ id: 'genre-' + (genre.slug || genre.id), title: genre.name, cards: mapList(byGenre[b].movies, catalogCard), more: genre.slug ? { genre: genre.slug, name: genre.name, title: 'Жанр: ' + genre.name } : null });
             }
-            state.homeBuild = { hero: state.hero, shelves: shelves };
-            if (state.view !== 'home') return;
-            buildHomeRows(state.hero, shelves, true);
+            var finish = function (heroCard) {
+                loadingHome = false;
+                state.hero = heroCard;
+                state.homeBuild = { hero: state.hero, shelves: shelves };
+                if (state.view !== 'home') return;
+                buildHomeRows(state.hero, shelves, true);
+            };
+            if (!heroItem) { finish(null); return null; }
+            /* the home is not held back by a slow detail record: the banner waits for its wide picture at most
+               HERO_ENRICH_MS (the card object is filled in later and used on the next render) */
+            var heroCard = catalogCard(heroItem);
+            var settled = false;
+            var timer = setTimeout(function () { if (!settled) { settled = true; finish(heroCard); } }, HERO_ENRICH_MS);
+            enrichCatalogHero(heroCard).then(function (card) {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                finish(card);
+            });
+            return null;
+        });
+    }
+
+    /* the wide picture, overview and genres of a Telegram hero come from its detail record */
+    function enrichCatalogHero(card) {
+        var request = card.play.kind === 'series' ? api.seriesDetail(card.play.id) : api.movieDetail(card.play.id);
+        return settleAll([request]).then(function (results) {
+            var res = results[0] && results[0].ok ? results[0].value : null;
+            if (res) {
+                var wide = res.backdrop || res.backdrop_url || '';
+                card.backdrop = tmdbSize(wide, 'w780');
+                card.backdropHd = tmdbSize(wide, 'w1280');
+                if (res.overview) card.overview = res.overview;
+                card.genres = genreNamesOf(res.genres);
+                if (res.runtime) card.runtime = res.runtime;
+            }
+            return card;
         });
     }
 
@@ -1463,10 +1517,34 @@
        SeriesSummarySchema.tmdb_id, torrent cards from the catalogue item. Grey outline = not saved, gold = saved. */
     var FLAG_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18l-6-4.5L6 21z" stroke-linejoin="round"></path></svg>';
     var MEMBERSHIP_CHUNK = 60;
+    var CATALOG_MEMBERSHIP_CHUNK = 40;  /* 40 * 43 characters stay below the 2000 of the backend */
     var libraryFlags = { nodes: {}, saved: {}, asked: {}, busy: {}, owner: '' };
 
+    /* Torrent titles: key 'movie:<tmdb>' / 'tv:<tmdb>' (TMDB Kinoteka). Telegram titles: key 'catalog:movie:<uuid>' /
+       'catalog:series:<uuid>' (the separate catalogue Kinoteka, works without any tmdb_id). The caches never mix. */
+    var CATALOG_KEY_PREFIX = 'catalog:';
+    var UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+    function refKey(ref) {
+        if (!ref || !ref.id) return '';
+        return (ref.source === 'catalog' ? CATALOG_KEY_PREFIX : '') + ref.kind + ':' + ref.id;
+    }
+
+    function catalogRefOf(kind, id) {
+        var text = String(id || '');
+        return UUID_RE.test(text) ? { kind: kind === 'series' ? 'series' : 'movie', id: text, source: 'catalog' } : null;
+    }
+
     function libraryKeyOf(card) {
-        return card && card.lib && card.lib.id ? card.lib.kind + ':' + card.lib.id : '';
+        return card && card.lib && card.lib.id ? refKey(card.lib) : '';
+    }
+
+    /* the Kinoteka record of the open title card */
+    function detLibRef() {
+        var card = det.card;
+        if (!card) return null;
+        if (isTorrentCard(card)) return det.tmdb ? libraryRefOf(det.tmdbKind, det.tmdb) : null;
+        return card.lib && card.lib.source === 'catalog' ? card.lib : (card.play ? catalogRefOf(card.play.kind, card.play.id) : null);
     }
 
     function libraryRefOf(kind, id) {
@@ -1514,24 +1592,42 @@
     function askMembership(keys) {
         var i;
         for (i = 0; i < keys.length; i++) libraryFlags.asked[keys[i]] = true;
-        api.favoriteState(keys.join(',')).then(function (res) {
+        var torrent = [];
+        var catalog = [];
+        for (i = 0; i < keys.length; i++) (keys[i].indexOf(CATALOG_KEY_PREFIX) === 0 ? catalog : torrent).push(keys[i]);
+        askMembershipGroup(torrent, '');
+        askMembershipGroup(catalog, 'catalog');
+    }
+
+    function askMembershipGroup(keys, source) {
+        if (!keys.length) return;
+        var wire = [];
+        var i;
+        for (i = 0; i < keys.length; i++) wire.push(source === 'catalog' ? keys[i].slice(CATALOG_KEY_PREFIX.length) : keys[i]);
+        api.favoriteState(wire.join(','), source).then(function (res) {
             var saved = res && res.saved ? res.saved : [];
-            for (var j = 0; j < keys.length; j++) setLibrarySaved(keys[j], saved.indexOf(keys[j]) !== -1);
+            for (var j = 0; j < keys.length; j++) setLibrarySaved(keys[j], saved.indexOf(wire[j]) !== -1);
         })['catch'](function () {
             for (var k = 0; k < keys.length; k++) libraryFlags.asked[keys[k]] = false;
         });
     }
 
-    /* One membership request per MEMBERSHIP_CHUNK unknown keys (the backend takes up to 100). */
+    /* One membership request per chunk of unknown keys. The backend accepts <= 100 keys and <= 2000 characters: a
+       catalogue key carries a UUID (about 43 characters), so its chunk is smaller than the torrent one. */
     function syncLibraryFlags(cards) {
         libraryOwnerCheck();
         if (!readToken() || !cards || !cards.length) return;
-        var keys = [];
+        var torrent = [];
+        var catalog = [];
         for (var i = 0; i < cards.length; i++) {
             var key = libraryKeyOf(cards[i]);
-            if (key && !libraryFlags.asked[key] && keys.indexOf(key) === -1) keys.push(key);
+            if (!key || libraryFlags.asked[key]) continue;
+            var bucket = key.indexOf(CATALOG_KEY_PREFIX) === 0 ? catalog : torrent;
+            if (bucket.indexOf(key) === -1) bucket.push(key);
         }
-        for (var s = 0; s < keys.length; s += MEMBERSHIP_CHUNK) askMembership(keys.slice(s, s + MEMBERSHIP_CHUNK));
+        var s;
+        for (s = 0; s < torrent.length; s += MEMBERSHIP_CHUNK) askMembership(torrent.slice(s, s + MEMBERSHIP_CHUNK));
+        for (s = 0; s < catalog.length; s += CATALOG_MEMBERSHIP_CHUNK) askMembership(catalog.slice(s, s + CATALOG_MEMBERSHIP_CHUNK));
     }
 
     function syncRowFlags() {
@@ -1544,7 +1640,8 @@
     }
 
     function libraryChanged(key, saved) {
-        if (det.card && det.tmdb && det.tmdbKind + ':' + det.tmdb === key) {
+        var openRef = detLibRef();
+        if (openRef && refKey(openRef) === key) {
             det.saved = saved;
             if (state.detailsOpen) renderWatchCard();
         }
@@ -1556,7 +1653,7 @@
     }
 
     function toggleLibrary(ref, done) {
-        var key = ref ? ref.kind + ':' + ref.id : '';
+        var key = refKey(ref);
         if (!key) { toast('Этот фильм пока нельзя сохранить в Кинотеку'); return; }
         libraryOwnerCheck();
         if (!readToken()) { toast('Войдите в аккаунт KINOSOTA, чтобы пользоваться Кинотекой'); return; }
@@ -1564,7 +1661,7 @@
         var adding = !libraryFlags.saved[key];
         libraryFlags.busy[key] = true;
         setLibrarySaved(key, adding);
-        (adding ? api.favoriteAdd(ref.kind, ref.id) : api.favoriteRemove(ref.kind, ref.id)).then(function () {
+        (adding ? api.favoriteAdd(ref.kind, ref.id, ref.source) : api.favoriteRemove(ref.kind, ref.id, ref.source)).then(function () {
             libraryFlags.busy[key] = false;
             toast(adding ? 'Добавлено в Кинотеку' : 'Убрано из Кинотеки');
             libraryChanged(key, adding);
@@ -1598,6 +1695,17 @@
         { id: 'fantastika', label: 'Фантастика' }, { id: 'uzhasy', label: 'Ужасы' }, { id: 'triller', label: 'Триллер' },
         { id: 'genres', label: 'Все жанры' }
     ];
+    /* 0.4.1: the «Торренты» front page carries the same chip row; every chip leads into the torrent portal (TMDB genre ids) */
+    var TORRENT_QUICK_CATEGORIES = [
+        { id: 'popular', label: 'Популярное' }, { id: 'new', label: 'Новинки' }, { id: 'movies', label: 'Фильмы' },
+        { id: 'series', label: 'Сериалы' }, { id: 'boevik', label: 'Боевик' }, { id: 'komedija', label: 'Комедия' },
+        { id: 'fantastika', label: 'Фантастика' }, { id: 'uzhasy', label: 'Ужасы' }, { id: 'triller', label: 'Триллер' },
+        { id: 'genres', label: 'Все жанры' }
+    ];
+    var TORRENT_QUICK_GENRES = {
+        boevik: { id: 28, name: 'Боевик' }, komedija: { id: 35, name: 'Комедия' }, fantastika: { id: 878, name: 'Фантастика' },
+        uzhasy: { id: 27, name: 'Ужасы' }, triller: { id: 53, name: 'Триллер' }
+    };
     var QUICK_GENRE_NAMES = { boevik: 'Боевик', komedija: 'Комедия', fantastika: 'Фантастика', uzhasy: 'Ужасы', triller: 'Триллер' };
     var NEW_RELEASE_YEAR = new Date().getFullYear();
     var SHELF_ROW_H = 324;  /* .lite-shelf height 310 + margin 14 */
@@ -1647,11 +1755,12 @@
     function renderQuickRow() {
         var line = el('div', 'lite-quick');
         var row = { id: 'quick', node: line, items: [], cards: [], track: null, col: 0, noWrap: true };
-        for (var i = 0; i < QUICK_CATEGORIES.length; i++) {
-            var pill = el('span', 'lite-pill', QUICK_CATEGORIES[i].label);
+        var chips = portal.mode === 'torrents' ? TORRENT_QUICK_CATEGORIES : QUICK_CATEGORIES;
+        for (var i = 0; i < chips.length; i++) {
+            var pill = el('span', 'lite-pill', chips[i].label);
             line.appendChild(pill);
             row.items.push(pill);
-            row.cards.push({ quick: QUICK_CATEGORIES[i].id });
+            row.cards.push({ quick: chips[i].id });
         }
         $('lite-shelves').appendChild(line);
         return row;
@@ -1664,7 +1773,25 @@
         state.shelfLayout = false;
     }
 
+    /* the torrent chips never leave the torrent portal */
+    function openTorrentQuickCategory(id) {
+        if (id === 'movies' || id === 'series' || id === 'genres') { switchView(id); return; }
+        leaveShelvesFor('movies', 'torrents');
+        state.filters = defaultFilters();
+        if (id === 'new') {
+            state.filters.year = String(NEW_RELEASE_YEAR);
+            state.filters.sort = 'date';
+            loadCatalogGrid('torrents', 'Новинки', api.torrents, torrentCard, true);
+        } else if (id === 'popular') {
+            loadCatalogGrid('torrents', 'Популярное', api.torrents, torrentCard, true);
+        } else if (TORRENT_QUICK_GENRES[id]) {
+            var genre = TORRENT_QUICK_GENRES[id];
+            loadCatalogGrid('torrents', 'Жанр: ' + genre.name, torrentGenreFetch({ movie: genre.id, tv: 0 }), torrentCard);
+        }
+    }
+
     function openQuickCategory(id) {
+        if (portal.mode === 'torrents') { openTorrentQuickCategory(id); return; }
         if (id === 'movies' || id === 'series' || id === 'genres') { switchView(id); return; }
         leaveShelvesFor('movies', 'home');
         state.filters = defaultFilters();
@@ -1738,7 +1865,7 @@
                 { id: 't-popular', title: 'Популярное', cards: mapList(itemsOf(results[1]), torrentCard), more: { kind: 'movie', title: 'Популярное' } },
                 { id: 't-new', title: 'Новинки ' + NEW_RELEASE_YEAR, cards: mapList(itemsOf(results[2]), torrentCard), more: { kind: 'movie', year: NEW_RELEASE_YEAR, title: 'Новинки ' + NEW_RELEASE_YEAR } },
                 { id: 't-tv', title: 'Сериалы', cards: mapList(itemsOf(results[3]), torrentCard), more: { kind: 'tv', title: 'Сериалы' } }
-            ], false);
+            ], true);
         });
     }
 
@@ -1751,7 +1878,7 @@
         var counts = libraryView.counts;
         if (!counts) return null;
         var movie = Number(counts.movie) || 0;
-        var tv = Number(counts.tv) || 0;
+        var tv = Number(counts.series != null ? counts.series : counts.tv) || 0;  /* catalogue: counts.series, torrents: counts.tv */
         return kind === 'movie' ? movie : (kind === 'tv' ? tv : movie + tv);
     }
 
@@ -1817,7 +1944,7 @@
         libraryOwnerCheck();
         resetFlagNodes();
         show($('lite-view-grid'));
-        setText($('lite-grid-title'), 'Кинотека');
+        setText($('lite-grid-title'), 'Кинотека · ' + portalLabel());
         var container = $('lite-grid-cards');
         container.innerHTML = '';
         var box = $('lite-filters');
@@ -1845,7 +1972,10 @@
         setText(status, 'Загружаем Кинотеку…');
         show(status);
         applyFocus();
-        api.library(libraryView.kind, libraryView.sort).then(function (res) {
+        /* the Kinoteka of the ACTIVE portal only; series are 'series' in the catalogue one and 'tv' in the torrent one */
+        var catalogMode = portal.mode === 'tg';
+        var apiKind = libraryView.kind === 'tv' && catalogMode ? 'series' : libraryView.kind;
+        api.library(apiKind, libraryView.sort, catalogMode ? 'catalog' : 'torrent').then(function (res) {
             if (myLoad !== gridLoadId || state.view !== 'library') return;
             hide(status);
             if (res && res.counts) {
@@ -1856,7 +1986,7 @@
             var cards = [];
             var list = res && res.items ? res.items : [];
             for (var i = 0; i < list.length; i++) {
-                var card = torrentCard(list[i]);
+                var card = catalogMode ? (list[i] && list[i].type === 'series' ? seriesCard(list[i]) : movieCard(list[i])) : torrentCard(list[i]);
                 if (!card) continue;
                 cards.push(card);
                 setLibrarySaved(libraryKeyOf(card), true);
@@ -2075,6 +2205,54 @@
         });
     }
 
+    /* Movies and series of a torrent genre (the same genre has one TMDB id per kind), interleaved. */
+    function interleaveLists(lists) {
+        var merged = [];
+        var longest = 0;
+        var i;
+        for (i = 0; i < lists.length; i++) if (lists[i].length > longest) longest = lists[i].length;
+        for (var n = 0; n < longest; n++) for (i = 0; i < lists.length; i++) if (n < lists[i].length) merged.push(lists[i][n]);
+        return merged;
+    }
+
+    function torrentGenreFetch(ids) {
+        return function (page) {
+            var calls = [];
+            if (ids.movie) calls.push(api.torrentsGenre('movie', ids.movie, page));
+            if (ids.tv) calls.push(api.torrentsGenre('tv', ids.tv, page));
+            return settleAll(calls).then(function (results) {
+                var lists = [];
+                for (var i = 0; i < results.length; i++) if (results[i].ok && results[i].value && results[i].value.items) lists.push(results[i].value.items);
+                if (!lists.length) throw new Error('genre');
+                return { items: interleaveLists(lists) };
+            });
+        };
+    }
+
+    /* «Жанры» of the torrent portal: TMDB genres of movies and series merged by name */
+    function loadTorrentGenreTiles() {
+        return settleAll([api.torrentGenreList('movie'), api.torrentGenreList('tv')]).then(function (results) {
+            var byName = {};
+            var order = [];
+            var any = false;
+            var kinds = ['movie', 'tv'];
+            for (var k = 0; k < kinds.length; k++) {
+                var items = results[k] && results[k].ok && results[k].value && results[k].value.items ? results[k].value.items : [];
+                if (results[k] && results[k].ok) any = true;
+                for (var i = 0; i < items.length; i++) {
+                    var key = String(items[i].name || '').toLowerCase();
+                    if (!key) continue;
+                    if (!byName[key]) { byName[key] = { name: items[i].name, torrentGenre: { movie: 0, tv: 0 } }; order.push(key); }
+                    byName[key].torrentGenre[kinds[k]] = items[i].id;
+                }
+            }
+            if (!any) throw new Error('genres');
+            var tiles = [];
+            for (var o = 0; o < order.length; o++) tiles.push(byName[order[o]]);
+            return tiles;
+        });
+    }
+
     /* ── Genres View ── */
     function loadGenresView() {
         show($('lite-view-genres'));
@@ -2084,7 +2262,8 @@
         setText(status, 'Загрузка жанров…');
         show(status);
 
-        api.genres().then(function (genres) {
+        var request = portal.mode === 'torrents' ? loadTorrentGenreTiles() : api.genres();
+        request.then(function (genres) {
             hide(status);
             var list = Array.isArray(genres) ? genres : (genres && genres.items ? genres.items : []);
             state.rows = [];
@@ -2115,6 +2294,8 @@
     /* ── Search View with On-Screen Keyboard ── */
     function openSearchView() {
         show($('lite-view-search'));
+        setText($('lite-search-note'), '');
+        searchGen += 1;
         state.searchQuery = '';
         state.searchFocus = 'kb';
         state.searchCards = [];
@@ -2186,9 +2367,24 @@
     }
 
     var searchTimer = null;
+    var searchGen = 0;
+
+    /* torrent portal: movies and series searched in parallel, interleaved; the server says how it read the query */
+    function searchTorrents(q) {
+        return settleAll([api.torrentsSearch('movie', q), api.torrentsSearch('tv', q)]).then(function (results) {
+            if (!results[0].ok && !results[1].ok) throw new Error('search');
+            var movies = results[0].ok && results[0].value && results[0].value.items ? results[0].value.items : [];
+            var series = results[1].ok && results[1].value && results[1].value.items ? results[1].value.items : [];
+            var said = (results[0].ok && results[0].value && results[0].value.interpreted_as) || (results[1].ok && results[1].value && results[1].value.interpreted_as) || '';
+            return { items: interleaveLists([movies, series]), interpreted_as: said };
+        });
+    }
+
     function performSearch() {
         clearTimeout(searchTimer);
         var q = state.searchQuery.trim();
+        var gen = ++searchGen;  /* an answer of an older query is dropped */
+        setText($('lite-search-note'), '');
         if (!q) {
             $('lite-search-results').innerHTML = '';
             state.searchCards = [];
@@ -2196,10 +2392,14 @@
             return;
         }
         searchTimer = setTimeout(function () {
-            api.search(q).then(function (res) {
-                if (q !== state.searchQuery.trim()) return; /* a newer query is pending */
+            var torrents = portal.mode === 'torrents';
+            (torrents ? searchTorrents(q) : api.search(q)).then(function (res) {
+                if (gen !== searchGen) return; /* a newer query is pending */
                 var list = res && res.items ? res.items : [];
-                var cards = mapList(list, function (x) { return x && x.type === 'series' ? seriesCard(x) : movieCard(x); });
+                var cards = torrents
+                    ? mapList(list, torrentCard)
+                    : mapList(list, function (x) { return x && x.type === 'series' ? seriesCard(x) : movieCard(x); });
+                if (torrents && res && res.interpreted_as) setText($('lite-search-note'), 'Ищем «' + clip(res.interpreted_as, 40) + '»');
                 var container = $('lite-search-results');
                 container.innerHTML = '';
                 state.searchCards = cards;
@@ -2218,7 +2418,12 @@
                     state.searchNodes.push(cardNode);
                 }
                 scheduleLazy();
-            })['catch'](function () {});
+            })['catch'](function () {
+                if (gen !== searchGen) return;
+                var failed = $('lite-search-results');
+                failed.innerHTML = '';
+                failed.appendChild(el('p', 'lite-status', 'Не удалось выполнить поиск. Попробуйте ещё раз.'));
+            });
         }, SEARCH_DEBOUNCE);
     }
 
@@ -2982,7 +3187,8 @@
         var rebuild = $('lite-act-rebuild');
         var hd = $('lite-act-hd');
         var hdAlt = !torrent && det.hdAlt ? det.hdAlt : null;
-        if (det.tmdb) show(fav); else hide(fav);
+        var libRef = detLibRef();
+        if (libRef) show(fav); else hide(fav);
         if (torrent && det.tmdbKind) show(rebuild); else hide(rebuild);
         if (hdAlt) show(hd); else hide(hd);
         if (det.saved) addClass(fav, 'is-on'); else removeClass(fav, 'is-on');
@@ -3095,7 +3301,7 @@
         var rows = [[{ node: $('lite-act-back'), id: 'back' }]];
         var actions = [{ node: $('lite-act-play'), id: 'play' }];
         if (hdAlt) actions.push({ node: hd, id: 'hd' });
-        if (det.tmdb) actions.push({ node: fav, id: 'fav' });
+        if (libRef) actions.push({ node: fav, id: 'fav' });
         if (torrent && det.tmdbKind) actions.push({ node: rebuild, id: 'rebuild' });
         rows.push(actions);
         if (pickers.seasons.length) rows.push(pickers.seasons);
@@ -3227,14 +3433,14 @@
             api.seriesDetail(card.play.id).then(function (res) {
                 if (token !== det.token || !res) return;
                 mergeInfo({ overview: res.overview || '', backdrop: tmdbSize(res.backdrop_url, 'w1280'), genres: genreNamesOf(res.genres), seasons: res.seasons ? res.seasons.length : 0 });
-                if (res.tmdb_id && !det.tmdb) { det.tmdb = res.tmdb_id; det.tmdbKind = 'tv'; loadFavoriteState(token); }
+                if (res.tmdb_id && !det.tmdb) { det.tmdb = res.tmdb_id; det.tmdbKind = 'tv'; }
                 setEpisodes(episodesFromSeriesDetail(res));
                 renderWatchCard();
             })['catch'](function () {});
         } else {
             api.movieDetail(card.play.id).then(function (res) {
                 if (token !== det.token || !res) return;
-                if (res.tmdb_id && !det.tmdb) { det.tmdb = res.tmdb_id; det.tmdbKind = 'movie'; loadFavoriteState(token); renderWatchCard(); }
+                if (res.tmdb_id && !det.tmdb) { det.tmdb = res.tmdb_id; det.tmdbKind = 'movie'; renderWatchCard(); }
                 det.fileSize = typeof res.file_size === 'number' ? res.file_size : 0;
                 mergeInfo({ overview: res.overview || '', backdrop: tmdbSize(res.backdrop, 'w1280'), runtime: res.runtime || 0, genres: genreNamesOf(res.genres), mime: res.mime_type || '' });
                 det.sourceRes = frameOf(res.resolution_width, res.resolution_height);
@@ -3260,12 +3466,15 @@
     }
 
     function loadFavoriteState(token) {
-        if (!det.tmdb || !readToken()) return;
-        api.favoriteState(det.tmdbKind + ':' + det.tmdb).then(function (res) {
+        var ref = detLibRef();
+        if (!ref || !readToken()) return;
+        var key = refKey(ref);
+        var wire = ref.source === 'catalog' ? ref.kind + ':' + ref.id : key;
+        api.favoriteState(wire, ref.source).then(function (res) {
             if (token !== det.token) return;
             var saved = res && res.saved ? res.saved : [];
-            det.saved = saved.indexOf(det.tmdbKind + ':' + det.tmdb) !== -1;
-            setLibrarySaved(det.tmdbKind + ':' + det.tmdb, det.saved);
+            det.saved = saved.indexOf(wire) !== -1;
+            setLibrarySaved(key, det.saved);
             renderWatchCard();
         })['catch'](function () {});
     }
@@ -3286,16 +3495,17 @@
 
     /* 0.4.0: the details flag and the poster flags are one Кинотека state (toggleLibrary). */
     function toggleFavorite() {
-        if (!det.tmdb || det.busy) return;
+        var ref = detLibRef();
+        if (!ref || det.busy) return;
         var token = det.token;
         det.busy = true;
-        toggleLibrary(libraryRefOf(det.tmdbKind, det.tmdb), function (ok, saved) {
+        toggleLibrary(ref, function (ok, saved) {
             det.busy = false;
             if (token !== det.token) return;
             det.saved = saved;
             renderWatchCard('fav');
         });
-        if (!libraryFlags.busy[det.tmdbKind + ':' + det.tmdb]) det.busy = false;
+        if (!libraryFlags.busy[refKey(ref)]) det.busy = false;
     }
 
     var REBUILD_TEXT = {
@@ -7712,8 +7922,9 @@
             } else if (chosen.action === 'auth') {
                 openAuthModal();
             } else if (chosen.action === 'catalog') {
-                state.menuIndex = MENU_ITEMS.indexOf('torrents');
-                switchView('torrents');
+                /* an empty Kinoteka leads to the films of the SAME portal (Telegram or torrents) */
+                state.menuIndex = MENU_ITEMS.indexOf('movies');
+                switchView('movies');
             } else if (state.row === 0 && row.id === 'hero') {
                 if (row.col === 0) {
                     openPlayer(chosen);
@@ -7723,6 +7934,12 @@
             } else if (chosen.play) {
                 // Open Movie Details Sheet / Modal
                 openDetailsModal(chosen);
+            } else if (chosen.torrentGenre) {
+                // torrent genre tile: movies and series of this genre, torrents only
+                hide($('lite-view-genres'));
+                state.view = 'movies';
+                state.backTo = 'genres';
+                loadCatalogGrid('torrents', 'Жанр: ' + chosen.name, torrentGenreFetch(chosen.torrentGenre), torrentCard);
             } else if (chosen.slug) {
                 // Genre tile clicked: open movies of this genre
                 hide($('lite-view-genres'));

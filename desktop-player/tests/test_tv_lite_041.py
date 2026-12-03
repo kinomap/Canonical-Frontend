@@ -208,3 +208,221 @@ def test_the_bar_takes_the_live_percent_of_the_loading_release():
     assert 'sel.progress * (sel.progress > 1 ? 1 : 100)' in percent
     bar = _js_function(js, 'renderPrepBar')
     assert 'prepPercent(status, sel)' in bar and "PREP_STAGE_LABELS.checking" in bar
+
+
+# ---------------------------------------------------------------- Kinoteka: catalogue (Telegram) vs torrents --
+UUID_A = '11111111-1111-4111-8111-111111111111'
+FLAG_PRELUDE = '''
+var CATALOG_KEY_PREFIX = 'catalog:';
+var UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+var MEMBERSHIP_CHUNK = 60, CATALOG_MEMBERSHIP_CHUNK = 40;
+var libraryFlags = { nodes: {}, saved: {}, asked: {}, busy: {}, owner: 'tok' };
+function readToken() { return 'tok'; }
+function addClass() {} function removeClass() {}
+var det = { card: null }, state = { view: 'home', detailsOpen: false, mode: 'browse', rows: [] };
+var requests = [], saved = {};
+function setLibrarySaved(key, value) { saved[key] = value; libraryFlags.saved[key] = value; libraryFlags.asked[key] = true; }
+var api = {
+  favoriteState: function (wire, source) { requests.push({ count: wire.split(',').length, chars: wire.length, source: source || '', first: wire.split(',')[0] }); return Promise.resolve({ saved: [wire.split(',')[0]] }); }
+};
+'''
+
+
+def test_chunks_of_the_catalogue_membership_stay_below_the_2000_characters_of_the_backend():
+    js = _read('tv-lite.js')
+    assert 'var CATALOG_MEMBERSHIP_CHUNK = 40;' in js and 'var MEMBERSHIP_CHUNK = 60;' in js
+    assert 40 * len('series:' + UUID_A) + 39 <= 2000
+
+
+@needs_node
+def test_catalogue_and_torrent_flags_have_separate_keys_sources_and_chunks(tmp_path):
+    cards = ['{ lib: catalogRefOf(%r, %r) }' % ('series' if i % 2 else 'movie', '%08d-1111-4111-8111-111111111111' % i) for i in range(90)]
+    cards += ['{ lib: libraryRefOf("movie", %d) }' % (500 + i) for i in range(70)]
+    out = _run_async_js(tmp_path, FLAG_PRELUDE, ['refKey', 'catalogRefOf', 'libraryRefOf', 'libraryKeyOf', 'libraryOwnerCheck', 'askMembership', 'askMembershipGroup', 'syncLibraryFlags'], '''
+var cards = [%s];
+out.keys = [libraryKeyOf(cards[0]), libraryKeyOf(cards[1]), libraryKeyOf(cards[90])];
+out.notUuid = catalogRefOf('movie', 'm1'); out.badTmdb = libraryRefOf('movie', 'abc');
+syncLibraryFlags(cards);
+await new Promise(function (r) { setTimeout(r, 10); });
+out.requests = requests; out.savedKeys = Object.keys(saved).sort();
+''' % ',\n'.join(cards))
+    assert out['keys'] == ['catalog:movie:00000000-1111-4111-8111-111111111111', 'catalog:series:00000001-1111-4111-8111-111111111111', 'movie:500']
+    assert out['notUuid'] is None and out['badTmdb'] is None
+    catalogue = [r for r in out['requests'] if r['source'] == 'catalog']
+    torrent = [r for r in out['requests'] if r['source'] == '']
+    assert sorted(r['count'] for r in catalogue) == [10, 40, 40] and all(r['chars'] < 2000 for r in catalogue)
+    assert sorted(r['count'] for r in torrent) == [10, 60]
+    assert all(not r['first'].startswith('catalog:') for r in catalogue)  # the wire carries kind:uuid, the cache key has the prefix
+    assert any(k.startswith('catalog:movie:') for k in out['savedKeys']) and 'movie:500' in out['savedKeys']
+
+
+@needs_node
+def test_toggle_in_the_catalogue_kinoteka_uses_the_uuid_route_and_not_the_torrent_one(tmp_path):
+    prelude = '''
+var calls = [], toasts = [];
+function toast(t) { toasts.push(t); }
+function readToken() { return 'tok'; }
+function addClass() {} function removeClass() {}
+var CATALOG_KEY_PREFIX = 'catalog:';
+var UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+var det = { card: null }, state = { view: 'home', detailsOpen: false, mode: 'browse', rows: [] };
+var libraryFlags = { nodes: {}, saved: {}, asked: {}, busy: {}, owner: 'tok' };
+var api = {
+  favoriteAdd: function (kind, id, source) { calls.push('PUT ' + (source || 'torrent') + ' ' + kind + ' ' + id); return Promise.resolve({ saved: true }); },
+  favoriteRemove: function (kind, id, source) { calls.push('DELETE ' + (source || 'torrent') + ' ' + kind + ' ' + id); return Promise.resolve({ saved: false }); }
+};
+function renderWatchCard() {} function loadLibraryView() {}
+'''
+    out = _run_async_js(tmp_path, prelude, ['refKey', 'catalogRefOf', 'libraryRefOf', 'detLibRef', 'libraryOwnerCheck', 'setLibrarySaved', 'libraryChanged', 'toggleLibrary'], '''
+var tg = catalogRefOf('series', %r), tor = libraryRefOf('tv', 1399);
+toggleLibrary(tg); await new Promise(function (r) { setTimeout(r, 5); });
+toggleLibrary(tg); await new Promise(function (r) { setTimeout(r, 5); });
+toggleLibrary(tor); await new Promise(function (r) { setTimeout(r, 5); });
+out.calls = calls; out.saved = libraryFlags.saved;
+''' % UUID_A)
+    assert out['calls'] == ['PUT catalog series ' + UUID_A, 'DELETE catalog series ' + UUID_A, 'PUT torrent tv 1399']
+    assert out['saved'] == {'catalog:series:' + UUID_A: False, 'tv:1399': True}  # one never overwrites the other
+
+
+def test_api_urls_of_the_two_kinotekas():
+    js = _read('tv-lite.js')
+    assert "'/account/library/' + (source === 'catalog' ? 'catalog/' : '') + kind + '/' + encodeURIComponent(id)" in js
+    assert "'/account/library/membership?' + (source === 'catalog' ? 'source=catalog&' : '') + 'keys='" in js
+    assert "(source === 'catalog' ? '&source=catalog' : '')" in js
+    assert "'/torrents/catalog?kind=' + (kind === 'tv' ? 'tv' : 'movie') + '&page=1&q=' + encodeURIComponent(String(q || '').slice(0, 120))" in js
+
+
+def test_library_view_follows_the_portal_mode():
+    js = _read('tv-lite.js')
+    view = _js_function(js, 'loadLibraryView')
+    assert "var apiKind = libraryView.kind === 'tv' && catalogMode ? 'series' : libraryView.kind;" in view  # kind=tv would be a 422 for source=catalog
+    assert "api.library(apiKind, libraryView.sort, catalogMode ? 'catalog' : 'torrent')" in view
+    assert "list[i] && list[i].type === 'series' ? seriesCard(list[i]) : movieCard(list[i])" in view and ': torrentCard(list[i])' in view
+    assert "'Кинотека · ' + portalLabel()" in view
+    assert 'counts.series != null ? counts.series : counts.tv' in _js_function(js, 'libraryCount')
+    # an empty Kinoteka leads to the films of the SAME portal
+    assert "state.menuIndex = MENU_ITEMS.indexOf('movies');" in js
+
+
+# ---------------------------------------------------------------- portal isolation -------------------------
+def test_switch_view_keeps_every_entry_inside_the_active_portal():
+    js = _read('tv-lite.js')
+    view = _js_function(js, 'switchView')
+    assert "if (viewName === 'home') setPortalMode('tg');" in view and "else if (viewName === 'torrents') setPortalMode('torrents');" in view
+    assert "' · ' + portalLabel()" in view  # the header names the active portal
+    assert "if (portal.mode === 'torrents') loadCatalogGrid('torrents', 'Торрент-фильмы', api.torrents, torrentCard, true);" in view
+    assert "if (portal.mode === 'torrents') loadCatalogGrid('torrents', 'Торрент-сериалы', api.torrentsTv, torrentCard, true);" in view
+    assert 'sessionStorage' in _js_function(js, 'readPortalMode') and 'var PORTAL_KEY' in js
+
+
+def test_telegram_home_hero_is_a_catalogue_title_and_requests_nothing_torrent():
+    js = _read('tv-lite.js')
+    home = _js_function(js, 'loadHome')
+    assert 'api.spotlight' not in home and 'torrentCard' not in home and 'api.torrentGenres' not in home
+    assert 'settleAll([api.home()])' in home and 'catalogCard(heroItem)' in home
+    assert 'home.hero || (home.popular && home.popular[0]) || (home.newest && home.newest[0])' in home
+    enrich = _js_function(js, 'enrichCatalogHero')
+    assert 'api.seriesDetail(card.play.id)' in enrich and 'api.movieDetail(card.play.id)' in enrich
+    assert 'var HERO_ENRICH_MS = 1500;' in js and 'HERO_ENRICH_MS' in home
+
+
+def test_torrent_front_page_has_the_chip_row_and_all_chips_stay_in_the_torrent_portal():
+    js = _read('tv-lite.js')
+    assert '], true);' in _js_function(js, 'loadTorrentHome')  # with the chip row
+    chips = js[js.index('var TORRENT_QUICK_CATEGORIES = ['):js.index('var QUICK_GENRE_NAMES')]
+    for label in ('Популярное', 'Новинки', 'Фильмы', 'Сериалы', 'Боевик', 'Комедия', 'Фантастика', 'Ужасы', 'Триллер', 'Все жанры'):
+        assert "label: '%s'" % label in chips, label
+    for genre_id in ('28', '35', '878', '27', '53'):
+        assert 'id: %s,' % genre_id in chips
+    quick = _js_function(js, 'openTorrentQuickCategory')
+    for forbidden in ('api.movies', 'api.series', 'api.genreContent', 'movieCard', 'seriesCard', 'catalogCard'):
+        assert forbidden not in quick, forbidden
+    assert "if (portal.mode === 'torrents') { openTorrentQuickCategory(id); return; }" in _js_function(js, 'openQuickCategory')
+    assert "portal.mode === 'torrents' ? TORRENT_QUICK_CATEGORIES : QUICK_CATEGORIES" in _js_function(js, 'renderQuickRow')
+
+
+@needs_node
+def test_torrent_genres_merge_movies_and_series_by_name(tmp_path):
+    prelude = '''
+var api = { torrentGenreList: function (kind) { return Promise.resolve({ items: kind === 'movie' ? [{ id: 28, name: 'Боевик' }, { id: 18, name: 'Драма' }] : [{ id: 18, name: 'драма' }, { id: 10765, name: 'NF' }] }); } };
+var settleAll = function (ps) { return Promise.all(ps.map(function (p) { return p.then(function (v) { return { ok: true, value: v }; }, function (e) { return { ok: false, error: e }; }); })); };
+'''
+    out = _run_async_js(tmp_path, prelude, ['loadTorrentGenreTiles'], 'out.tiles = await loadTorrentGenreTiles();')
+    assert [(t['name'], t['torrentGenre']) for t in out['tiles']] == [
+        ('Боевик', {'movie': 28, 'tv': 0}), ('Драма', {'movie': 18, 'tv': 18}), ('NF', {'movie': 0, 'tv': 10765})]
+    js = _read('tv-lite.js')
+    assert "portal.mode === 'torrents' ? loadTorrentGenreTiles() : api.genres()" in _js_function(js, 'loadGenresView')
+    assert "loadCatalogGrid('torrents', 'Жанр: ' + chosen.name, torrentGenreFetch(chosen.torrentGenre), torrentCard);" in _js_function(js, 'onBrowseKey')
+
+
+# ---------------------------------------------------------------- search from the 1st character -----------
+SEARCH_PRELUDE = '''
+var SEARCH_DEBOUNCE = 0, searchTimer = null, searchGen = 0;
+var portal = { mode: 'torrents' };
+var state = { searchQuery: '', searchCards: [], searchNodes: [], resIndex: 0 };
+var nodes = {};
+function $(id) { return nodes[id] || (nodes[id] = { id: id, text: '', children: [], innerHTML: '', appendChild: function (c) { this.children.push(c); } }); }
+function setText(n, t) { n.text = t; }
+function clip(t) { return t; }
+function el(tag, cls, text) { return { tag: tag, cls: cls, text: text || '', children: [], appendChild: function (c) { this.children.push(c); } }; }
+function mapList(list, mapper) { var out = []; for (var i = 0; i < list.length; i++) out.push(mapper(list[i])); return out; }
+function torrentCard(i) { return { title: i.title, src: 'torrent' }; }
+function movieCard(x) { return { title: x.title, src: 'catalog' }; }
+function seriesCard(x) { return { title: x.title, src: 'catalog' }; }
+function syncLibraryFlags() {} function posterNode() { return el('div'); } function scheduleLazy() {}
+var settleAll = function (ps) { return Promise.all(ps.map(function (p) { return p.then(function (v) { return { ok: true, value: v }; }, function (e) { return { ok: false, error: e }; }); })); };
+var calls = [], slow = {};
+var api = {
+  search: function (q) { calls.push(['search', q]); return Promise.resolve({ items: [{ type: 'movie', title: 'TG ' + q }] }); },
+  torrentsSearch: function (kind, q) {
+    calls.push(['torrents', kind, q]);
+    var answer = { items: [{ kind: kind, tmdb_id: kind === 'tv' ? 2 : 1, title: q + '-' + kind }], interpreted_as: kind === 'movie' && q === 'dyavol' ? 'дьявол' : '' };
+    return new Promise(function (r) { setTimeout(function () { r(answer); }, slow[q] || 0); });
+  }
+};
+var sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
+'''
+SEARCH_FUNCS = ['interleaveLists', 'searchTorrents', 'performSearch']
+
+
+@needs_node
+def test_torrent_search_starts_from_one_character_asks_movies_and_series_and_reports_the_reading(tmp_path):
+    out = _run_async_js(tmp_path, SEARCH_PRELUDE, SEARCH_FUNCS, '''
+state.searchQuery = 'dyavol'; performSearch(); await sleep(30);
+out.calls = calls.slice(0); out.cards = state.searchCards.map(function (c) { return c.title + '/' + c.src; });
+out.note = $('lite-search-note').text;
+calls.length = 0; state.searchQuery = 'd'; performSearch(); await sleep(30);
+out.oneChar = calls.slice(0);
+''')
+    assert sorted(map(tuple, out['calls'])) == [('torrents', 'movie', 'dyavol'), ('torrents', 'tv', 'dyavol')]
+    assert out['cards'] == ['dyavol-movie/torrent', 'dyavol-tv/torrent']  # interleaved, torrent cards only
+    assert out['note'] == 'Ищем «дьявол»'
+    assert sorted(map(tuple, out['oneChar'])) == [('torrents', 'movie', 'd'), ('torrents', 'tv', 'd')]
+
+
+@needs_node
+def test_telegram_search_never_touches_the_torrent_catalogue(tmp_path):
+    out = _run_async_js(tmp_path, SEARCH_PRELUDE.replace("mode: 'torrents'", "mode: 'tg'"), SEARCH_FUNCS, '''
+state.searchQuery = 'x'; performSearch(); await sleep(30);
+out.calls = calls; out.cards = state.searchCards.map(function (c) { return c.title + '/' + c.src; });
+''')
+    assert out['calls'] == [['search', 'x']] and out['cards'] == ['TG x/catalog']
+
+
+@needs_node
+def test_a_stale_search_answer_never_replaces_a_newer_one(tmp_path):
+    out = _run_async_js(tmp_path, SEARCH_PRELUDE, SEARCH_FUNCS, '''
+slow['d'] = 40;
+state.searchQuery = 'd'; performSearch(); await sleep(5);
+state.searchQuery = 'dy'; performSearch(); await sleep(80);
+out.cards = state.searchCards.map(function (c) { return c.title; });
+''')
+    assert out['cards'] == ['dy-movie', 'dy-tv']
+
+
+def test_search_debounce_is_short_and_the_note_exists():
+    js, html, css = _read('tv-lite.js'), _read('index.html'), _read('tv-lite.css')
+    debounce = int(re.search(r'var SEARCH_DEBOUNCE = (\d+);', js).group(1))
+    assert 200 <= debounce <= 250
+    assert 'id="lite-search-note"' in html and '.lite-search-note {' in css
+    assert 'q.trim().length' not in js  # no minimum length: a request from the first typed character

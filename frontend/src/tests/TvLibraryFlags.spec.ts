@@ -20,7 +20,7 @@ vi.mock('@/api/library', () => ({ libraryApi: { membership: h.membership, set: h
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ isAuthenticated: { get value() { return h.authed.value } } }) }))
 
 import TvHomeView from '@/views/tv/TvHomeView.vue'
-import { resetLibraryFlags, cardLibraryKey } from '@/views/tv/tvLibraryFlags'
+import { resetLibraryFlags, cardLibraryKey, ensureLibraryMembership, CATALOG_CHUNK } from '@/views/tv/tvLibraryFlags'
 import { movieCard, seriesCard, torrentCard } from '@/views/tv/tvCards'
 import { genreItemCard } from '@/views/tv/tvShowcases'
 
@@ -99,6 +99,19 @@ describe('Kinoteka flags on TV posters', () => {
     expect(event.defaultPrevented).toBe(true)
     expect(h.set).toHaveBeenCalledWith('series', 's1', true, 'catalog')
     expect(wrapper!.get('[data-testid="tv-notice"]').text()).toContain('Добавлено')
+  })
+
+  it('a long catalogue list is read in chunks the backend accepts (<= 2000 characters per request)', async () => {
+    const uuid = (n: number) => `${String(n).padStart(8, '0')}-1111-4111-8111-111111111111`
+    const cards = Array.from({ length: 95 }, (_, i) => movieCard(movie(uuid(i), `T${i}`) as never))
+    h.membership.mockResolvedValue({ saved: [] })
+    await ensureLibraryMembership(cards)
+    const sizes = h.membership.mock.calls.map(call => call[0].length)
+    expect(sizes).toEqual([CATALOG_CHUNK, CATALOG_CHUNK, 15])
+    for (const call of h.membership.mock.calls) {
+      expect(call[1]).toBe('catalog')
+      expect(call[0].join(',').length).toBeLessThan(2000)
+    }
   })
 
   it('a failed save rolls the flag back', async () => {

@@ -505,6 +505,13 @@ html, body {
     top: -1px;
 }
 
+.lite-search-note {
+    display: inline-block;
+    margin-left: 24px;
+    font-size: 18px;
+    color: #9ca3af;
+}
+
 .lite-search-input {
     display: inline-block;
     color: #ffffff;

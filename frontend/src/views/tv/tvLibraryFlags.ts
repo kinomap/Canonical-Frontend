@@ -10,6 +10,8 @@ import { useAuthStore } from '@/stores/auth'
 import type { TvCard } from './tvCards'
 
 const CHUNK = 80
+/** A catalogue key carries a UUID (about 43 characters) and the backend takes <= 2000 characters per request. */
+export const CATALOG_CHUNK = 40
 const saved = reactive(new Set<string>())
 const known = new Set<string>()
 let lastAuth: boolean | null = null
@@ -54,8 +56,9 @@ export async function ensureLibraryMembership(cards: TvCard[]): Promise<void> {
   for (const key of keys) known.add(key)
   for (const source of ['torrent', 'catalog'] as const) {
     const mine = keys.filter(key => key.startsWith(CATALOG_KEY_PREFIX) === (source === 'catalog'))
-    for (let i = 0; i < mine.length; i += CHUNK) {
-      const chunk = mine.slice(i, i + CHUNK)
+    const size = source === 'catalog' ? CATALOG_CHUNK : CHUNK
+    for (let i = 0; i < mine.length; i += size) {
+      const chunk = mine.slice(i, i + size)
       try {
         const wire = source === 'catalog' ? chunk.map(key => key.slice(CATALOG_KEY_PREFIX.length)) : chunk
         const result = await libraryApi.membership(wire, source)
