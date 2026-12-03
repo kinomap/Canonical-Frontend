@@ -44,8 +44,10 @@ watch(() => props.focusedIndex, async (index) => {
     <div class="tv-menu-glass" aria-hidden="true" />
 
     <div class="tv-menu-brand">
-      <span class="tv-menu-logo" aria-hidden="true">K</span>
-      <span class="tv-menu-brand-name">KINOSOTA TV</span>
+      <span class="tv-menu-logo" aria-hidden="true" data-testid="tv-menu-mascot">
+        <img src="/cinema/v3/mascot-80.webp" srcset="/cinema/v3/mascot-80.webp 80w, /cinema/v3/mascot-160.webp 160w" sizes="56px" width="56" height="58" alt="" decoding="async" />
+      </span>
+      <span class="tv-menu-brand-name">KINO<span class="tv-menu-brand-gold">SOTA</span></span>
     </div>
 
     <div ref="list" class="tv-menu-list">
@@ -155,12 +157,19 @@ watch(() => props.focusedIndex, async (index) => {
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: 16px;
-  background: linear-gradient(145deg, #ffe58a 0%, #f4d45e 45%, #c99a1c 100%);
-  box-shadow: 0 0 24px rgba(244, 212, 94, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.6);
-  color: #0d0e12;
-  font-size: 30px;
-  font-weight: 900;
+  /* 0.4.0: the KINOSOTA mascot (as CinemaBrand.vue on the site) instead of the "K" letter */
+  overflow: visible;
+}
+
+.tv-menu-logo img {
+  width: 56px;
+  height: 58px;
+  object-fit: contain;
+  filter: drop-shadow(0 0 12px rgba(244, 212, 94, 0.35));
+}
+
+.tv-menu-brand-gold {
+  color: #f4d45e;
 }
 
 .tv-menu-brand-name,
