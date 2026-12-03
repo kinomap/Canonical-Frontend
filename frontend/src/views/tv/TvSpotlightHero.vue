@@ -1,9 +1,22 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { Play } from 'lucide-vue-next'
-import type { TorrentItem } from '@/api/torrents'
 
-const props = defineProps<{ hero: TorrentItem | null; loading: boolean; focused: boolean }>()
+/** Hero of either portal: the torrent spotlight (TorrentItem fits) or a Telegram-catalogue title. */
+export interface TvHeroModel {
+  id?: string | number
+  tmdb_id?: number | null
+  title: string
+  year: number | null
+  rating: number | null
+  overview?: string
+  backdrop?: string | null
+  genres?: { name: string }[]
+}
+
+const props = withDefaults(defineProps<{ hero: TvHeroModel | null; loading: boolean; focused: boolean; label?: string }>(), {
+  label: 'СЕГОДНЯ В ФОКУСЕ · Новая история каждые 4 часа',
+})
 const emit = defineEmits<{ (e: 'watch'): void }>()
 
 const genres = computed(() => (props.hero?.genres ?? [])
@@ -12,7 +25,7 @@ const genres = computed(() => (props.hero?.genres ?? [])
 </script>
 
 <template>
-  <section class="tv-hero" :class="{ 'is-empty': !hero }" data-testid="tv-hero" :data-hero-id="hero?.tmdb_id">
+  <section class="tv-hero" :class="{ 'is-empty': !hero }" data-testid="tv-hero" :data-hero-id="hero?.id ?? hero?.tmdb_id">
     <img
       v-if="hero?.backdrop"
       :key="hero.backdrop"
@@ -23,7 +36,7 @@ const genres = computed(() => (props.hero?.genres ?? [])
     />
     <div class="tv-hero-shade" aria-hidden="true" />
     <div v-if="hero" class="tv-hero-copy">
-      <span class="tv-hero-label" data-testid="tv-hero-label">СЕГОДНЯ В ФОКУСЕ · Новая история каждые 4 часа</span>
+      <span class="tv-hero-label" data-testid="tv-hero-label">{{ label }}</span>
       <h1 class="tv-hero-title" data-testid="tv-hero-title">{{ hero.title }}</h1>
       <div class="tv-hero-meta" data-testid="tv-hero-meta">
         <span v-if="hero.year">{{ hero.year }}</span>

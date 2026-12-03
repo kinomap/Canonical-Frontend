@@ -9,18 +9,22 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ApiError } from '@/api/client'
 import { libraryApi, type LibraryCounts, type LibrarySort } from '@/api/library'
-import type { TorrentKind } from '@/api/torrents'
+import type { MovieSummary, SeriesSummary } from '@/types/movie'
 import { useAuthStore } from '@/stores/auth'
 import { useTvNavigation, type TvRow, type TvSelectTarget } from '@/composables/useTvNavigation'
 import TvSideMenu from './TvSideMenu.vue'
 import { TV_MENU_ITEMS } from './tvMenu'
 import { useTvMenu } from './useTvMenu'
-import { torrentCard, type TvCard } from './tvCards'
+import { movieCard, seriesCard, torrentCard, type TvCard } from './tvCards'
+import { portalMode, sourceQuery, syncPortalMode } from './tvPortalMode'
 import { tvDetailsLocation } from './tvPlayback'
 import { cardLibraryKey, isCardSaved, isYellowKey, setLibraryKeySaved, toggleCardFlagWithNotice } from './tvLibraryFlags'
 
 const GRID_COLUMNS = 6
-const KINDS: { kind?: TorrentKind; label: string }[] = [{ label: 'Все' }, { kind: 'movie', label: 'Фильмы' }, { kind: 'tv', label: 'Сериалы' }]
+type LibKind = 'movie' | 'tv' | 'series'
+/** Series are `series` in the Telegram Kinoteka (source=catalog) and `tv` in the torrent one (ТMDB). */
+const seriesKind = (): LibKind => (portalMode.value === 'torrents' ? 'tv' : 'series')
+const kindTabs = (): { kind?: LibKind; label: string }[] => [{ label: 'Все' }, { kind: 'movie', label: 'Фильмы' }, { kind: seriesKind(), label: 'Сериалы' }]
 const SORTS: { value: LibrarySort; label: string }[] = [
   { value: 'added', label: 'Сначала новые' },
   { value: 'rating', label: 'По рейтингу' },
@@ -29,25 +33,34 @@ const SORTS: { value: LibrarySort; label: string }[] = [
 
 const route = useRoute()
 const router = useRouter()
+// The Kinoteka of the ACTIVE mode only: «Главная» = Telegram (source=catalog), «Торренты» = torrents (source=torrent).
+syncPortalMode(route.path, route.query)
+const KINDS = computed(() => kindTabs())
+const librarySource = () => (portalMode.value === 'torrents' ? 'torrent' as const : 'catalog' as const)
 const auth = useAuthStore()
 const root = ref<HTMLElement | null>(null)
 
-function initialKind(): TorrentKind | undefined {
-  return route.query.kind === 'movie' || route.query.kind === 'tv' ? route.query.kind : undefined
+function initialKind(): LibKind | undefined {
+  const raw = route.query.kind
+  if (raw === 'movie') return 'movie'
+  if (raw === 'tv' || raw === 'series') return seriesKind()
+  return undefined
 }
 function initialSort(): LibrarySort {
   return SORTS.find(item => item.value === route.query.sort)?.value ?? 'added'
 }
 
-const kind = ref<TorrentKind | undefined>(initialKind())
+const kind = ref<LibKind | undefined>(initialKind())
 const sort = ref<LibrarySort>(initialSort())
 const cards = ref<TvCard[]>([])
 const counts = ref<LibraryCounts | null>(null)
 const status = ref<'loading' | 'ready' | 'guest' | 'error'>('loading')
 
-function countOf(value?: TorrentKind): number | null {
+function countOf(value?: LibKind): number | null {
   if (!counts.value) return null
-  return value ? counts.value[value] : counts.value.movie + counts.value.tv
+  const series = counts.value.series ?? counts.value.tv ?? 0
+  if (!value) return counts.value.movie + series
+  return value === 'movie' ? counts.value.movie : series
 }
 
 const gridRows = computed(() => {
@@ -56,11 +69,11 @@ const gridRows = computed(() => {
   return result
 })
 
-const emptyTitle = computed(() => (kind.value === 'movie' ? 'Фильмов в Кинотеке пока нет' : kind.value === 'tv' ? 'Сериалов в Кинотеке пока нет' : 'Здесь будет ваша Кинотека'))
+const emptyTitle = computed(() => (kind.value === 'movie' ? 'Фильмов в Кинотеке пока нет' : kind.value ? 'Сериалов в Кинотеке пока нет' : 'Здесь будет ваша Кинотека'))
 const hasAction = computed(() => status.value === 'guest' || status.value === 'error' || (status.value === 'ready' && !cards.value.length))
 
 const rows = computed<TvRow[]>(() => [
-  { id: 'kinds', size: KINDS.length },
+  { id: 'kinds', size: KINDS.value.length },
   { id: 'sorts', size: SORTS.length },
   ...(hasAction.value ? [{ id: 'action', size: 1 }] : []),
   ...gridRows.value.map((row, index) => ({ id: `g${index}`, size: row.length })),
@@ -81,9 +94,14 @@ async function load() {
   if (!auth.isAuthenticated.value) { status.value = 'guest'; cards.value = []; counts.value = null; return }
   status.value = 'loading'
   try {
-    const page = await libraryApi.list(1, kind.value, sort.value)
+    const source = librarySource()
+    const page = await libraryApi.list(1, kind.value, sort.value, source)
     if (version !== generation) return
-    cards.value = (page.items ?? []).map(torrentCard)
+    cards.value = source === 'catalog'
+      ? (page.items ?? []).map(item => ((item as unknown as { type?: string }).type === 'series'
+        ? seriesCard(item as unknown as SeriesSummary)
+        : movieCard(item as unknown as MovieSummary)))
+      : (page.items ?? []).map(torrentCard)
     for (const card of cards.value) { const key = cardLibraryKey(card); if (key) setLibraryKeySaved(key, true) }
     counts.value = page.counts ?? null
     status.value = 'ready'
@@ -98,10 +116,11 @@ function syncQuery() {
   const query: Record<string, string> = {}
   if (kind.value) query.kind = kind.value
   if (sort.value !== 'added') query.sort = sort.value
+  query.source = sourceQuery(portalMode.value)
   void router.replace({ path: '/tv/library', query })
 }
 
-function setKind(value?: TorrentKind) {
+function setKind(value?: LibKind) {
   if (value === kind.value) return
   kind.value = value
   syncQuery()
@@ -118,12 +137,12 @@ function setSort(value: LibrarySort) {
 function onAction() {
   if (status.value === 'guest') void router.push('/tv/auth')
   else if (status.value === 'error') void load()
-  else void router.push('/tv/movies')
+  else void router.push(portalMode.value === 'torrents' ? '/tv/torrents/movies' : '/tv/movies')
 }
 
 function onSelect(target: TvSelectTarget) {
   if (target.area === 'menu') { menu.open(target.index); return }
-  if (target.rowId === 'kinds') { setKind(KINDS[target.index]?.kind); return }
+  if (target.rowId === 'kinds') { setKind(KINDS.value[target.index]?.kind); return }
   if (target.rowId === 'sorts') { const item = SORTS[target.index]; if (item) setSort(item.value); return }
   if (target.rowId === 'action') { onAction(); return }
   openGrid(target.rowId, target.index)
@@ -188,7 +207,7 @@ onBeforeUnmount(() => {
     <TvSideMenu :open="nav.menuOpen.value" :focused-index="menuFocusedIndex" :active-index="menu.activeIndex.value" @select="onMenuClick" />
 
     <div class="tv-content">
-      <h1 class="tv-lib-title">Кинотека</h1>
+      <h1 class="tv-lib-title" data-testid="tv-lib-heading">Кинотека · {{ portalMode === 'torrents' ? 'Торренты' : 'Telegram' }}</h1>
 
       <div class="tv-lib-bar" role="group" aria-label="Тип записей">
         <button

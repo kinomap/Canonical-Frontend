@@ -86,6 +86,7 @@ const router = createRouter({
     { path: '/tv/torrents/movies', name: 'tv-torrent-movies', component: () => import('@/views/tv/TvShowcaseView.vue'), meta: { tvLayer: true, showcase: 'torrent-movies' } },
     { path: '/tv/torrents/series', name: 'tv-torrent-series', component: () => import('@/views/tv/TvShowcaseView.vue'), meta: { tvLayer: true, showcase: 'torrent-series' } },
     { path: '/tv/genres/:source(catalog|torrents)/:slug', name: 'tv-genre', component: () => import('@/views/tv/TvShowcaseView.vue'), meta: { tvLayer: true, showcase: 'genre' } },
+    { path: '/tv/search', name: 'tv-search', component: () => import('@/views/tv/TvSearchView.vue'), meta: { tvLayer: true } },
     { path: '/tv/library', name: 'tv-library', component: () => import('@/views/tv/TvLibraryView.vue'), meta: { tvLayer: true } },
     // Any other /tv/* address stays inside the TV layer (TV 404 with «Вернуться на главную ТВ»), never the desktop 404.
     { path: '/tv/:pathMatch(.*)*', name: 'tv-not-found', component: () => import('@/views/tv/TvNotFoundView.vue'), meta: { tvLayer: true } },

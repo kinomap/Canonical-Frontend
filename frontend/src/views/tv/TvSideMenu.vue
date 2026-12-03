@@ -7,7 +7,8 @@
  */
 import { computed, nextTick, ref, watch } from 'vue'
 import TvIcon from './TvIcon.vue'
-import { TV_MENU_ITEMS, TV_MENU_SECTIONS } from './tvMenu'
+import { TV_MENU_ITEMS, TV_MENU_SECTIONS, tvMenuModeTitle } from './tvMenu'
+import { portalMode } from './tvPortalMode'
 
 const props = defineProps<{ open: boolean; focusedIndex: number; activeIndex: number }>()
 const emit = defineEmits<{ (e: 'select', index: number): void }>()
@@ -17,6 +18,7 @@ const list = ref<HTMLElement | null>(null)
 const sections = computed(() => TV_MENU_SECTIONS
   .map(section => ({
     ...section,
+    title: section.id === 'browse' ? tvMenuModeTitle(portalMode.value) : section.title,
     items: TV_MENU_ITEMS
       .map((item, index) => ({ item, index }))
       .filter(entry => entry.item.section === section.id),

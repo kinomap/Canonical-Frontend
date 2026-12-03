@@ -7,11 +7,11 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { apiClient } from '@/api/client'
+import type { MovieSummary } from '@/types/movie'
 import { mergeHomeGenreCollections } from '@/utils/homeGenres'
 import { resolveTvKey, useTvNavigation, type TvRow, type TvSelectTarget } from '@/composables/useTvNavigation'
-import { useTvSpotlight } from '@/composables/useTvSpotlight'
 import TvSideMenu from './TvSideMenu.vue'
-import TvSpotlightHero from './TvSpotlightHero.vue'
+import TvSpotlightHero, { type TvHeroModel } from './TvSpotlightHero.vue'
 import TvShelf from './TvShelf.vue'
 import TvQuickCategories from './TvQuickCategories.vue'
 import { TV_QUICK_CATEGORIES } from './tvQuickCategories'
@@ -20,6 +20,7 @@ import { TV_MENU_ITEMS } from './tvMenu'
 import { useTvMenu } from './useTvMenu'
 import { exitToLauncher } from './tvLauncher'
 import { movieCard, type TvCard } from './tvCards'
+import { setPortalMode } from './tvPortalMode'
 import { genreItemCard } from './tvShowcases'
 import { ensureLibraryMembership, isYellowKey, toggleCardFlagWithNotice } from './tvLibraryFlags'
 import { tvDetailsLocation } from './tvPlayback'
@@ -30,7 +31,12 @@ const SHELF_LIMIT = 20
 
 const router = useRouter()
 const root = ref<HTMLElement | null>(null)
-const { hero, loading: heroLoading, refreshHero } = useTvSpotlight()
+// Главная is the Telegram mode: the hero is a title of the Telegram catalogue and opens its TG card.
+setPortalMode('tg')
+const hero = ref<TvHeroModel | null>(null)
+const heroCard = ref<TvCard | null>(null)
+const heroLoading = ref(true)
+const HERO_LABEL = 'ПОПУЛЯРНОЕ В КАТАЛОГЕ TELEGRAM'
 
 // Same order as the site's MainCatalogView: «Новинки» first, then the merged genre shelves (by_genre).
 const shelves = ref<TvShelfModel[]>([{ id: 'newest', title: 'Новинки', cards: [] }])
@@ -58,7 +64,7 @@ function openContent(rowId: string, index: number) {
     return
   }
   if (rowId === 'hero') {
-    if (hero.value) void router.push(tvDetailsLocation({ src: 'torrent', kind: hero.value.kind, id: String(hero.value.tmdb_id) }))
+    if (heroCard.value) void router.push(tvDetailsLocation(heroCard.value.play))
     return
   }
   const card = shelves.value.find(shelf => shelf.id === rowId)?.cards[index]
@@ -152,6 +158,27 @@ function onMenuClick(index: number) {
   openMenuItem(index)
 }
 
+/** Hero = a Telegram-catalogue title (never a torrent); the wide picture comes from its detail record. */
+async function pickHero(item: MovieSummary | null) {
+  if (!item) { heroLoading.value = false; return }
+  const card = genreItemCard(item)
+  heroCard.value = card
+  let detail: { backdrop?: string | null; overview?: string } = {}
+  try {
+    detail = (card.play.kind === 'series' ? await apiClient.getSeriesDetail(item.id) : await apiClient.getMovie(item.id)) as typeof detail
+  } catch { /* hero still shows with the poster-less gradient */ }
+  hero.value = {
+    id: item.id,
+    title: item.title,
+    year: item.year,
+    rating: item.rating,
+    overview: detail.overview,
+    backdrop: detail.backdrop ?? null,
+    genres: item.genres ?? [],
+  }
+  heroLoading.value = false
+}
+
 async function loadShelves() {
   try {
     const home = await apiClient.getHomeCollections()
@@ -162,8 +189,10 @@ async function loadShelves() {
       { id: 'newest', title: 'Новинки', cards: (home.newest ?? []).slice(0, SHELF_LIMIT).map(movieCard) },
       ...genreShelves,
     ]
+    void pickHero(home.hero ?? home.popular?.[0] ?? home.newest?.[0] ?? null)
   } catch {
     // keep the empty «Новинки» shelf: the screen shows the «unavailable» notice
+    heroLoading.value = false
   }
   shelvesLoading.value = false
   void ensureLibraryMembership(shelves.value.flatMap(shelf => shelf.cards))
@@ -172,7 +201,6 @@ async function loadShelves() {
 onMounted(() => {
   document.documentElement.classList.add('tv-mode')
   window.addEventListener('keydown', onKeydown)
-  void refreshHero()
   void loadShelves()
 })
 
@@ -196,6 +224,7 @@ onBeforeUnmount(() => {
       <TvSpotlightHero
         :hero="hero"
         :loading="heroLoading"
+        :label="HERO_LABEL"
         :focused="nav.isFocused('hero', 0)"
         @watch="openContent('hero', 0)"
       />
