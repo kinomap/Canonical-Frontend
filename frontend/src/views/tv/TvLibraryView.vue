@@ -311,7 +311,7 @@ onBeforeUnmount(() => {
 
 .tv-layer::-webkit-scrollbar { display: none; }
 
-.tv-content { margin-left: 96px; padding: 4vh 4vw 8vh; }
+.tv-content { margin-left: var(--tv-rail, 96px); padding: 4vh var(--tv-gutter, 4vw) 8vh; }
 
 .tv-lib-title { margin: 0 0 2vh; font-size: clamp(30px, 2.4vw, 64px); font-weight: 800; }
 
@@ -342,7 +342,7 @@ onBeforeUnmount(() => {
 .tv-lib-empty p { margin: 0 0 2vh; color: #9ca3af; font-size: clamp(16px, 1.15vw, 28px); }
 
 .tv-lib-grid { display: flex; flex-direction: column; gap: 3vh; padding-top: 1vh; }
-.tv-lib-row { display: grid; grid-template-columns: repeat(6, 1fr); gap: 1.4vw; }
+.tv-lib-row { display: grid; grid-template-columns: repeat(var(--tv-cols, 6), minmax(0, 1fr)); gap: var(--tv-gap, 1.4vw); }
 
 .tv-lib-card {
   display: flex;

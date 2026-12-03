@@ -49,23 +49,29 @@ const emit = defineEmits<{ (e: 'select', index: number): void; (e: 'flag', index
 
 <style scoped>
 .tv-shelf {
-  padding: 2.4vh 0 1vh;
+  padding: 2.4vh var(--tv-gutter, 4vw) 1vh;
 }
 
 .tv-shelf-title {
   margin: 0 0 1.4vh;
-  padding: 0 4vw;
+  padding: 0;
   font-size: clamp(22px, 1.6vw, 44px);
   font-weight: 800;
 }
 
+/* The window = the content box (6 whole posters + 5 gaps); the bleed lives OUTSIDE it (negative margin). */
 .tv-shelf-track {
+  --bleed-x: var(--tv-bleed-x, 24px);
+  --bleed-top: var(--tv-bleed-top, 28px);
+  --bleed-bottom: var(--tv-bleed-bottom, 32px);
   display: flex;
-  gap: 1.4vw;
-  padding: 2.2vh 4vw 3vh;
+  gap: var(--tv-gap, 1.4vw);
+  box-sizing: border-box;
+  padding: var(--bleed-top) var(--bleed-x) var(--bleed-bottom);
+  margin: calc(2.2vh - var(--bleed-top)) calc(-1 * var(--bleed-x)) calc(3vh - var(--bleed-bottom));
   overflow-x: auto;
-  overflow-y: visible;
-  scroll-padding: 0 4vw;
+  overflow-y: hidden;
+  scroll-padding-inline: var(--bleed-x);
   scrollbar-width: none;
 }
 
@@ -74,7 +80,10 @@ const emit = defineEmits<{ (e: 'select', index: number): void; (e: 'flag', index
 }
 
 .tv-card {
-  flex: 0 0 clamp(150px, 10.5vw, 300px);
+  /* (window - 5 gaps) / 6: the 6th poster ends exactly on the right edge of the window */
+  flex: 0 0 calc((100% - (var(--tv-cols, 6) - 1) * var(--tv-gap, 1.4vw)) / var(--tv-cols, 6));
+  box-sizing: border-box;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 0.6vh;

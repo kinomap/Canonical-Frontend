@@ -281,7 +281,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .tv-layer { position: fixed; inset: 0; z-index: 200; overflow-x: hidden; overflow-y: auto; background: #07080b; color: #f5f5f7; scrollbar-width: none; }
 .tv-layer::-webkit-scrollbar { display: none; }
-.tv-content { margin-left: 96px; padding: 4vh 4vw 8vh; }
+.tv-content { margin-left: var(--tv-rail, 96px); padding: 4vh var(--tv-gutter, 4vw) 8vh; }
 .tv-srch-title { margin: 0 0 2vh; font-size: clamp(30px, 2.4vw, 64px); font-weight: 800; }
 .tv-srch-input { min-height: 7vh; padding: 1.4vh 1.6vw; margin-bottom: 2vh; border: 3px solid rgba(255, 255, 255, 0.2); border-radius: 14px; background: rgba(255, 255, 255, 0.06); font-size: clamp(22px, 1.8vw, 46px); font-weight: 700; word-break: break-word; }
 .tv-srch-hint { color: #6b7280; font-weight: 500; }
@@ -293,7 +293,7 @@ onBeforeUnmount(() => {
 .tv-status { padding: 1.4vh 0; color: #9ca3af; font-size: clamp(18px, 1.3vw, 32px); }
 /* Same 6-column geometry as the shelves and the Kinoteka grid. */
 .tv-srch-grid { display: flex; flex-direction: column; gap: 3vh; padding-top: 1vh; }
-.tv-srch-row { display: grid; grid-template-columns: repeat(6, 1fr); gap: 1.4vw; }
+.tv-srch-row { display: grid; grid-template-columns: repeat(var(--tv-cols, 6), minmax(0, 1fr)); gap: var(--tv-gap, 1.4vw); }
 .tv-srch-card { display: flex; flex-direction: column; gap: 0.6vh; padding: 0; border: 3px solid transparent; border-radius: 14px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .tv-srch-poster { position: relative; display: block; aspect-ratio: 2 / 3; overflow: hidden; border-radius: 11px; background: #16181e; }
 .tv-srch-poster img { width: 100%; height: 100%; object-fit: cover; }

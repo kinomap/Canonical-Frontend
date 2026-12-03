@@ -13,3 +13,19 @@ export const TV_QUICK_CATEGORIES: TvQuickCategory[] = [
   { id: 'triller', name: 'Триллер', to: '/tv/genres/catalog/triller' },
   { id: 'genres', name: 'Все жанры', to: '/tv/genres?source=catalog' },
 ]
+
+/** Torrent portal chips: every target stays inside the torrent mode (TMDB genre ids, `kinds` = what the chip lists). */
+const torrentGenre = (id: string, name: string, tmdb: number, kinds: string) => ({ id, name, to: `/tv/genres/torrents/${tmdb}?name=${encodeURIComponent(name)}&kinds=${kinds}` })
+
+export const TV_TORRENT_QUICK_CATEGORIES: TvQuickCategory[] = [
+  { id: 'popular', name: 'Популярное', to: '/tv/torrents' },
+  { id: 'new', name: 'Новинки', to: '/tv/torrents/movies' },
+  { id: 'movies', name: 'Фильмы', to: '/tv/torrents/movies' },
+  { id: 'series', name: 'Сериалы', to: '/tv/torrents/series' },
+  torrentGenre('boevik', 'Боевик', 28, 'movie'),
+  torrentGenre('komedija', 'Комедия', 35, 'movie,tv'),
+  torrentGenre('fantastika', 'Фантастика', 878, 'movie'),
+  torrentGenre('uzhasy', 'Ужасы', 27, 'movie'),
+  torrentGenre('triller', 'Триллер', 53, 'movie'),
+  { id: 'genres', name: 'Все жанры', to: '/tv/genres?source=torrents' },
+]

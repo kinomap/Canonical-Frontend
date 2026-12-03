@@ -274,7 +274,7 @@ describe('TvDetailsModal.vue', () => {
     const episode = (n: number) => wrapper!.get(`[data-testid="tv-details-episode-1-${n}"]`)
     expect(episode(1).classes()).toContain('watched')
     expect(episode(2).classes()).toEqual(expect.arrayContaining(['current']))  // the finished episode hands the highlight to the next one
-    expect(episode(2).text()).toContain('▶')
+    expect(episode(2).find('.tv-details-ep-play svg').exists()).toBe(true)
     expect(focused()).toEqual(['episodes:1'])
     press('Enter'); await flushPromises()
     expect(at().query).toEqual({ src: 'catalog', kind: 'series', id: 's1', ep: 'e12' })

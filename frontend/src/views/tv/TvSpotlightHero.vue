@@ -94,7 +94,7 @@ const genres = computed(() => (props.hero?.genres ?? [])
   position: relative;
   z-index: 1;
   max-width: min(52vw, 980px);
-  padding: 0 4vw 5vh;
+  padding: 0 var(--tv-gutter, 4vw) 5vh;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -179,7 +179,7 @@ const genres = computed(() => (props.hero?.genres ?? [])
 .tv-hero-status {
   position: relative;
   z-index: 1;
-  padding: 0 4vw 5vh;
+  padding: 0 var(--tv-gutter, 4vw) 5vh;
   color: #9ca3af;
   font-size: clamp(18px, 1.3vw, 32px);
 }

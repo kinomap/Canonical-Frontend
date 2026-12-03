@@ -270,12 +270,12 @@ onBeforeUnmount(() => {
 }
 
 .tv-content {
-  margin-left: 96px;
+  margin-left: var(--tv-rail, 96px);
   padding-bottom: 8vh;
 }
 
 .tv-status {
-  padding: 3vh 4vw;
+  padding: 3vh var(--tv-gutter, 4vw);
   color: #9ca3af;
   font-size: clamp(18px, 1.3vw, 32px);
 }

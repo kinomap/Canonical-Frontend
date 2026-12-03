@@ -209,8 +209,8 @@ defineExpose({ load })
 }
 
 .tv-content {
-  margin-left: 96px;
-  padding: 5vh 4vw 8vh;
+  margin-left: var(--tv-rail, 96px);
+  padding: 5vh var(--tv-gutter, 4vw) 8vh;
 }
 
 .tv-genres-head h1 {

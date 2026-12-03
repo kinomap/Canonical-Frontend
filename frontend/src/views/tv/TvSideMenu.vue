@@ -394,3 +394,5 @@ watch(() => props.focusedIndex, async (index) => {
   box-shadow: 0 0 0 3px #00d2ff, 0 0 28px rgba(0, 210, 255, 0.55), 0 18px 40px rgba(0, 0, 0, 0.7);
 }
 </style>
+
+<style src="./tvGeometry.css"></style>

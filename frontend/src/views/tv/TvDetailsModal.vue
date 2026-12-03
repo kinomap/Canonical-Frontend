@@ -518,7 +518,7 @@ const REBUILD_MESSAGES: Record<TorrentRebuildOutcome, string> = {
   no_source: 'Добавьте запись в Кинотеку, чтобы пересобрать источник',
 }
 
-/** «🔄»: the watched release looks dead, so the server buries it and assembles a new one; the card polls until it is ready. */
+/** «Rebuild source»: the watched release looks dead, so the server buries it and assembles a new one; the card polls until it is ready. */
 async function rebuildSource() {
   const current = target.value
   if (!current || current.src !== 'torrent' || preparing.value) return
@@ -537,7 +537,7 @@ async function rebuildSource() {
     applySources(fresh as TorrentSourcesView)
     if ((fresh as TorrentSourcesView).status) prep.value = (fresh as TorrentSourcesView).status
     // `busy` / `cooldown` with a build already running on the server keeps the live bar going.
-    if (!serverBusy(fresh as TorrentSourcesView)) {
+    if (outcome !== 'rebuilding' && !serverBusy(fresh as TorrentSourcesView)) {
       stopPrep()
       showNotice(REBUILD_MESSAGES[outcome] ?? REBUILD_MESSAGES.rebuilding)
       return
@@ -692,6 +692,7 @@ async function load() {
       selectedSourceId.value = sourcesView?.selected_source_id ?? sortSources(sources.value)[0]?.source_id ?? null
       if (current.kind === 'tv') episodes.value = torrentEpisodes(sourcesView, detail.value)
       saved.value = membership.status === 'fulfilled' ? membership.value.saved.includes(`${current.kind}:${current.id}`) : null
+      if (saved.value !== null) setLibraryKeySaved(`${current.kind}:${current.id}`, saved.value)
     } else if (current.kind === 'movie') {
       const movie = await apiClient.getMovie(current.id)
       title.value = movie.title
@@ -894,7 +895,7 @@ defineExpose({ load, play })
           @click="play({ episode })"
         >
           <span class="tv-details-frame" :style="backdrop ? { backgroundImage: `url('${backdrop}')` } : undefined">
-            <span v-if="isCurrent(episode)" class="tv-details-ep-play" aria-hidden="true">▶</span>
+            <span v-if="isCurrent(episode)" class="tv-details-ep-play" aria-hidden="true"><TvIcon name="play" size="1em" /></span>
             <span class="tv-details-ep-num">{{ episode.number }}</span>
           </span>
           <span class="tv-details-ep-title">{{ episode.title }}</span>
@@ -1027,7 +1028,7 @@ defineExpose({ load, play })
 /* Three text buttons (+ optional HD) must wrap, never run past the right edge of the screen. */
 .tv-details-actions { flex-wrap: wrap; }
 
-/* Episodes: grey = watched, yellow = new, framed + ▶ = where to continue. */
+/* Episodes: grey = watched, yellow = new, framed + play mark = where to continue. */
 .tv-details-episode.watched { opacity: 0.55; }
 .tv-details-episode.watched .tv-details-frame { filter: grayscale(1); }
 .tv-details-episode.fresh .tv-details-frame { box-shadow: inset 0 0 0 100vmax rgba(244, 212, 94, 0.14), inset 0 0 0 2px rgba(244, 212, 94, 0.5); }

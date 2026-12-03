@@ -1,0 +1,19 @@
+/*
+ * One geometry for every TV screen (ToR 0.4.1 §1). The content column starts right of the 96px rail and has the SAME
+ * gutter on both sides, so the first chip, the section titles, the first poster and (mirrored) the right edge of the
+ * 6th poster of a shelf / of a grid row all sit on two straight lines; nothing runs into the TV screen edge.
+ *
+ * Horizontal strips (chips, shelves) scroll inside a window that is exactly the content box: ROW = 6 whole posters
+ * and 5 gaps. Their scroll container carries a bleed (padding compensated by a negative margin) so the focus scale
+ * (1.05) and the 28px glow are never clipped, neither on top / bottom nor on the first / last element. The side bleed
+ * stays smaller than the gap, so the 7th poster never peeks into the window.
+ */
+.tv-layer {
+  --tv-rail: 96px;
+  --tv-gutter: clamp(48px, 4vw, 96px);
+  --tv-gap: 1.4vw;
+  --tv-cols: 6;
+  --tv-bleed-x: min(calc(var(--tv-gap) - 3px), 26px);
+  --tv-bleed-top: 28px;
+  --tv-bleed-bottom: 32px;
+}
