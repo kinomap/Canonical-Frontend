@@ -2685,8 +2685,9 @@
        finished 2160p can never start the player in place of the chosen 1080p. */
     function abandonForeignPrep(next) {
         var p = det.prep;
-        if (!p || !p.active || p.rebuild || !p.sourceId) return false;
-        if (next && next.source_id === p.sourceId) return false;
+        /* also the early discover phase (no release picked yet, sourceId null) is dropped by a new choice */
+        if (!p || !p.active || p.rebuild) return false;
+        if (next && p.sourceId && next.source_id === p.sourceId) return false;
         stopPrepPoll();
         return true;
     }
@@ -2906,6 +2907,7 @@
         closeAudioModal(true);
         abandonForeignPrep(det.selected);
         renderWatchCard('audio');
+        resumeActivePrep();
         toast('Аудио: ' + clip(option.title, 60));
     }
 
@@ -3401,10 +3403,16 @@
         var toggle = $('lite-act-overview');
         var text = det.info && det.info.overview ? String(det.info.overview) : '';
         if (!card || !toggle) return null;
-        det.overviewCanToggle = text.length > OVERVIEW_PREVIEW_CHARS;
-        if (!text) { hide(card); hide(toggle); return null; }
+        if (!text) { det.overviewCanToggle = false; hide(card); hide(toggle); return null; }
         show(card);
         var body = $('lite-details-overview');
+        /* the arrow is shown for a long text, a multi-line text (> 3 line breaks) or a REAL overflow of the 3-line preview */
+        var can = text.length > OVERVIEW_PREVIEW_CHARS || (text.match(/\n/g) || []).length > 3;
+        if (!can && !det.overviewExpanded) {
+            removeClass(body, 'is-expanded');
+            can = body.scrollHeight > body.clientHeight + 1;
+        }
+        det.overviewCanToggle = can || det.overviewExpanded;
         if (det.overviewExpanded && det.overviewCanToggle) addClass(body, 'is-expanded'); else removeClass(body, 'is-expanded');
         if (!det.overviewCanToggle) { hide(toggle); return null; }
         show(toggle);
@@ -3440,6 +3448,10 @@
             var info = document.getElementById('lite-details-info');
             var bottom = card ? card.offsetTop + card.offsetHeight : 0;
             var need = bottom - DETAILS_VIEW_H + 16;
+            /* a block taller than the screen is read from its first line: its top stays in view, down pages on */
+            var top = card ? card.offsetTop - 24 : 0;
+            if (top < 0) top = 0;
+            if (need > top) need = top;
             if (need > det.scrollY) det.scrollY = need;
         } else if (cur === 'back' || cur === 'play' || cur === 'hd' || cur === 'fav' || cur === 'rebuild') {
             det.scrollY = 0;

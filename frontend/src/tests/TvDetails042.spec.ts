@@ -278,3 +278,43 @@ describe('0.4.2 §4 description card', () => {
     expect(sfc).toMatch(/\.tv-details-body, \.tv-details-status \{[^}]*padding: 8vh 5vw 14vh/)
   })
 })
+
+
+describe('0.4.2 review fixes', () => {
+  it('expanding scrolls the CARD START into view (not the bottom toggle), so a text taller than the screen is read from its first line', async () => {
+    api.getMovie.mockResolvedValue({ id: 'm1', title: 'M', original_title: 'M', year: 1999, rating: 8, runtime: 100, poster: null, backdrop: null, overview: LONG, genres: [], quality: 'HD', file_size: 0, status: 'ready' })
+    await mountDetails({ src: 'catalog', kind: 'movie', id: 'm1' })
+    press('ArrowDown'); press('ArrowDown'); await nextTick()
+    const card = wrapper!.get('[data-testid="tv-details-overview-card"]').element as HTMLElement
+    const spy = vi.fn()
+    card.scrollIntoView = spy
+    press('Enter'); await flushPromises(); await nextTick()
+    expect(spy).toHaveBeenCalledWith({ block: 'start', behavior: 'smooth' })
+    spy.mockClear()
+    press('Enter'); await flushPromises(); await nextTick()   // collapsing does not scroll the card to the top again
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('the arrow also shows for a multi-line text (> 3 line breaks) and for a real overflow of the 3-line preview', async () => {
+    api.getMovie.mockResolvedValue({ id: 'm1', title: 'M', original_title: 'M', year: 1999, rating: 8, runtime: 100, poster: null, backdrop: null, overview: 'a\nb\nc\nd\ne', genres: [], quality: 'HD', file_size: 0, status: 'ready' })
+    await mountDetails({ src: 'catalog', kind: 'movie', id: 'm1' })
+    expect(wrapper!.find('[data-testid="tv-details-overview-toggle"]').exists()).toBe(true)
+    wrapper!.unmount()
+
+    api.getMovie.mockResolvedValue({ id: 'm1', title: 'M', original_title: 'M', year: 1999, rating: 8, runtime: 100, poster: null, backdrop: null, overview: 'a\nb\nc', genres: [], quality: 'HD', file_size: 0, status: 'ready' })
+    await mountDetails({ src: 'catalog', kind: 'movie', id: 'm1' })
+    expect(wrapper!.find('[data-testid="tv-details-overview-toggle"]').exists()).toBe(false)
+    wrapper!.unmount()
+
+    const heights = vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(function (this: HTMLElement) { return this.dataset.testid === 'tv-details-overview' ? 200 : 0 })
+    const client = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockImplementation(function (this: HTMLElement) { return this.dataset.testid === 'tv-details-overview' ? 90 : 0 })
+    api.getMovie.mockResolvedValue({ id: 'm1', title: 'M', original_title: 'M', year: 1999, rating: 8, runtime: 100, poster: null, backdrop: null, overview: 'short but wraps', genres: [], quality: 'HD', file_size: 0, status: 'ready' })
+    await mountDetails({ src: 'catalog', kind: 'movie', id: 'm1' })
+    await flushPromises(); await nextTick()
+    expect(wrapper!.find('[data-testid="tv-details-overview-toggle"]').exists()).toBe(true)
+    press('ArrowDown'); press('ArrowDown'); await nextTick()
+    press('Enter'); await flushPromises(); await nextTick()
+    expect(wrapper!.find('[data-testid="tv-details-overview-toggle"]').text()).toBe('Свернуть')   // the arrow survives the expansion
+    heights.mockRestore(); client.mockRestore()
+  })
+})

@@ -1,4 +1,5 @@
 """Orsay tv-lite 0.4.2 (TZ_TV_PORTAL_ROUND2_042): audio popup, quality switch during preparation, focus, description card."""
+import json
 import re
 import shutil
 import subprocess
@@ -153,3 +154,87 @@ console.log(JSON.stringify({ seen: seen, atEnd: atEnd, max: max, back: back, top
     assert res['atEnd'] == res['max'] == 588           # the very last line of the text is reachable
     assert res['seen'][0] > 0 and res['seen'] == sorted(res['seen'])
     assert res['back'][-1] == 0 and res['top'] == 0 and res['tr'] == 'translate3d(0, 0px, 0)'
+
+
+# ------------------------------------------------------------- review fixes (3 small points) --------------
+@needs_node
+def test_abandon_drops_the_early_discover_phase_too_and_audio_choice_resumes_a_busy_release(tmp_path):
+    js = _read('tv-lite.js')
+    body = '\n'.join(_js_function(js, n) for n in ('abandonForeignPrep', 'stopPrepPoll'))
+    script = tmp_path / 'discover.js'
+    script.write_text('"use strict";\n' + body + r"""
+var det = { prep: { active: true, timer: null, token: 1, autoplay: true, prepared: {}, sourceId: null } };
+function clearTimeout() {}
+var r1 = abandonForeignPrep({ source_id: 'S1080' });
+var a = { dropped: r1, active: det.prep.active };
+det.prep = { active: true, timer: null, prepared: {}, sourceId: 'S1080' };
+var same = abandonForeignPrep({ source_id: 'S1080' });
+console.log(JSON.stringify({ a: a, same: same, stillActive: det.prep.active }));
+""", encoding='utf-8')
+    out = subprocess.run([NODE, str(script)], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    import json
+    res = json.loads(out.stdout.strip().splitlines()[-1])
+    assert res['a'] == {'dropped': True, 'active': False} and res['same'] is False and res['stillActive'] is True
+    choose = _js_function(js, 'chooseAudioOption')
+    assert choose.index('abandonForeignPrep(') < choose.index('resumeActivePrep();')
+    assert '!p.sourceId' not in _js_function(js, 'abandonForeignPrep')
+
+
+@needs_node
+def test_a_description_taller_than_the_screen_is_read_from_its_first_line(tmp_path):
+    js = _read('tv-lite.js')
+    fns = '\n'.join(_js_function(js, n) for n in ('detailsMaxScroll', 'applyDetailsScroll', 'scrollOverview', 'followDetailsFocus'))
+    script = tmp_path / 'tall.js'
+    script.write_text('"use strict";\nvar DETAILS_VIEW_H = 612; var DETAILS_SCROLL_STEP = 280;' + r"""
+var sheet = { style: {} };
+var info = { offsetHeight: 1500 };
+var card = { offsetTop: 300, offsetHeight: 1100 };   /* the expanded card alone is taller than the 612 px window */
+var document = { getElementById: function (id) { return id === 'lite-details-sheet' ? sheet : (id === 'lite-details-info' ? info : null); } };
+function $(id) { return id === 'lite-details-overview-card' ? card : null; }
+var det = { rows: [[{ id: 'play' }], [{ id: 'overview' }]], row: 1, col: 0, scrollY: 0, overviewExpanded: true };
+""" + fns + r"""
+followDetailsFocus();
+var first = det.scrollY;                       /* card top (300) - 24 margin: the first lines stay visible */
+var steps = [];
+var guard = 0;
+while (scrollOverview(1) && guard++ < 20) steps.push(det.scrollY);
+det.overviewExpanded = false; det.scrollY = 0; card.offsetHeight = 200;   /* a short collapsed card still scrolls just enough */
+followDetailsFocus();
+console.log(JSON.stringify({ first: first, steps: steps, max: detailsMaxScroll(), collapsed: det.scrollY }));
+""", encoding='utf-8')
+    out = subprocess.run([NODE, str(script)], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    import json
+    res = json.loads(out.stdout.strip().splitlines()[-1])
+    assert res['first'] == 276                      # not 1100+300-612+16 = 804: no jump to the bottom
+    assert res['steps'][-1] == res['max'] == 888    # ... and ↓ still pages down to the very end
+    assert res['collapsed'] == 0 or res['collapsed'] <= 276
+
+
+@needs_node
+@pytest.mark.parametrize('text,overflow,expected', [
+    ('short', 0, False),
+    ('x' * 201, 0, True),
+    ('a\nb\nc\nd\ne', 0, True),        # more than 3 line breaks
+    ('a\nb\nc', 0, False),
+    ('short but wraps', 40, True),         # real overflow: scrollHeight > clientHeight
+])
+def test_description_arrow_for_long_multiline_or_really_overflowing_text(tmp_path, text, overflow, expected):
+    js = _read('tv-lite.js')
+    script = tmp_path / 'arrow.js'
+    script.write_text('"use strict";\nvar OVERVIEW_PREVIEW_CHARS = 200;\nvar TEXT = ' + json.dumps(text) + ';\nvar OVERFLOW = ' + str(overflow) + ';' + r"""
+var body = { scrollHeight: 78 + OVERFLOW, clientHeight: 78 };
+var cardNode = {}; var toggleNode = {};
+function $(id) { return id === 'lite-details-overview-card' ? cardNode : (id === 'lite-act-overview' ? toggleNode : (id === 'lite-details-overview' ? body : { })); }
+function show() {} function hide() {} function addClass() {} function removeClass() {} function setIcon() {} function setText() {}
+var det = { info: { overview: TEXT }, overviewExpanded: false, overviewCanToggle: false };
+""" + _js_function(js, 'renderOverviewCard') + r"""
+var node = renderOverviewCard();
+console.log(JSON.stringify({ can: det.overviewCanToggle, row: node === toggleNode }));
+""", encoding='utf-8')
+    out = subprocess.run([NODE, str(script)], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    import json as _json
+    res = _json.loads(out.stdout.strip().splitlines()[-1])
+    assert res == {'can': expected, 'row': expected}

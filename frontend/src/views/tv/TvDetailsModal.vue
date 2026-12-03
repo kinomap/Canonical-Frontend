@@ -66,7 +66,12 @@ const catalogTracks = ref<AudioTrack[] | null>(null)
 // Description card (0.4.2): 3-line preview, an arrow to expand it, then ↓ scrolls it to the very end.
 const overviewExpanded = ref(false)
 const OVERVIEW_PREVIEW_CHARS = 220
-const canToggleOverview = computed(() => overview.value.trim().length > OVERVIEW_PREVIEW_CHARS)
+// The arrow shows for a long text, a multi-line text (> 3 line breaks) or a REAL overflow of the 3-line preview.
+const overviewOverflows = ref(false)
+const canToggleOverview = computed(() => {
+  const text = overview.value.trim()
+  return text.length > OVERVIEW_PREVIEW_CHARS || (text.match(/\n/g) ?? []).length > 3 || overviewOverflows.value
+})
 const audioOpen = ref(false)
 const audioIndex = ref(0)
 const audioTrack = ref<number | null>(null)
@@ -664,7 +669,7 @@ function onSelect(selected: TvSelectTarget) {
     return
   }
   if (selected.rowId === 'audio') { openAudio(); return }
-  if (selected.rowId === 'overview') { toggleOverview(); return }
+  if (selected.rowId === 'overview') { void toggleOverview(); return }
   if (selected.rowId === 'seasons') { seasonIndex.value = selected.index; return }
   if (selected.rowId === 'episodes') { const episode = seasonEpisodes.value[selected.index]; if (episode) play({ episode }); return }
   if (selected.rowId === 'quality') {
@@ -689,10 +694,20 @@ function leave() {
   else void router.replace('/tv')
 }
 
-function toggleOverview() {
+/** Measured while collapsed only: an expanded text always fits its own height. */
+async function measureOverview() {
+  await nextTick()
+  if (overviewExpanded.value) return
+  const el = root.value?.querySelector<HTMLElement>('[data-testid="tv-details-overview"]')
+  overviewOverflows.value = !!el && el.scrollHeight > el.clientHeight + 1
+}
+
+async function toggleOverview() {
   if (!canToggleOverview.value) return
   overviewExpanded.value = !overviewExpanded.value
-  void nav.syncDom()
+  await nav.syncDom()
+  // A text taller than the screen is read from its first line: the card start stays in view, down pages on.
+  if (overviewExpanded.value) root.value?.querySelector<HTMLElement>('[data-testid="tv-details-overview-card"]')?.scrollIntoView?.({ block: 'start', behavior: 'smooth' })
 }
 
 /**
@@ -854,6 +869,7 @@ async function load() {
     }
     if (isSeries.value) progress.value = readEpisodeProgress(seriesProgressKey(current))
     status.value = 'ready'
+    void measureOverview()
     if (current.src === 'torrent') resumeActivePrep()
     const resume = continueEpisode.value
     if (resume) {
@@ -871,6 +887,8 @@ async function load() {
     status.value = 'error'
   }
 }
+
+watch(overview, () => { void measureOverview() })
 
 onMounted(() => {
   document.documentElement.classList.add('tv-mode')
@@ -1132,7 +1150,7 @@ defineExpose({ load, play })
   -webkit-backdrop-filter: blur(18px) saturate(135%);
   backdrop-filter: blur(18px) saturate(135%);
 }
-.tv-details-overview { display: -webkit-box; margin: 0; overflow: hidden; color: #eef2f7; font-size: clamp(16px, 1.05vw, 27px); line-height: 1.55; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+.tv-details-overview { display: -webkit-box; margin: 0; overflow: hidden; color: #eef2f7; font-size: clamp(16px, 1.05vw, 27px); line-height: 1.55; white-space: pre-line; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
 .tv-details-overview.expanded { display: block; overflow: visible; -webkit-line-clamp: unset; }
 .tv-details-overview-toggle { margin-top: 1.4vh; }
 .tv-details-actions { display: flex; gap: 1.2vw; }
