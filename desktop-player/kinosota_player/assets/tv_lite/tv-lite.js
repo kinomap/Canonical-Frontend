@@ -893,7 +893,7 @@
             year: movie.year || null,
             rating: ratingOf(movie.rating),
             quality: movie.quality || '1080p',
-            lang: '🇷🇺 RU',
+            lang: 'RU',
             poster: tmdbSize(movie.poster, 'w185'),
             posterHd: tmdbSize(movie.poster, 'w500'),
             tmdbId: movie.tmdb_id || null,
@@ -910,7 +910,7 @@
             year: series.year || null,
             rating: ratingOf(series.rating),
             quality: 'FHD',
-            lang: '🇷🇺 RU',
+            lang: 'RU',
             poster: tmdbSize(series.poster_url, 'w185'),
             posterHd: tmdbSize(series.poster_url, 'w500'),
             overview: series.overview || '',
@@ -927,7 +927,7 @@
             year: item.year || null,
             rating: ratingOf(item.rating),
             quality: '4K',
-            lang: '🇷🇺 RU',
+            lang: 'RU',
             poster: tmdbSize(item.poster, 'w185'),
             posterHd: tmdbSize(item.poster, 'w500'),
             backdrop: tmdbSize(item.backdrop, 'w780'),
@@ -978,6 +978,39 @@
         if (!node) return;
         while (node.firstChild) node.removeChild(node.firstChild);
         node.appendChild(document.createTextNode(text));
+    }
+
+    /* 0.4.1: vector icons and flags only. No emoji and no emoji-like symbols reach the screen: the fonts of the
+       Samsung Orsay / old Tizen sets draw them as empty boxes. Fixed width / height attributes (WebKit 537). */
+    var ICON_SHAPES = {
+        play: '<path d="M8 5v14l11-7z"/>',
+        pause: '<path d="M6 5h4v14H6zM14 5h4v14h-4z"/>',
+        speaker: '<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path class="lite-ico-line" d="M15.5 9a4.5 4.5 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/>',
+        bookmark: '<path d="M6 3h12v18l-6-4.5L6 21z"/>',
+        refresh: '<path class="lite-ico-line" d="M20 6v5h-5M4 18v-5h5M19 11a7 7 0 0 0-12-3.5L4 11M5 13a7 7 0 0 0 12 3.5L20 13"/>'
+    };
+    function iconHtml(name, size) {
+        size = size || 20;
+        return '<svg class="lite-ico lite-ico-' + name + '" viewBox="0 0 24 24" width="' + size + '" height="' + size + '" aria-hidden="true">' + (ICON_SHAPES[name] || '') + '</svg>';
+    }
+    function iconNode(name, size) {
+        var node = el('span', 'lite-ico-wrap');
+        node.innerHTML = iconHtml(name, size);
+        return node;
+    }
+    function setIcon(node, name, size) { if (node) node.innerHTML = iconHtml(name, size); }
+
+    /* RU / UA / EN as small SVG flags (the same drawings as TorrentWatchPanel.vue); UND has no flag. */
+    var FLAG_SHAPES = {
+        ru: '<svg class="lite-flag lite-flag-ru" viewBox="0 0 9 6" width="27" height="18" aria-hidden="true"><rect width="9" height="2" fill="#ffffff"/><rect y="2" width="9" height="2" fill="#0039a6"/><rect y="4" width="9" height="2" fill="#d52b1e"/></svg>',
+        ua: '<svg class="lite-flag lite-flag-ua" viewBox="0 0 9 6" width="27" height="18" aria-hidden="true"><rect width="9" height="3" fill="#0057b7"/><rect y="3" width="9" height="3" fill="#ffd700"/></svg>',
+        en: '<svg class="lite-flag lite-flag-en" viewBox="0 0 60 30" width="27" height="18" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><rect width="60" height="30" fill="#012169"/><path d="M0 0L60 30M60 0L0 30" stroke="#ffffff" stroke-width="6"/><path d="M0 0L60 30M60 0L0 30" stroke="#c8102e" stroke-width="2"/><path d="M30 0V30M0 15H60" stroke="#ffffff" stroke-width="10"/><path d="M30 0V30M0 15H60" stroke="#c8102e" stroke-width="6"/></svg>'
+    };
+    function langFlagNode(code) {
+        if (!FLAG_SHAPES[code]) return null;
+        var node = el('span', 'lite-flag-wrap');
+        node.innerHTML = FLAG_SHAPES[code];
+        return node;
     }
 
     function clip(text, length) {
@@ -1329,7 +1362,9 @@
         if (card.overview) body.appendChild(el('div', 'lite-hero-overview', clip(card.overview, 260)));
 
         var actions = el('div', 'lite-hero-actions');
-        var btnPlay = el('span', 'lite-btn lite-btn-primary is-focused', '▶ Смотреть');
+        var btnPlay = el('span', 'lite-btn lite-btn-primary is-focused');
+        btnPlay.appendChild(iconNode('play', 18));
+        btnPlay.appendChild(document.createTextNode('Смотреть'));
         var btnDetails = el('span', 'lite-btn', 'О фильме');
         actions.appendChild(btnPlay);
         actions.appendChild(btnDetails);
@@ -2235,15 +2270,15 @@
 
     /* ── Movie details screen (poster, backdrop, watch card) ── */
     var LANGS = [
-        { code: 'ru', api: 'ru', flag: '🇷🇺', label: 'RU', name: 'русский' },
-        { code: 'ua', api: 'uk', flag: '🇺🇦', label: 'UA', name: 'украинский' },
-        { code: 'en', api: 'en', flag: '🇬🇧', label: 'EN', name: 'английский' }
+        { code: 'ru', api: 'ru', label: 'RU', name: 'русский' },
+        { code: 'ua', api: 'uk', label: 'UA', name: 'украинский' },
+        { code: 'en', api: 'en', label: 'EN', name: 'английский' }
     ];
     var det = {
         episodes: [], epStart: -1, fileSize: 0,
         card: null, token: 0, tmdb: null, tmdbKind: null, info: null, view: null, sources: [],
         selected: null, quality: null, lang: null, saved: false, busy: false,
-        /* 0.4.0: preparation polling on «Смотреть», the audio track / voice picked in the «🔊 Аудио» popup */
+        /* 0.4.0: preparation polling on «Смотреть», the audio track / voice picked in the «Аудио» popup */
         prep: { active: false, timer: null, token: -1, autoplay: false, prepared: {} }, audioTrack: null, voice: '',
         rows: [], row: 1, col: 0,
         /* v15: frame of the catalogue file the TV would play ('1924x1082') and, on Orsay when it is above
@@ -2308,7 +2343,7 @@
     /* ── 0.4.0 unified details card: torrent quality grid / languages (+UND) / seeds / preparation / audio ── */
     var QUALITY_GRID = ['2160p', '1080p', '720p', '480p'];
     var QUALITY_OTHER = 'Другое';
-    var LANG_UND = { code: 'und', api: 'und', flag: '🏳', label: 'UND', name: 'язык не указан' };
+    var LANG_UND = { code: 'und', api: 'und', label: 'UND', name: 'язык не указан' };
     var PREP_POLL_MS = 2500;
     var PREP_STAGE_LABELS = { idle: '', queued: 'В очереди...', searching: 'Поиск источников...', checking: 'Проверка потока...', ready: 'Готово', not_found: 'Раздачи на трекерах пока не найдены', failed: 'Подготовка временно не удалась', locked: '' };
     var PREP_STATUS_STAGE = { not_queued: 'idle', queued: 'queued', retrying: 'queued', searching: 'searching', loading: 'checking', partial: 'ready', playable: 'ready', unavailable: 'not_found' };
@@ -2377,6 +2412,31 @@
         return !!(sel && (sel.state === 'ready' || typeof sel.start_ms === 'number'));
     }
 
+    /* 0.4.1: the server is already preparing / rebuilding this title (queued, searching, checking, loading, rebuilding,
+       discovering) — also when somebody else started it. */
+    function viewIsBusy(view) {
+        if (!view) return false;
+        if (view.rebuilding || view.discovering) return true;
+        var stage = prepStageOf(view.status);
+        if (stage === 'queued' || stage === 'searching' || stage === 'checking') return true;
+        var list = view.sources || [];
+        for (var i = 0; i < list.length; i++) if (list[i] && (list[i].state === 'queued' || list[i].state === 'loading')) return true;
+        return false;
+    }
+
+    /* 0.4.1: opening a title (or picking another quality / voice / episode) that is already queued / loading /
+       rebuilding on the server starts the live bar and the 2.5 s poll by itself. It never starts the player. */
+    function resumeActivePrep() {
+        if (!det.card || !isTorrentCard(det.card)) return;
+        var sel = det.selected;
+        var selBusy = !!(sel && (sel.state === 'queued' || sel.state === 'loading'));
+        if (det.prep && det.prep.active) return;
+        if (!selBusy && !viewIsBusy(det.view)) return;
+        det.prep = { active: true, timer: null, token: det.token, autoplay: false, rebuild: !!(det.view && det.view.rebuilding), prepared: {} };
+        renderWatchCard();
+        schedulePrepPoll();
+    }
+
     /* The bar under the poster (TorrentProgress.vue): stage label + percent over a green→amber bar. */
     function renderPrepBar() {
         var box = $('lite-details-prep');
@@ -2404,7 +2464,7 @@
     /* ── Automatic preparation on «Смотреть» (useTorrentWatch): library → discover → prepare + poll 2500 ms ── */
     function stopPrepPoll() {
         if (det.prep && det.prep.timer) clearTimeout(det.prep.timer);
-        det.prep = { active: false, timer: null, token: -1, autoplay: false };
+        det.prep = { active: false, timer: null, token: -1, autoplay: false, rebuild: false, prepared: {} };
     }
 
     function schedulePrepPoll() {
@@ -2426,10 +2486,12 @@
     function afterPrepTick(token) {
         if (token !== det.token) return;
         var sel = det.selected;
-        if (selectedIsReady(sel)) {
+        if (selectedIsReady(sel) && !(det.prep.rebuild && det.view && det.view.rebuilding)) {
             var autoplay = det.prep.autoplay;
+            var wasRebuild = !!det.prep.rebuild;
             stopPrepPoll();
             renderWatchCard();
+            if (wasRebuild && sel) toast('Подобран новый источник: ' + qualityLabel(sel));
             if (autoplay && state.detailsOpen && state.mode === 'details') {
                 toast('Раздача готова — запускаем');
                 playSelected();
@@ -2488,7 +2550,7 @@
         else next();
     }
 
-    /* ── «🔊 Аудио»: the central popup (voiceOptions / pickVoice of useTorrentWatch) ── */
+    /* ── «Аудио»: the central popup (voiceOptions / pickVoice of useTorrentWatch) ── */
     var audioModal = { open: false, options: [], nodes: [], index: 0 };
 
     function trackLangCode(track) {
@@ -2739,6 +2801,7 @@
         det.card.play.pick = list[0];
         det.epStart = -1;
         renderWatchCard('s:' + season);
+        resumeActivePrep();
     }
 
     function selectEpisode(season, episode) {
@@ -2747,6 +2810,7 @@
             if (list[i].episode === episode) { det.card.play.pick = list[i]; break; }
         }
         renderWatchCard('e:' + season + ':' + episode);
+        resumeActivePrep();
     }
 
     function pageEpisodes(delta) {
@@ -2801,11 +2865,11 @@
             epWrap.appendChild(prev);
             epNodes.push({ node: prev, id: 'ep:prev' });
         }
-        /* 0.4.0: watched = grey, not watched = yellow, the episode the viewer stopped on = ▶ solid button */
+        /* 0.4.0: watched = grey, not watched = yellow, the episode the viewer stopped on = a solid play-mark button */
         var watched = watchedOf(det.card);
         for (var m = start; m < Math.min(list.length, start + EP_WINDOW); m++) {
             var epState = episodeStateClass(watched, list[m]);
-            var eNode = pillNode((epState === 'is-ep-last' ? '▶ ' : '') + list[m].episode, list[m].episode === pick.episode, false);
+            var eNode = pillNode(String(list[m].episode), list[m].episode === pick.episode, false, epState === 'is-ep-last' ? iconNode('play', 14) : null);
             addClass(eNode, epState);
             epWrap.appendChild(eNode);
             epNodes.push({ node: eNode, id: 'e:' + list[m].season + ':' + list[m].episode });
@@ -2872,6 +2936,7 @@
         det.audioTrack = null;
         det.voice = '';
         renderWatchCard('q:' + label);
+        resumeActivePrep();
     }
 
     function selectLang(code) {
@@ -2883,6 +2948,7 @@
         det.audioTrack = null;
         det.voice = '';
         renderWatchCard('l:' + code);
+        resumeActivePrep();
     }
 
     function voiceNameOf(source) {
@@ -2895,13 +2961,15 @@
     }
 
     /* The «Аудио» pill walks through the other releases of the chosen quality, one voice-over at a time. */
-    /* 0.4.0: «🔊 Аудио» opens the central popup instead of cycling blindly */
+    /* 0.4.0: «Аудио» opens the central popup instead of cycling blindly */
     function cycleAudio() {
         openAudioModal();
     }
 
-    function pillNode(label, active, disabled) {
-        var node = el('span', 'lite-pill' + (active ? ' is-active' : '') + (disabled ? ' is-disabled' : ''), label);
+    function pillNode(label, active, disabled, lead) {
+        var node = el('span', 'lite-pill' + (active ? ' is-active' : '') + (disabled ? ' is-disabled' : ''));
+        if (lead) node.appendChild(lead);
+        node.appendChild(document.createTextNode(label));
         return node;
     }
 
@@ -2918,11 +2986,19 @@
         if (torrent && det.tmdbKind) show(rebuild); else hide(rebuild);
         if (hdAlt) show(hd); else hide(hd);
         if (det.saved) addClass(fav, 'is-on'); else removeClass(fav, 'is-on');
+        /* 0.4.1: visible texts instead of guessing an icon (TV has no hover tooltip) */
+        setText($('lite-act-fav-label'), det.saved ? 'В Кинотеке' : 'В Кинотеку');
+        setText($('lite-act-rebuild-label'), det.prep && det.prep.active && det.prep.rebuild ? 'Пересобираем…' : 'Пересобрать источник');
 
         var line = $('lite-details-selected');
         line.innerHTML = '';
         var chosen = isSeriesCard(card) ? pickedEpisode() : null;
-        if (chosen) line.appendChild(el('span', 'is-episode', '▶ ' + episodeLabel(chosen) + '   '));
+        if (chosen) {
+            var epMark = el('span', 'is-episode');
+            epMark.appendChild(iconNode('play', 14));
+            epMark.appendChild(document.createTextNode(episodeLabel(chosen) + '   '));
+            line.appendChild(epMark);
+        }
         var ready = $('lite-details-ready');
         removeClass(ready, 'is-ok');
         if (torrent) {
@@ -2930,7 +3006,7 @@
                 line.appendChild(document.createTextNode('✓ Выбрано: ' + qualityLabel(sel)));
                 line.appendChild(document.createTextNode(' • '));
                 line.appendChild(el('span', 'is-seeds' + (seedsLow(sel) ? ' is-low' : ''), '▲ ' + seedsText(sel.seeders)));
-                if (det.voice) line.appendChild(document.createTextNode(' • 🔊 ' + clip(det.voice, 40)));
+                if (det.voice) line.appendChild(document.createTextNode(' • Аудио: ' + clip(det.voice, 40)));
                 var size = formatSize(sel.size_bytes);
                 if (size) line.appendChild(document.createTextNode(' • ' + size));
                 if (sel.warning) line.appendChild(el('span', 'is-warn', '  ' + clip(sel.warning, 90)));
@@ -2949,7 +3025,7 @@
                 line.appendChild(document.createTextNode('Подбираем раздачу…'));
                 setText(ready, PREP_HINT);
             } else if (det.view) {
-                line.appendChild(document.createTextNode((det.view.discovering || det.view.rebuilding) ? 'Подбираем раздачу…' : 'Раздача пока не найдена. Нажмите 🔄, чтобы подобрать заново.'));
+                line.appendChild(document.createTextNode((det.view.discovering || det.view.rebuilding) ? 'Подбираем раздачу…' : 'Раздача пока не найдена. Нажмите «Пересобрать источник», чтобы подобрать заново.'));
                 setText(ready, (det.view.discovering || det.view.rebuilding) ? 'Подбираем раздачу…' : 'Раздача не найдена');
             } else {
                 line.appendChild(document.createTextNode('Проверяем раздачи…'));
@@ -2980,8 +3056,8 @@
         var qNodes = [];
         var lNodes = [];
         /* 0.4.0: one layout for TG and torrents. Torrent: the 2160/1080/720/480 grid + RU/UA/EN (+UND) with the
-           missing ones struck through and skipped by the focus, and a working «🔊 Аудио». TG: the real file quality
-           and an empty, inactive «🔊 Аудио» — nothing is invented. */
+           missing ones struck through and skipped by the focus, and a working «Аудио». TG: the real file quality
+           and an empty, inactive «Аудио» — nothing is invented. */
         var qLabels = torrent ? (det.sources.length ? qualityOptions() : []) : (card.quality ? [card.quality] : []);
         var q;
         var qShown = 0;
@@ -2999,17 +3075,17 @@
             if (anySourceWithLang('und')) langs.push(LANG_UND);
             for (var l = 0; l < langs.length; l++) {
                 var lMissing = !anySourceWithLang(langs[l].code);
-                var lNode = pillNode(langs[l].flag + ' ' + langs[l].label, det.lang === langs[l].code, false);
+                var lNode = pillNode(langs[l].label, det.lang === langs[l].code, false, langFlagNode(langs[l].code));
                 if (lMissing) addClass(lNode, 'is-missing');
                 lWrap.appendChild(lNode);
                 if (!lMissing) lNodes.push({ node: lNode, id: 'l:' + langs[l].code });
             }
-            var audioNode = pillNode('🔊 Аудио', !!det.voice, false);
+            var audioNode = pillNode('Аудио', !!det.voice, false, iconNode('speaker', 18));
             lWrap.appendChild(audioNode);
             lNodes.push({ node: audioNode, id: 'audio' });
             show($('lite-lang-row'));
         } else if (!torrent) {
-            lWrap.appendChild(pillNode('🔊 Аудио', false, true));
+            lWrap.appendChild(pillNode('Аудио', false, true, iconNode('speaker', 18)));
             show($('lite-lang-row'));
         } else {
             hide($('lite-lang-row'));
@@ -3143,7 +3219,7 @@
                 if (token === det.token && res) mergeInfo(torrentInfo(res));
             })['catch'](function () {});
             api.torrentSources(card.play.kind, card.play.id).then(function (view) {
-                if (token === det.token) applySources(view);
+                if (token === det.token) { applySources(view); resumeActivePrep(); }
             })['catch'](function () {
                 if (token === det.token) { det.view = { sources: [], discovering: false }; renderWatchCard(); }
             });
@@ -3233,14 +3309,30 @@
         if (!det.tmdb || !det.tmdbKind || det.busy) return;
         det.busy = true;
         var token = det.token;
+        /* the bar opens at once and is polled every 2.5 s: it never stands still until a re-entry */
+        stopPrepPoll();
+        det.prep = { active: true, timer: null, token: token, autoplay: false, rebuild: true, prepared: {} };
+        renderWatchCard();
         toast('Пересобираем раздачу…');
         api.torrentRebuild(det.tmdbKind, det.tmdb, det.selected && det.selected.source_id).then(function (res) {
             det.busy = false;
             if (token !== det.token) return;
-            toast(REBUILD_TEXT[res && res.rebuild] || 'Готово');
-            if (res && res.sources) applySources(res);
+            var outcome = res && res.rebuild;
+            if (res && res.sources) applySources(res, true);
+            else if (res) det.view = res;
+            /* busy / cooldown with a build already running on the server keep the live bar going */
+            if (outcome !== 'rebuilding' && !viewIsBusy(res)) {
+                stopPrepPoll();
+                renderWatchCard();
+                toast(REBUILD_TEXT[outcome] || 'Готово');
+                return;
+            }
+            if (outcome === 'busy' || outcome === 'cooldown') toast(REBUILD_TEXT[outcome]);
+            renderWatchCard();
+            schedulePrepPoll();
         })['catch'](function (error) {
             det.busy = false;
+            if (token === det.token) { stopPrepPoll(); renderWatchCard(); }
             toast(error && (error.status === 401 || error.status === 403) ? 'Войдите в аккаунт KINOSOTA' : 'Не удалось пересобрать раздачу');
         });
     }
@@ -3251,7 +3343,7 @@
         /* 0.4.0: a torrent that is not ready yet is prepared automatically (the button stays «Смотреть») */
         if (isTorrentCard(card) && torrentNeedsPreparation(det.selected)) {
             if (!det.prep.active) startTorrentPreparation();
-            else toast(PREP_HINT);
+            else { if (!det.prep.rebuild) det.prep.autoplay = true; toast(PREP_HINT); }
             return;
         }
         stopPrepPoll();
@@ -3264,7 +3356,7 @@
             pick: picked ? { season: picked.season, episode: picked.episode, id: picked.id || null, size: picked.size || 0 } : null
         };
         copy.release = det.selected || null;
-        /* 0.4.0: the voice / track chosen in «🔊 Аудио» goes to the player (applied on the first track list) */
+        /* 0.4.0: the voice / track chosen in «Аудио» goes to the player (applied on the first track list) */
         copy.audioPref = isTorrentCard(card) && (det.audioTrack !== null || det.lang) ? { index: det.audioTrack, lang: det.lang && det.lang !== 'und' ? det.lang : '' } : null;
         copy.sourceRes = isTorrentCard(card) ? '' : det.sourceRes;
         copy.hdAlt = isTorrentCard(card) ? null : det.hdAlt;
@@ -3583,7 +3675,7 @@
         applyAudioPreference();
     }
 
-    /* 0.4.0: the voice / track picked in the details «🔊 Аудио» popup is applied once per film, on the first
+    /* 0.4.0: the voice / track picked in the details «Аудио» popup is applied once per film, on the first
        track list that has more than one track (by the release track index, else by language). */
     function applyAudioPreference() {
         var pref = player.card && player.card.audioPref;
@@ -3650,16 +3742,16 @@
         if (!badge || !hint) return;
         if (player.phase !== 'film' || !player.tracks || !player.tracks.length) {
             hide(badge);
-            setText(hint, player.phase === 'film' ? 'OK — пауза · ◀ ▶ — 30 сек · Назад — выход' : 'Реклама · Назад — выход');
+            setText(hint, player.phase === 'film' ? 'OK — пауза · ← → — 30 сек · Назад — выход' : 'Реклама · Назад — выход');
             return;
         }
         var active = player.tracks[0];
         for (var i = 0; i < player.tracks.length; i++) if (player.tracks[i].active) active = player.tracks[i];
-        setText(badge, '🔊 ' + active.label + (player.tracks.length > 1 ? ' (' + player.tracks.length + ')' : ''));
+        setText(badge, 'Аудио: ' + active.label + (player.tracks.length > 1 ? ' (' + player.tracks.length + ')' : ''));
         show(badge);
         setText(hint, player.tracks.length > 1
-            ? 'OK — пауза · ◀ ▶ — 30 сек · ▼ — дорожка · Назад — выход'
-            : 'OK — пауза · ◀ ▶ — 30 сек · Назад — выход');
+            ? 'OK — пауза · ← → — 30 сек · ▼ — дорожка · Назад — выход'
+            : 'OK — пауза · ← → — 30 сек · Назад — выход');
     }
 
     function renderTrackBar() {
@@ -4376,7 +4468,7 @@
         $('lite-progress-fill').style.width = duration ? Math.min(1184, Math.round(current / duration * 1184)) + 'px' : '0';
         if (!player.scrubbing) setText($('lite-player-time'), formatTime(current) + ' / ' + formatTime(duration));
         if (!player.barTimer && !hasClass($('lite-player-bar'), 'is-faded')) showBar();  /* controls always get their auto-hide timer */
-        setText($('lite-player-state'), player.paused ? '❚❚' : '▶');
+        setIcon($('lite-player-state'), player.paused ? 'pause' : 'play', 22);
         if (player.phase === 'ad') updateAdOverlay(current, duration);
         /* v15: within 0.25 s of the intro's end its still frame takes over (no black EOS frame). */
         if (player.phase === 'intro' && !player.introClipEnded && !player.introDone && duration > 1 && current >= duration - 0.25) {
@@ -7180,7 +7272,7 @@
     function openPlayer(card) {
         if (!card) return;
         player.card = card;
-        player.audioPrefDone = false;  /* 0.4.0: «🔊 Аудио» choice is applied once per film */
+        player.audioPrefDone = false;  /* 0.4.0: «Аудио» choice is applied once per film */
         player.episodeDone = false;    /* 0.4.0: watched-episode mark, once per film */
         player.clickAt = new Date().getTime();
         player.bridgeWarmOff = false;

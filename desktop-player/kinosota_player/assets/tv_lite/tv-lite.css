@@ -461,6 +461,48 @@ html, body {
 
 .lite-search-icon {
     margin-right: 12px;
+    display: inline-block;
+    vertical-align: middle;
+}
+
+/* 0.4.1: vector icons and flags (no emoji: Samsung fonts draw them as empty boxes). Fixed px only (WebKit 537). */
+.lite-ico {
+    display: inline-block;
+    vertical-align: middle;
+    fill: currentColor;
+    stroke: none;
+}
+
+.lite-ico .lite-ico-line,
+.lite-ico-line {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+.lite-ico-wrap {
+    display: inline-block;
+    vertical-align: middle;
+    margin-right: 8px;
+}
+
+.lite-btn .lite-ico,
+.lite-pill .lite-ico {
+    margin-right: 8px;
+    position: relative;
+    top: -1px;
+}
+
+.lite-flag {
+    display: inline-block;
+    vertical-align: middle;
+    width: 27px;
+    height: 18px;
+    margin-right: 8px;
+    position: relative;
+    top: -1px;
 }
 
 .lite-search-input {
@@ -726,6 +768,13 @@ html, body {
     padding: 11px 16px;
 }
 
+/* 0.4.1: «В Кинотеку» / «Пересобрать источник»: icon AND a visible text. Three buttons + the HD one stay inside 1208px. */
+.lite-watch-actions .lite-btn-labeled {
+    padding: 11px 20px;
+    font-size: 18px;
+}
+
+.lite-btn-labeled.is-on,
 .lite-btn-icon.is-on {
     background: rgba(255, 206, 33, 0.28);
 }
@@ -1506,7 +1555,7 @@ body.lite-native-plane .lite-video {
     color: #000000;
 }
 
-/* Central «🔊 Аудио» popup: voice-overs / audio tracks of the chosen release. */
+/* Central «Аудио» popup: voice-overs / audio tracks of the chosen release. */
 .lite-audio-modal {
     position: absolute;
     top: 0;

@@ -97,7 +97,7 @@
                 <!-- 3. Search View with on-screen keyboard -->
                 <div id="lite-view-search" class="lite-view is-hidden">
                     <div class="lite-search-bar">
-                        <span class="lite-search-icon">🔍</span>
+                        <span class="lite-search-icon"><svg class="lite-ico" viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><circle class="lite-ico-line" cx="11" cy="11" r="7"/><path class="lite-ico-line" d="M16.5 16.5L21 21"/></svg></span>
                         <div id="lite-search-input" class="lite-search-input">Введите название фильма…</div>
                     </div>
                     <div id="lite-keyboard" class="lite-keyboard"></div>
@@ -143,10 +143,10 @@
 
                 <div class="watch-card lite-watch-card">
                     <div class="lite-watch-actions">
-                        <span id="lite-act-play" class="lite-btn lite-btn-primary is-focused">&#9654; Смотреть</span>
+                        <span id="lite-act-play" class="lite-btn lite-btn-primary is-focused"><svg class="lite-ico lite-ico-play" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg><span class="lite-btn-text">Смотреть</span></span>
                         <span id="lite-act-hd" class="lite-btn is-hidden">Открыть 1080p (торрент)</span>
-                        <span id="lite-act-fav" class="lite-btn lite-btn-icon" title="В Кинотеку">&#128278;</span>
-                        <span id="lite-act-rebuild" class="lite-btn lite-btn-icon" title="Пересобрать раздачу">&#128260;</span>
+                        <span id="lite-act-fav" class="lite-btn lite-btn-labeled" title="В Кинотеку"><svg class="lite-ico lite-ico-bookmark" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M6 3h12v18l-6-4.5L6 21z"/></svg><span id="lite-act-fav-label" class="lite-btn-text">В Кинотеку</span></span>
+                        <span id="lite-act-rebuild" class="lite-btn lite-btn-labeled" title="Пересобрать источник"><svg class="lite-ico lite-ico-refresh" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path class="lite-ico-line" d="M20 6v5h-5M4 18v-5h5M19 11a7 7 0 0 0-12-3.5L4 11M5 13a7 7 0 0 0 12 3.5L20 13"/></svg><span id="lite-act-rebuild-label" class="lite-btn-text">Пересобрать источник</span></span>
                     </div>
                     <div id="lite-details-selected" class="lite-details-selected"></div>
                     <div id="lite-season-row" class="lite-pill-row is-hidden">
@@ -188,12 +188,12 @@
             <div id="lite-progress" class="lite-progress"><div id="lite-progress-fill" class="lite-progress-fill"></div><div id="lite-progress-cursor" class="lite-progress-cursor is-hidden"></div></div>
             <div class="lite-player-row">
                 <span id="lite-player-rw" class="lite-btn lite-player-ctrl">−30с</span>
-                <span id="lite-player-state" class="lite-btn lite-player-ctrl lite-player-state">▶</span>
+                <span id="lite-player-state" class="lite-btn lite-player-ctrl lite-player-state"><svg class="lite-ico lite-ico-play" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg></span>
                 <span id="lite-player-ff" class="lite-btn lite-player-ctrl">+30с</span>
                 <span id="lite-player-time" class="lite-player-time">0:00 / 0:00</span>
                 <span id="lite-player-audio" class="lite-player-audio is-hidden"></span>
                 <span id="lite-player-engine" class="lite-player-engine"></span>
-                <span id="lite-player-hint" class="lite-player-hint">OK — пауза · ◀ ▶ — 30 сек · ▲ — точная перемотка · ▼ — звук · Назад — выход</span>
+                <span id="lite-player-hint" class="lite-player-hint">OK — пауза · ← → — 30 сек · ▲ — точная перемотка · ▼ — звук · Назад — выход</span>
             </div>
             <div id="lite-player-tracks" class="lite-player-tracks is-hidden"></div>
         </div>
@@ -260,7 +260,7 @@
 
     <div id="lite-audio-modal" class="lite-audio-modal is-hidden">
         <div class="lite-audio-box">
-            <div class="lite-audio-title">&#128266; Озвучка и звуковая дорожка</div>
+            <div class="lite-audio-title"><svg class="lite-ico lite-ico-speaker" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path class="lite-ico-line" d="M15.5 9a4.5 4.5 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/></svg> Озвучка и звуковая дорожка</div>
             <div id="lite-audio-sub" class="lite-audio-sub"></div>
             <div id="lite-audio-list" class="lite-audio-list"></div>
             <div class="lite-audio-hint">OK — выбрать · Назад — закрыть</div>
