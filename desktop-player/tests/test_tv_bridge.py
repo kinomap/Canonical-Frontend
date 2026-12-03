@@ -1969,6 +1969,7 @@ def test_series_card_picks_season_and_episode_and_plays_the_chosen_one(tmp_path)
 var det = { card: { play: { kind: 'tv', id: '1' } }, episodes: [], epStart: -1 };
 var renders = [];
 function renderWatchCard(id) { renders.push(id); }
+function resumeActivePrep() {}  // 0.4.1: background poll of an already active preparation (not under test here)
 function lastWatchedEpisode() { return null; }  // 0.4.0: no watch history in this run
 ''' + block + '''
 var out = {};
@@ -2049,6 +2050,7 @@ var det = { card: null, episodes: [], epStart: -1, selected: null, sourceRes: ''
 var player = { card: null, phase: 'film' };
 var tickets = [], started = [], opened = null, toasts = [], renders = [], failSource = false;
 function renderWatchCard(id) { renders.push(id); }
+function resumeActivePrep() {}  // 0.4.1: background poll of an already active preparation (not under test here)
 function isTorrentCard(card) { return card.play.src === 'torrent'; }
 function openPlayer(card) { opened = card; player.card = card; }
 function closePlayer() { player.card = null; }
@@ -2347,7 +2349,7 @@ def test_copy_tv_log_button_puts_a_clean_timeline_on_the_clipboard_and_in_the_lo
         w.tv.diag_button.click()
     text = QApplication.clipboard().text()
     lines = text.splitlines()
-    assert lines[0].startswith('KINOSOTA Player 0.4.0') and 'intro_open' in lines[1] and lines[2].split()[0] == '1480'
+    assert lines[0].startswith('KINOSOTA Player 0.4.1') and 'intro_open' in lines[1] and lines[2].split()[0] == '1480'
     assert 'veil_fade' in lines[3] and lines[3].split()[0] == '6600' and 'ms=650' in lines[3]
     assert 'SECRET' not in text and 'tg-node' not in text and 'abc' not in text
     assert '3' in w.tv.message.text() and 'SECRET' not in caplog.text and 'intro_ev7_frame' in caplog.text
@@ -2932,7 +2934,7 @@ def test_pre_roll_ends_at_duration_minus_quarter_second_and_pre_eos_is_scheduled
 def test_version_is_040_and_the_tv_lite_cache_busters_move():
     from kinosota_player import __version__
     html = (ASSETS / 'index.html').read_text(encoding='utf-8')
-    assert __version__ == '0.4.0'
+    assert __version__ == '0.4.1'
     assert 'tv-lite.js?v=40' in html and 'tv-lite.css?v=40' in html and 'v=16' not in html
 
 
@@ -3204,7 +3206,7 @@ var api = {
 var MEMBERSHIP_CHUNK = 60;
 var libraryFlags = { nodes: {}, saved: {}, asked: {}, busy: {}, owner: 'tok' };
 function renderWatchCard() {} function loadLibraryView() {}
-''', ['libraryKeyOf', 'libraryRefOf', 'libraryOwnerCheck', 'setLibrarySaved', 'libraryChanged', 'toggleLibrary', 'toggleCardFlag'], '''
+''', ['refKey', 'detLibRef', 'libraryKeyOf', 'libraryRefOf', 'libraryOwnerCheck', 'setLibrarySaved', 'libraryChanged', 'toggleLibrary', 'toggleCardFlag'], '''
 var node = { cls: {} };
 libraryFlags.nodes['tv:1399'] = [node];
 var card = { lib: libraryRefOf('tv', 1399) };
@@ -3223,7 +3225,7 @@ def test_040_flags_are_on_every_poster_and_gold_when_saved():
     js = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
     css = (ASSETS / 'tv-lite.css').read_text(encoding='utf-8')
     assert 'var flag = flagNode(card);' in _js_function(js, 'posterNode')
-    assert "lib: libraryRefOf('movie', movie.tmdb_id)" in js and "lib: libraryRefOf('tv', series.tmdb_id)" in js
+    assert "lib: catalogRefOf('movie', movie.id)" in js and "lib: catalogRefOf('series', series.id)" in js  # 0.4.1: TG = catalogue Kinoteka by UUID
     assert "lib: libraryRefOf(item.kind === 'tv' ? 'tv' : 'movie', item.tmdb_id)" in js
     assert '.lite-card-flag.is-on svg { fill: #ffce21; stroke: #ffce21; }' in css
     assert "if (code === 405 || (isOrsay && code === 21)) return 'flag';" in js
@@ -3252,7 +3254,7 @@ def test_040_details_unify_tg_and_torrent_and_prepare_on_watch():
     js = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
     html = (ASSETS / 'index.html').read_text(encoding='utf-8')
     card = _js_function(js, 'renderWatchCard')
-    assert "lWrap.appendChild(pillNode('🔊 Аудио', false, true));" in card  # TG: empty, inactive
+    assert "lWrap.appendChild(pillNode('Аудио', false, true, iconNode('speaker', 18)));" in card  # TG: empty, inactive
     assert "setText(ready, 'Готово к просмотру');" in card
     assert "'Готово: старт ' + sel.start_ms + ' мс'" in card and 'renderPrepBar();' in card
     play = _js_function(js, 'playSelected')
@@ -3316,8 +3318,10 @@ def test_040_runtime_home_by_genre_flags_membership_and_the_yellow_key():
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout.strip().splitlines()[-1])
     assert report['bootError'] == ''
-    assert report['membership'] == ['movie:603,movie:11,movie:12,tv:1399']
-    assert report['flagRequests'] == ['PUT movie/603']
+    # 0.4.1: «Главная» is Telegram: the hero is a catalogue title, flags live in the catalogue Kinoteka by UUID, no torrent request at all
+    assert report['membership'] == ['movie:11111111-1111-4111-8111-111111111111,movie:22222222-2222-4222-8222-222222222222,series:33333333-3333-4333-8333-333333333333']
+    assert report['flagRequests'] == ['PUT catalog/movie/11111111-1111-4111-8111-111111111111']
+    assert report['torrentRequests'] == []
 
 
 def test_040_details_reset_clears_previous_voice_and_prep_poll():
@@ -3327,3 +3331,66 @@ def test_040_details_reset_clears_previous_voice_and_prep_poll():
         assert needle in opened
     assert "det.voice = '';" in _js_function(js, 'selectQuality')
     assert "det.voice = '';" in _js_function(js, 'selectLang')
+
+
+# ---------------- Telegram-catalogue Kinoteka (source=catalog) through the bridge ----------------
+CATALOG_ID = '123e4567-e89b-42d3-a456-426614174000'
+CATALOG_CALLS = (
+    ('GET', 'account/library?source=catalog&page=1&size=24&kind=series'),
+    ('GET', 'account/library/membership?source=catalog&keys=movie:%s,series:%s' % (CATALOG_ID, CATALOG_ID)),
+    ('PUT', 'account/library/catalog/movie/%s' % CATALOG_ID),
+    ('DELETE', 'account/library/catalog/series/%s' % CATALOG_ID),
+)
+
+
+def test_catalogue_kinoteka_needs_a_player_session_and_nothing_goes_upstream_without_it(rig):
+    bridge, up = rig('')
+    bridge.start()
+    for method, path in CATALOG_CALLS:
+        status, _, body = call(bridge, method, '/tv/%s/api/v1/%s' % (bridge.key, path), body={} if method == 'PUT' else None, headers={'Authorization': 'Bearer forged'})
+        assert status == 401 and 'detail' in json.loads(body), path
+    assert up.requests == []
+
+
+def test_catalogue_kinoteka_is_proxied_with_exact_method_path_query_and_the_pc_token(rig):
+    bridge, up = rig('SESSION-SECRET')
+    up.routes.append((lambda r: r.url.path == '/api/v1/account/library', httpx.Response(200, json={
+        'source': 'catalog', 'total': 1, 'counts': {'movie': 0, 'series': 1},
+        'items': [{'id': CATALOG_ID, 'type': 'series', 'title': 'TG', 'poster': '/media/p/1.jpg', 'poster_url': '/api/v1/poster/abc', 'access_token': 'LEAK'}]})))
+    up.routes.append((lambda r: r.url.path == '/api/v1/account/library/membership', httpx.Response(200, json={'saved': ['movie:' + CATALOG_ID]})))
+    up.routes.append((lambda r: r.url.path.startswith('/api/v1/account/library/catalog/') and r.method == 'PUT', httpx.Response(200, json={'saved': True})))
+    up.routes.append((lambda r: r.url.path.startswith('/api/v1/account/library/catalog/') and r.method == 'DELETE', httpx.Response(200, json={'saved': False})))
+    bridge.start()
+    k = bridge.key
+    results = []
+    for method, path in CATALOG_CALLS:
+        results.append(call(bridge, method, '/tv/%s/api/v1/%s' % (k, path), body={} if method == 'PUT' else None, headers={'Authorization': 'Bearer FROM-TV', 'Origin': 'http://evil'}))
+        assert results[-1][0] == 200, path
+    sent = {(r.method, r.url.path): r for r in up.requests}
+    listing = sent[('GET', '/api/v1/account/library')]
+    assert dict(listing.url.params) == {'source': 'catalog', 'page': '1', 'size': '24', 'kind': 'series'}
+    assert sent[('GET', '/api/v1/account/library/membership')].url.params['source'] == 'catalog'
+    assert ('PUT', '/api/v1/account/library/catalog/movie/' + CATALOG_ID) in sent
+    assert ('DELETE', '/api/v1/account/library/catalog/series/' + CATALOG_ID) in sent
+    for request in up.requests:
+        assert request.headers['authorization'] == 'Bearer SESSION-SECRET'
+        assert 'origin' not in request.headers and 'cookie' not in request.headers
+    assert as_json(results[2]) == {'saved': True} and as_json(results[3]) == {'saved': False}
+    assert as_json(results[1]) == {'saved': ['movie:' + CATALOG_ID]}
+    text = results[0][2].decode('utf-8')
+    data = json.loads(text)
+    assert data['counts'] == {'movie': 0, 'series': 1}
+    item = data['items'][0]
+    assert 'access_token' not in item and 'SESSION-SECRET' not in text
+    assert item['poster'].startswith('/tv/%s/media/' % k) and item['poster_url'].startswith('/tv/%s/media/' % k)
+    assert 'watch.scenrix.com' not in text
+
+
+def test_catalogue_kinoteka_paths_stay_inside_the_allow_list(rig):
+    bridge, up = rig('SESSION-SECRET')
+    bridge.start()
+    k = bridge.key
+    for bad in ('account/library/catalog/../../auth/me', 'account/library/catalog/movie/%2e%2e', 'account/librarian/catalog/movie/' + CATALOG_ID, 'account/billing/catalog/movie/' + CATALOG_ID):
+        status, _, _ = call(bridge, 'PUT', '/tv/%s/api/v1/%s' % (k, bad), body={})
+        assert status in (404, 400), bad
+    assert up.requests == []
