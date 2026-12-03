@@ -75,6 +75,49 @@ export interface TvNavigationOptions {
   listen?: boolean
 }
 
+/**
+ * One OK press = one action (0.4.2). Some TV browsers (Samsung / Tizen, Android TV, air-mouse remotes) follow the
+ * handled `keydown` with a keyboard-generated `click` (Enter on keydown, Space on keyup, a synthetic click at the last
+ * pointer position). Every `<button>` here has `@click` AND the D-pad `select`, so the action ran twice: a toggle
+ * («В Кинотеку») switched on and straight off again. A click with `detail === 0` (keyboard / synthetic) right after a
+ * handled select is swallowed; a real pointer click (`detail >= 1`, mouse / Magic Remote) is never touched.
+ */
+export const TV_SELECT_CLICK_GUARD_MS = 450
+let lastSelectKeyAt = 0
+let clickGuardUsers = 0
+
+export function markTvSelectKey(at: number = Date.now()) { lastSelectKeyAt = at }
+
+function onGuardClick(event: MouseEvent) {
+  if (!lastSelectKeyAt || event.detail !== 0) return
+  if (Date.now() - lastSelectKeyAt > TV_SELECT_CLICK_GUARD_MS) return
+  event.preventDefault()
+  event.stopImmediatePropagation()
+}
+
+function onGuardKeyup(event: KeyboardEvent) {
+  if (!lastSelectKeyAt || isTextField(event.target)) return
+  if (resolveTvKey(event) !== 'select') return
+  if (Date.now() - lastSelectKeyAt <= TV_SELECT_CLICK_GUARD_MS * 4) event.preventDefault()
+}
+
+function acquireClickGuard() {
+  if (typeof window === 'undefined') return
+  if (clickGuardUsers++ === 0) {
+    window.addEventListener('click', onGuardClick, true)
+    window.addEventListener('keyup', onGuardKeyup, true)
+  }
+}
+
+function releaseClickGuard() {
+  if (typeof window === 'undefined' || clickGuardUsers === 0) return
+  if (--clickGuardUsers === 0) {
+    lastSelectKeyAt = 0
+    window.removeEventListener('click', onGuardClick, true)
+    window.removeEventListener('keyup', onGuardKeyup, true)
+  }
+}
+
 interface StoredFocus { rowId: string; cols: Record<string, number> }
 
 const STORAGE_PREFIX = 'kinosota:tv-focus:'
@@ -241,7 +284,12 @@ export function useTvNavigation(options: TvNavigationOptions) {
     if (!action) return
     // Text fields (on-screen search) keep their own caret / delete keys.
     if (isTextField(event.target) && (action === 'left' || action === 'right' || event.key === 'Backspace')) return
-    if (handle(action)) event.preventDefault()
+    // A held OK must not repeat the action (a toggle would flip back and forth).
+    if (action === 'select' && event.repeat) { event.preventDefault(); return }
+    if (handle(action)) {
+      if (action === 'select' && !isTextField(event.target)) markTvSelectKey()
+      event.preventDefault()
+    }
   }
 
   function findElement(key: string): HTMLElement | null {
@@ -271,10 +319,12 @@ export function useTvNavigation(options: TvNavigationOptions) {
   if (getCurrentInstance()) {
     onMounted(() => {
       if (options.listen !== false) window.addEventListener('keydown', onKeydown)
+      acquireClickGuard()
       void syncDom()
     })
     onBeforeUnmount(() => {
       window.removeEventListener('keydown', onKeydown)
+      releaseClickGuard()
     })
   }
 

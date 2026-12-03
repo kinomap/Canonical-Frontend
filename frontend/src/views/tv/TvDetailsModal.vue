@@ -15,7 +15,8 @@ import { PREP_POLL_MS, PREP_PROGRESS, isActiveStage, stageLabel, stageOf, type P
 import { plural } from '@/utils/ruFormat'
 import { libraryApi } from '@/api/library'
 import { posterUrl } from '@/utils/poster'
-import { resolveTvKey, useTvNavigation, type TvRow, type TvSelectTarget } from '@/composables/useTvNavigation'
+import { markTvSelectKey, resolveTvKey, useTvNavigation, type TvRow, type TvSelectTarget } from '@/composables/useTvNavigation'
+import type { AudioTrack } from '@/types/movie'
 import { parseTvPlayTarget, tvPlayerLocation, type TvPlayTarget } from './tvPlayback'
 import { setLibraryKeySaved } from './tvLibraryFlags'
 import TvFlag from './TvFlag.vue'
@@ -60,6 +61,12 @@ const prep = ref<PrepStatusItem | null>(null)
 const preparing = ref(false)
 /** True while the running preparation is a rebuild (drives the «Пересобираем…» label). */
 const prepRebuildActive = ref(false)
+// Telegram catalogue (0.4.2): the real audio tracks of the file (GET /movies/{id}/audio); null = not loaded / none known.
+const catalogTracks = ref<AudioTrack[] | null>(null)
+// Description card (0.4.2): 3-line preview, an arrow to expand it, then ↓ scrolls it to the very end.
+const overviewExpanded = ref(false)
+const OVERVIEW_PREVIEW_CHARS = 220
+const canToggleOverview = computed(() => overview.value.trim().length > OVERVIEW_PREVIEW_CHARS)
 const audioOpen = ref(false)
 const audioIndex = ref(0)
 const audioTrack = ref<number | null>(null)
@@ -178,6 +185,10 @@ function choose(source: TorrentSource | null, notice?: string) {
   if (!source?.source_id) return
   if (selectedSourceId.value !== source.source_id) { audioTrack.value = null; audioLang.value = null }
   selectedSourceId.value = source.source_id
+  // 0.4.2: a running (non-rebuild) preparation belongs to ONE release. Another quality / voice stops it, so the
+  // finished 2160p can never start the player in place of the chosen 1080p.
+  if (preparing.value && !prepRebuild && prepTargetSourceId !== source.source_id) { stopPrep(); prep.value = null }
+  if (!preparing.value && (source.state === 'queued' || source.state === 'loading')) followSource(source)
   showNotice(notice ?? `Выбрано: ${qualityLabel(source)}`)
 }
 
@@ -193,7 +204,25 @@ function channelsLabel(channels?: number | null): string {
   return channels === 6 ? '5.1' : channels === 8 ? '7.1' : channels === 2 ? '2.0' : channels === 1 ? '1.0' : `${channels} кан.`
 }
 
+const CATALOG_LANGS: Record<string, 'ru' | 'uk' | 'en'> = { ru: 'ru', rus: 'ru', uk: 'uk', ukr: 'uk', ua: 'uk', en: 'en', eng: 'en' }
+
 const audioOptions = computed<AudioOption[]>(() => {
+  if (!isTorrent.value) {
+    // Telegram catalogue: the real tracks of the file, or one honest default track (nothing invented).
+    const tracks = catalogTracks.value ?? []
+    if (!tracks.length) return [{ id: 'c:default', label: 'Дорожка по умолчанию', meta: 'Встроенная звуковая дорожка · другие дорожки — в плеере', active: true }]
+    return tracks.map((item, position) => {
+      const lang = CATALOG_LANGS[String(item.language ?? '').toLowerCase()]
+      const track: ContainerAudioTrack = { index: item.track_index, language: lang ?? 'und', title: item.title, codec: item.codec, channels: item.channels }
+      return {
+        id: `c:${item.track_index}`,
+        label: item.title || (lang ? LANGUAGE_NAMES[lang] : '') || `Дорожка ${position + 1}`,
+        meta: [String(item.language ?? '').toUpperCase(), item.codec?.toUpperCase(), channelsLabel(item.channels)].filter(Boolean).join(' · '),
+        active: audioTrack.value === null ? (item.is_default || (position === 0 && !tracks.some(other => other.is_default))) : audioTrack.value === item.track_index,
+        track,
+      }
+    })
+  }
   const current = selectedSource.value
   if (!current) return []
   const list: AudioOption[] = []
@@ -229,6 +258,13 @@ function openAudio() {
   void scrollAudioIntoView()
 }
 
+async function loadCatalogAudio(id: string) {
+  try {
+    const list = await apiClient.getAudioTracks(id)
+    catalogTracks.value = Array.isArray(list) ? list : []
+  } catch { catalogTracks.value = [] }
+}
+
 function closeAudio() {
   audioOpen.value = false
   void nav.syncDom()
@@ -250,7 +286,10 @@ function pickAudio(index: number) {
 
 async function scrollAudioIntoView() {
   await nextTick()
-  root.value?.querySelector<HTMLElement>('.tv-audio-option.is-focus')?.scrollIntoView?.({ block: 'nearest' })
+  const focused = root.value?.querySelector<HTMLElement>('.tv-audio-option.is-focus')
+  // The DOM focus moves into the popup too, so the first OK can never reach the button behind it.
+  focused?.focus?.({ preventScroll: true })
+  focused?.scrollIntoView?.({ block: 'nearest' })
 }
 
 function onAudioKey(event: KeyboardEvent) {
@@ -259,6 +298,7 @@ function onAudioKey(event: KeyboardEvent) {
   event.preventDefault()
   event.stopPropagation()
   const last = audioOptions.value.length - 1
+  if (action === 'select') markTvSelectKey()
   if (action === 'up') audioIndex.value = Math.max(0, audioIndex.value - 1)
   else if (action === 'down') audioIndex.value = Math.min(last, audioIndex.value + 1)
   else if (action === 'select') pickAudio(audioIndex.value)
@@ -313,12 +353,15 @@ const catalogLine = computed(() => {
   return parts.join(' · ')
 })
 
+// The order of the rows is the visual order from top to bottom: ↑ / ↓ never jump over a block.
 const rows = computed<TvRow[]>(() => [
   { id: 'actions', size: status.value === 'ready' ? actions.value.length : 0 },
-  ...(isSeries.value ? [{ id: 'seasons', size: seasons.value.length }, { id: 'episodes', size: seasonEpisodes.value.length }] : []),
   ...(isTorrent.value && visibleSources.value.length
     ? [{ id: 'quality', size: qualityChips.value.length }, { id: 'language', size: languageChips.value.length + 1 }]
     : []),
+  ...(!isTorrent.value && status.value === 'ready' ? [{ id: 'audio', size: 1 }] : []),
+  { id: 'overview', size: status.value === 'ready' && canToggleOverview.value ? 1 : 0 },
+  ...(isSeries.value ? [{ id: 'seasons', size: seasons.value.length }, { id: 'episodes', size: seasonEpisodes.value.length }] : []),
 ])
 
 const notice = ref('')
@@ -390,15 +433,29 @@ function play(choice: { episode?: DetailsEpisode } = {}) {
   if (!current) return
   if (current.src === 'catalog') {
     // Telegram catalogue: the file is ready, so it starts at once.
-    if (current.kind === 'movie') { void router.push(tvPlayerLocation({ src: 'catalog', kind: 'movie', id: current.id })); return }
+    if (current.kind === 'movie') {
+      void router.push(tvPlayerLocation({
+        src: 'catalog', kind: 'movie', id: current.id,
+        ...(audioLang.value ? { audioLang: audioLang.value } : {}),
+        ...(audioTrack.value !== null ? { audioTrack: audioTrack.value } : {}),
+      }))
+      return
+    }
     const episode = choice.episode ?? continueEpisode.value ?? seasonEpisodes.value[0] ?? episodes.value[0]
     if (!episode?.episodeId) { showNotice('Серии ещё готовятся. Попробуйте чуть позже.'); return }
     void router.push(tvPlayerLocation({ src: 'catalog', kind: 'series', id: current.id, episodeId: episode.episodeId }))
     return
   }
-  if (preparing.value) return
   const episode = current.kind === 'tv' ? (choice.episode ?? focusedEpisode.value ?? continueEpisode.value ?? seasonEpisodes.value[0] ?? episodes.value[0]) : undefined
   const chosen = resolveSource(episode)
+  if (preparing.value) {
+    // A rebuild is left alone. A preparation of the SAME release and episode just gets the autoplay flag;
+    // anything else (another quality / voice / episode) is stopped and the chosen release is prepared instead.
+    if (prepRebuild) return
+    const sameEpisode = (prepEpisode ? pk(prepEpisode) : '') === (episode ? pk(episode) : '')
+    if (chosen?.source_id && chosen.source_id === prepTargetSourceId && sameEpisode) { prepAutoplay = true; showNotice('Готовим раздачу, запустим автоматически'); return }
+    stopPrep()
+  }
   // A release that is not ready yet is prepared first (the site's flow); the player opens by itself when it is.
   if (sourcesKnown.value && chosen?.state !== 'ready') { void startPrepare(episode); return }
   pushPlayer(chosen, episode)
@@ -410,6 +467,8 @@ let pollTimer: ReturnType<typeof setTimeout> | undefined
 let prepEpisode: DetailsEpisode | null = null
 let prepAutoplay = true
 let prepRebuild = false
+/** The release the running (non-rebuild) preparation is for: its completion never plays another one. */
+let prepTargetSourceId: string | null = null
 let prepPolls = 0
 let prepDead = 0
 const PREP_MAX_POLLS = 240
@@ -422,7 +481,25 @@ function stopPrep() {
   pollTimer = undefined
   preparing.value = false
   prepRebuild = false
+  prepTargetSourceId = null
   prepRebuildActive.value = false
+}
+
+/** The chosen release is already queued / loading on the server: show its live bar, never start the player by itself. */
+function followSource(source: TorrentSource) {
+  if (!source.source_id) return
+  const gen = ++prepGen
+  preparing.value = true
+  prepEpisode = null
+  prepAutoplay = false
+  prepRebuild = false
+  prepTargetSourceId = source.source_id
+  prepRebuildActive.value = false
+  prepPolls = 0
+  prepDead = 0
+  prep.value = { status: source.state === 'queued' ? 'queued' : 'loading', playable: false, progress: PREP_PROGRESS[source.state === 'queued' ? 'queued' : 'loading'] ?? 0 }
+  clearTimeout(pollTimer)
+  pollTimer = setTimeout(() => { void pollPrep(gen) }, PREP_POLL_MS)
 }
 
 /** The server is already preparing / rebuilding this title (also when somebody else started it). */
@@ -445,12 +522,18 @@ function applySources(view: TorrentSourcesView) {
 async function startPrepare(episode?: DetailsEpisode) {
   const current = target.value
   if (!current || current.src !== 'torrent') return
-  if (preparing.value) { if (!prepRebuild) prepAutoplay = true; return }
+  const wanted = resolveSource(episode)
+  if (preparing.value) {
+    if (prepRebuild) return
+    if (wanted?.source_id && wanted.source_id === prepTargetSourceId) { prepAutoplay = true; return }
+    stopPrep()
+  }
   const gen = ++prepGen
   preparing.value = true
   prepEpisode = episode ?? null
   prepAutoplay = true
   prepRebuild = false
+  prepTargetSourceId = wanted?.source_id ?? null
   prepPolls = 0
   prepDead = 0
   prep.value = { status: 'queued', playable: false, progress: PREP_PROGRESS.queued }
@@ -482,7 +565,9 @@ async function pollPrep(gen: number) {
     if (gen !== prepGen) return
     applySources(view)
     if (view.status) prep.value = view.status
-    const found = resolveSource(prepEpisode)
+    // A preparation bound to a release only ever completes THAT release (a finished 2160p must not start instead of 1080p).
+    const bound = prepTargetSourceId ? sources.value.find(source => source.source_id === prepTargetSourceId && fitsEpisode(source, prepEpisode)) ?? null : null
+    const found = prepTargetSourceId ? bound : resolveSource(prepEpisode)
     if (found?.state === 'ready' && !(prepRebuild && view.rebuilding)) { finishPrep(found); return }
     if (found?.source_id && !prepared.has(found.source_id) && (found.state === 'candidate' || found.state === 'failed')) {
       prepared.add(found.source_id)
@@ -578,6 +663,8 @@ function onSelect(selected: TvSelectTarget) {
     else if (action?.id === 'rebuild') void rebuildSource()
     return
   }
+  if (selected.rowId === 'audio') { openAudio(); return }
+  if (selected.rowId === 'overview') { toggleOverview(); return }
   if (selected.rowId === 'seasons') { seasonIndex.value = selected.index; return }
   if (selected.rowId === 'episodes') { const episode = seasonEpisodes.value[selected.index]; if (episode) play({ episode }); return }
   if (selected.rowId === 'quality') {
@@ -602,6 +689,35 @@ function leave() {
   else void router.replace('/tv')
 }
 
+function toggleOverview() {
+  if (!canToggleOverview.value) return
+  overviewExpanded.value = !overviewExpanded.value
+  void nav.syncDom()
+}
+
+/**
+ * ↓ / ↑ on an expanded description page the card through in steps of ~40% of the screen until the very last line
+ * is visible; only then (or at the top) the focus moves on. Returns true when the key was used for scrolling.
+ */
+function scrollOverview(action: 'up' | 'down'): boolean {
+  if (!overviewExpanded.value || nav.currentRow.value?.id !== 'overview' || nav.area.value !== 'content') return false
+  const box = root.value
+  if (!box) return false
+  const max = box.scrollHeight - box.clientHeight
+  const step = Math.max(80, Math.round(box.clientHeight * 0.4))
+  const move = (top: number) => {
+    if (typeof box.scrollTo === 'function') box.scrollTo({ top, behavior: 'smooth' })
+    else box.scrollTop = top
+  }
+  if (action === 'down' && box.scrollTop < max - 1) { move(Math.min(max, box.scrollTop + step)); return true }
+  if (action === 'up') {
+    const card = box.querySelector<HTMLElement>('[data-testid="tv-details-overview-card"]')
+    const cardTop = card?.getBoundingClientRect().top ?? 0
+    if (box.scrollTop > 0 && cardTop < 0) { move(Math.max(0, box.scrollTop - step)); return true }
+  }
+  return false
+}
+
 function onBack(): boolean {
   if (audioOpen.value) { closeAudio(); return true }
   if (preparing.value) { stopPrep(); showNotice('Подготовка остановлена'); return true }
@@ -613,8 +729,10 @@ function onBack(): boolean {
 // Keys go to the audio popup while it is open, to the card otherwise (one listener, no leaks through the popup).
 const nav = useTvNavigation({ rows, root, onSelect, onBack, listen: false })
 function onKey(event: KeyboardEvent) {
-  if (audioOpen.value) onAudioKey(event)
-  else nav.onKeydown(event)
+  if (audioOpen.value) { onAudioKey(event); return }
+  const action = resolveTvKey(event)
+  if ((action === 'up' || action === 'down') && scrollOverview(action)) { event.preventDefault(); return }
+  nav.onKeydown(event)
 }
 
 /** Moving along the seasons strip switches the episodes carousel; the focused episode filters the sources. */
@@ -665,6 +783,8 @@ function resumeActivePrep() {
   prepAutoplay = false
   prepRebuild = !!view.rebuilding
   prepRebuildActive.value = prepRebuild
+  const busyChosen = (view.sources ?? []).find(source => source.source_id === selectedSourceId.value && (source.state === 'queued' || source.state === 'loading'))
+  prepTargetSourceId = !prepRebuild && busyChosen?.source_id ? busyChosen.source_id : null
   prepPolls = 0
   prepDead = 0
   prep.value = view.status ?? { status: 'searching', playable: false, progress: PREP_PROGRESS.searching }
@@ -706,6 +826,7 @@ async function load() {
       overview.value = movie.overview ?? ''
       catalogQuality.value = movie.quality ?? ''
       catalogSize.value = movie.file_size ?? 0
+      void loadCatalogAudio(current.id)
     } else {
       const series = await apiClient.getSeriesDetail(current.id)
       title.value = series.title
@@ -744,6 +865,8 @@ async function load() {
     } else {
       nav.focusRow('actions', 0)
     }
+    // The first OK must land on the card, not on a stale layer: the DOM focus follows the model at once.
+    void nav.syncDom()
   } catch {
     status.value = 'error'
   }
@@ -798,7 +921,6 @@ defineExpose({ load, play })
             <span v-if="genres.length">{{ genres.slice(0, 3).join(', ') }}</span>
           </p>
           <p v-if="director" class="tv-details-director">Режиссёр: {{ director }}</p>
-          <p v-if="overview" class="tv-details-overview">{{ overview }}</p>
           <div class="tv-details-actions">
             <button
               v-for="(action, index) in actions"
@@ -858,11 +980,31 @@ defineExpose({ load, play })
           </div>
           <div v-else class="tv-details-panel" data-testid="tv-details-catalog-panel">
             <p class="tv-details-selected" data-testid="tv-details-catalog-selected">{{ catalogLine }}</p>
-            <!-- Same panel as the torrent card; a catalogue file has one soundtrack, so the button stays empty (nothing invented). -->
+            <!-- Same panel as the torrent card: the button opens the same popup with the real tracks of the file (0.4.2). -->
             <div class="tv-details-pillrow">
               <span class="tv-details-pill-label">ЗВУК</span>
-              <button type="button" class="tv-details-pill off-static" disabled aria-disabled="true" tabindex="-1" data-testid="tv-details-catalog-audio"><TvIcon name="audio" size="1.1em" /> <span>Аудио</span></button>
+              <button
+                type="button"
+                class="tv-details-pill"
+                :class="{ active: audioTrack !== null, 'tv-focused': nav.isFocused('audio', 0) }"
+                data-tv-key="audio:0"
+                data-testid="tv-details-catalog-audio"
+                @click="onSelect({ area: 'content', rowId: 'audio', index: 0 })"
+              ><TvIcon name="audio" size="1.1em" /> <span>Аудио</span></button>
             </div>
+          </div>
+          <div v-if="overview" class="tv-details-overview-card" data-testid="tv-details-overview-card">
+            <p class="tv-details-overview" :class="{ expanded: overviewExpanded }" data-testid="tv-details-overview">{{ overview }}</p>
+            <button
+              v-if="canToggleOverview"
+              type="button"
+              class="tv-details-pill tv-details-overview-toggle"
+              :class="{ 'tv-focused': nav.isFocused('overview', 0) }"
+              data-tv-key="overview:0"
+              data-testid="tv-details-overview-toggle"
+              :aria-expanded="overviewExpanded"
+              @click="onSelect({ area: 'content', rowId: 'overview', index: 0 })"
+            ><TvIcon :name="overviewExpanded ? 'chevron-up' : 'chevron-down'" size="1.2em" /> <span>{{ overviewExpanded ? 'Свернуть' : 'Развернуть описание' }}</span></button>
           </div>
         </div>
       </div>
@@ -963,7 +1105,7 @@ defineExpose({ load, play })
     linear-gradient(0deg, rgba(7, 8, 11, 0.95) 0%, rgba(7, 8, 11, 0) 60%);
 }
 
-.tv-details-body, .tv-details-status { position: relative; padding: 8vh 5vw 10vh; }
+.tv-details-body, .tv-details-status { position: relative; padding: 8vh 5vw 14vh; }
 .tv-details-top { display: flex; gap: 3vw; align-items: flex-start; }
 .tv-details-poster { width: 16vw; max-width: 340px; aspect-ratio: 2 / 3; object-fit: cover; border-radius: 18px; box-shadow: 0 30px 80px rgba(0, 0, 0, 0.6); }
 .tv-details-poster-col { display: flex; flex: none; flex-direction: column; gap: 1.2vh; width: 16vw; max-width: 340px; }
@@ -980,7 +1122,19 @@ defineExpose({ load, play })
 .tv-details-rating { color: #f4d45e; }
 .tv-details-rating small { color: #9ca3af; font-weight: 600; }
 .tv-details-director { margin: 0 0 1.4vh; color: #cbd5e1; font-size: clamp(15px, 1vw, 26px); }
-.tv-details-overview { display: -webkit-box; margin: 0 0 3vh; overflow: hidden; color: #cbd5e1; font-size: clamp(15px, 1vw, 26px); line-height: 1.5; -webkit-line-clamp: 4; -webkit-box-orient: vertical; }
+/* 0.4.2: the description sits on a calm glass plate: readable over any backdrop frame, 3-line preview + arrow. */
+.tv-details-overview-card {
+  margin-top: 2.4vh;
+  padding: 1.8vh 1.4vw;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 16px;
+  background: rgba(10, 14, 22, 0.78);
+  -webkit-backdrop-filter: blur(18px) saturate(135%);
+  backdrop-filter: blur(18px) saturate(135%);
+}
+.tv-details-overview { display: -webkit-box; margin: 0; overflow: hidden; color: #eef2f7; font-size: clamp(16px, 1.05vw, 27px); line-height: 1.55; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+.tv-details-overview.expanded { display: block; overflow: visible; -webkit-line-clamp: unset; }
+.tv-details-overview-toggle { margin-top: 1.4vh; }
 .tv-details-actions { display: flex; gap: 1.2vw; }
 
 .tv-details-btn, .tv-details-chip, .tv-details-pill {
@@ -1037,7 +1191,7 @@ defineExpose({ load, play })
 .tv-details-episode.current .tv-details-frame { box-shadow: inset 0 0 0 3px #f4d45e; }
 .tv-details-ep-play { position: absolute; top: 8px; left: 10px; color: #f4d45e; font-size: clamp(16px, 1.2vw, 30px); text-shadow: 0 2px 10px rgba(0, 0, 0, 0.9); }
 
-.tv-audio-modal { position: fixed; z-index: 60; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(4, 5, 8, 0.78); }
+.tv-audio-modal { position: fixed; z-index: 400; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(4, 5, 8, 0.78); }
 .tv-audio-card { width: min(46vw, 900px); max-height: 80vh; display: flex; flex-direction: column; padding: 3vh 2.4vw; border: 2px solid rgba(255, 255, 255, 0.14); border-radius: 22px; background: #11131a; box-shadow: 0 30px 90px rgba(0, 0, 0, 0.7); }
 .tv-audio-card h2 { margin: 0 0 2vh; font-size: clamp(22px, 1.8vw, 48px); font-weight: 900; }
 .tv-audio-list { margin: 0; padding: 0.4vh 0.3vw; overflow-y: auto; list-style: none; scrollbar-width: none; }

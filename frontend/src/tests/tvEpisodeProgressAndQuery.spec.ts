@@ -10,12 +10,14 @@ describe('TV player query: audio_lang / audio_track', () => {
     expect(parseTvPlayTarget(query)).toMatchObject({ audioLang: 'en', audioTrack: 0, sourceId: 's1' })
   })
 
-  it('ignores a malformed audio query and never adds audio to catalogue targets', () => {
+  it('ignores a malformed audio query; a catalogue target carries a sane audio pick (0.4.2) and nothing else', () => {
     const parsed = parseTvPlayTarget({ src: 'torrent', kind: 'movie', id: '550', audio_lang: '<x>', audio_track: '-1' })
     expect(parsed).not.toHaveProperty('audioLang')
     expect(parsed).not.toHaveProperty('audioTrack')
     expect(tvPlayerQuery({ src: 'catalog', kind: 'movie', id: 'm1' })).toEqual({ src: 'catalog', kind: 'movie', id: 'm1' })
-    expect(parseTvPlayTarget({ src: 'catalog', kind: 'movie', id: 'm1', audio_lang: 'en' })).not.toHaveProperty('audioLang')
+    expect(parseTvPlayTarget({ src: 'catalog', kind: 'movie', id: 'm1', audio_lang: 'en', audio_track: '1' })).toMatchObject({ audioLang: 'en', audioTrack: 1 })
+    expect(parseTvPlayTarget({ src: 'catalog', kind: 'movie', id: 'm1', audio_lang: '<x>', audio_track: '-1' })).not.toHaveProperty('audioLang')
+    expect(tvPlayerQuery({ src: 'catalog', kind: 'movie', id: 'm1', audioLang: 'ru', audioTrack: 2 })).toEqual({ src: 'catalog', kind: 'movie', id: 'm1', audio_lang: 'ru', audio_track: '2' })
   })
 })
 
