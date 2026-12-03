@@ -1,0 +1,328 @@
+<script setup lang="ts">
+/**
+ * TV Kinoteka (/tv/library): parity with the site's LibraryView and Orsay's #lite-library.
+ * Filters «Все / Фильмы / Сериалы» with real counts, sort «Сначала новые / По рейтингу / По названию»
+ * (both applied by the server), a poster grid, a guest screen and an empty screen. The list is reloaded
+ * every time the screen opens, so a bookmark removed on the title card disappears on return.
+ */
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { ApiError } from '@/api/client'
+import { libraryApi, type LibraryCounts, type LibrarySort } from '@/api/library'
+import type { TorrentKind } from '@/api/torrents'
+import { useAuthStore } from '@/stores/auth'
+import { useTvNavigation, type TvRow, type TvSelectTarget } from '@/composables/useTvNavigation'
+import TvSideMenu from './TvSideMenu.vue'
+import { TV_MENU_ITEMS } from './tvMenu'
+import { useTvMenu } from './useTvMenu'
+import { torrentCard, type TvCard } from './tvCards'
+import { tvDetailsLocation } from './tvPlayback'
+
+const GRID_COLUMNS = 6
+const KINDS: { kind?: TorrentKind; label: string }[] = [{ label: 'Все' }, { kind: 'movie', label: 'Фильмы' }, { kind: 'tv', label: 'Сериалы' }]
+const SORTS: { value: LibrarySort; label: string }[] = [
+  { value: 'added', label: 'Сначала новые' },
+  { value: 'rating', label: 'По рейтингу' },
+  { value: 'title', label: 'По названию' },
+]
+
+const route = useRoute()
+const router = useRouter()
+const auth = useAuthStore()
+const root = ref<HTMLElement | null>(null)
+
+function initialKind(): TorrentKind | undefined {
+  return route.query.kind === 'movie' || route.query.kind === 'tv' ? route.query.kind : undefined
+}
+function initialSort(): LibrarySort {
+  return SORTS.find(item => item.value === route.query.sort)?.value ?? 'added'
+}
+
+const kind = ref<TorrentKind | undefined>(initialKind())
+const sort = ref<LibrarySort>(initialSort())
+const cards = ref<TvCard[]>([])
+const counts = ref<LibraryCounts | null>(null)
+const status = ref<'loading' | 'ready' | 'guest' | 'error'>('loading')
+
+function countOf(value?: TorrentKind): number | null {
+  if (!counts.value) return null
+  return value ? counts.value[value] : counts.value.movie + counts.value.tv
+}
+
+const gridRows = computed(() => {
+  const result: TvCard[][] = []
+  for (let i = 0; i < cards.value.length; i += GRID_COLUMNS) result.push(cards.value.slice(i, i + GRID_COLUMNS))
+  return result
+})
+
+const emptyTitle = computed(() => (kind.value === 'movie' ? 'Фильмов в Кинотеке пока нет' : kind.value === 'tv' ? 'Сериалов в Кинотеке пока нет' : 'Здесь будет ваша Кинотека'))
+const hasAction = computed(() => status.value === 'guest' || status.value === 'error' || (status.value === 'ready' && !cards.value.length))
+
+const rows = computed<TvRow[]>(() => [
+  { id: 'kinds', size: KINDS.length },
+  { id: 'sorts', size: SORTS.length },
+  ...(hasAction.value ? [{ id: 'action', size: 1 }] : []),
+  ...gridRows.value.map((row, index) => ({ id: `g${index}`, size: row.length })),
+])
+
+const notice = ref('')
+let noticeTimer: ReturnType<typeof setTimeout> | undefined
+function showNotice(text: string) {
+  notice.value = text
+  clearTimeout(noticeTimer)
+  noticeTimer = setTimeout(() => { notice.value = '' }, 3500)
+}
+const menu = useTvMenu(showNotice)
+
+let generation = 0
+async function load() {
+  const version = ++generation
+  if (!auth.isAuthenticated.value) { status.value = 'guest'; cards.value = []; counts.value = null; return }
+  status.value = 'loading'
+  try {
+    const page = await libraryApi.list(1, kind.value, sort.value)
+    if (version !== generation) return
+    cards.value = (page.items ?? []).map(torrentCard)
+    counts.value = page.counts ?? null
+    status.value = 'ready'
+  } catch (error) {
+    if (version !== generation) return
+    cards.value = []
+    status.value = error instanceof ApiError && error.status === 401 ? 'guest' : 'error'
+  }
+}
+
+function syncQuery() {
+  const query: Record<string, string> = {}
+  if (kind.value) query.kind = kind.value
+  if (sort.value !== 'added') query.sort = sort.value
+  void router.replace({ path: '/tv/library', query })
+}
+
+function setKind(value?: TorrentKind) {
+  if (value === kind.value) return
+  kind.value = value
+  syncQuery()
+  void load()
+}
+
+function setSort(value: LibrarySort) {
+  if (value === sort.value) return
+  sort.value = value
+  syncQuery()
+  void load()
+}
+
+function onAction() {
+  if (status.value === 'guest') void router.push('/tv/auth')
+  else if (status.value === 'error') void load()
+  else void router.push('/tv/movies')
+}
+
+function onSelect(target: TvSelectTarget) {
+  if (target.area === 'menu') { menu.open(target.index); return }
+  if (target.rowId === 'kinds') { setKind(KINDS[target.index]?.kind); return }
+  if (target.rowId === 'sorts') { const item = SORTS[target.index]; if (item) setSort(item.value); return }
+  if (target.rowId === 'action') { onAction(); return }
+  openGrid(target.rowId, target.index)
+}
+
+function openGrid(rowId: string, index: number) {
+  const card = gridRows.value[Number(rowId.slice(1))]?.[index]
+  if (card) void router.push(tvDetailsLocation(card.play))
+}
+
+function onBack(): boolean {
+  const back = (router.options.history.state as { back?: unknown } | undefined)?.back
+  if (typeof back === 'string' && back.startsWith('/tv') && !back.startsWith('/tv/player')) router.back()
+  else void router.replace('/tv')
+  return true
+}
+
+const nav = useTvNavigation({ rows, menuSize: TV_MENU_ITEMS.length, memoryKey: 'library', onSelect, onBack, root })
+const menuFocusedIndex = computed(() => (nav.area.value === 'menu' ? nav.menuIndex.value : -1))
+
+function onMenuClick(index: number) {
+  nav.closeMenu()
+  menu.open(index)
+}
+
+onMounted(() => {
+  document.documentElement.classList.add('tv-mode')
+  void load()
+})
+
+onBeforeUnmount(() => {
+  generation++
+  clearTimeout(noticeTimer)
+  document.documentElement.classList.remove('tv-mode')
+})
+</script>
+
+<template>
+  <div ref="root" class="tv-layer" data-testid="tv-library">
+    <TvSideMenu :open="nav.menuOpen.value" :focused-index="menuFocusedIndex" :active-index="menu.activeIndex.value" @select="onMenuClick" />
+
+    <div class="tv-content">
+      <h1 class="tv-lib-title">Кинотека</h1>
+
+      <div class="tv-lib-bar" role="group" aria-label="Тип записей">
+        <button
+          v-for="(tab, index) in KINDS"
+          :key="tab.label"
+          type="button"
+          class="tv-lib-chip"
+          :class="{ 'is-on': tab.kind === kind, 'tv-focused': nav.isFocused('kinds', index) }"
+          :data-tv-key="`kinds:${index}`"
+          data-testid="tv-lib-kind"
+          :aria-pressed="tab.kind === kind"
+          @click="setKind(tab.kind)"
+        >{{ tab.label }}<em v-if="countOf(tab.kind) !== null">{{ countOf(tab.kind) }}</em></button>
+      </div>
+
+      <div class="tv-lib-bar" role="group" aria-label="Сортировка">
+        <button
+          v-for="(item, index) in SORTS"
+          :key="item.value"
+          type="button"
+          class="tv-lib-chip"
+          :class="{ 'is-on': item.value === sort, 'tv-focused': nav.isFocused('sorts', index) }"
+          :data-tv-key="`sorts:${index}`"
+          data-testid="tv-lib-sort"
+          :aria-pressed="item.value === sort"
+          @click="setSort(item.value)"
+        >{{ item.label }}</button>
+      </div>
+
+      <p v-if="status === 'loading'" class="tv-status" data-testid="tv-lib-loading">Загружаем Кинотеку…</p>
+
+      <section v-else-if="hasAction" class="tv-lib-empty" :data-testid="`tv-lib-${status === 'ready' ? 'empty' : status}`">
+        <h2 v-if="status === 'guest'">Войдите, чтобы открыть Кинотеку</h2>
+        <h2 v-else-if="status === 'error'">Не удалось загрузить Кинотеку</h2>
+        <h2 v-else>{{ emptyTitle }}</h2>
+        <p v-if="status === 'ready'">Нажмите на флажок у фильма или сериала, чтобы сохранить его.</p>
+        <button
+          type="button"
+          class="tv-lib-chip is-on"
+          :class="{ 'tv-focused': nav.isFocused('action', 0) }"
+          data-tv-key="action:0"
+          data-testid="tv-lib-action"
+          @click="onAction"
+        >{{ status === 'guest' ? 'Войти' : status === 'error' ? 'Повторить' : 'Выбрать фильм' }}</button>
+      </section>
+
+      <div v-if="status === 'ready' && cards.length" class="tv-lib-grid" role="list">
+        <div v-for="(row, rowIndex) in gridRows" :key="rowIndex" class="tv-lib-row">
+          <button
+            v-for="(card, index) in row"
+            :key="card.key"
+            type="button"
+            role="listitem"
+            class="tv-lib-card"
+            :class="{ 'tv-focused': nav.isFocused(`g${rowIndex}`, index) }"
+            :data-tv-key="`g${rowIndex}:${index}`"
+            :aria-label="card.title"
+            @click="openGrid(`g${rowIndex}`, index)"
+          >
+            <span class="tv-lib-poster">
+              <img v-if="card.poster" :src="card.poster" alt="" loading="lazy" />
+              <span v-else class="tv-lib-fallback">{{ card.title }}</span>
+            </span>
+            <span class="tv-lib-name">{{ card.title }}</span>
+            <span class="tv-lib-meta">
+              <span v-if="card.year">{{ card.year }}</span>
+              <span v-if="card.rating"><span class="tv-lib-star" aria-hidden="true">★</span> {{ card.rating.toFixed(1) }}</span>
+            </span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <p v-if="notice" class="tv-notice" role="status" aria-live="polite" data-testid="tv-notice">{{ notice }}</p>
+  </div>
+</template>
+
+<style scoped>
+.tv-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  overflow-x: hidden;
+  overflow-y: auto;
+  background: #07080b;
+  color: #f5f5f7;
+  scrollbar-width: none;
+}
+
+.tv-layer::-webkit-scrollbar { display: none; }
+
+.tv-content { margin-left: 96px; padding: 4vh 4vw 8vh; }
+
+.tv-lib-title { margin: 0 0 2vh; font-size: clamp(30px, 2.4vw, 64px); font-weight: 800; }
+
+.tv-lib-bar { display: flex; gap: 1vw; margin-bottom: 2vh; }
+
+.tv-lib-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6em;
+  padding: 1vh 1.6vw;
+  border: 3px solid rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #f5f5f7;
+  font: inherit;
+  font-size: clamp(16px, 1.15vw, 28px);
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.tv-lib-chip.is-on { background: #ffc21a; border-color: #ffc21a; color: #1a1405; }
+.tv-lib-chip em { font-style: normal; font-size: 0.85em; opacity: 0.8; }
+
+.tv-status { padding: 3vh 0; color: #9ca3af; font-size: clamp(18px, 1.3vw, 32px); }
+
+.tv-lib-empty { padding: 4vh 0; }
+.tv-lib-empty h2 { margin: 0 0 1vh; font-size: clamp(24px, 1.8vw, 48px); }
+.tv-lib-empty p { margin: 0 0 2vh; color: #9ca3af; font-size: clamp(16px, 1.15vw, 28px); }
+
+.tv-lib-grid { display: flex; flex-direction: column; gap: 3vh; padding-top: 1vh; }
+.tv-lib-row { display: grid; grid-template-columns: repeat(6, 1fr); gap: 1.4vw; }
+
+.tv-lib-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6vh;
+  padding: 0;
+  border: 3px solid transparent;
+  border-radius: 14px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+}
+
+.tv-lib-poster { position: relative; display: block; aspect-ratio: 2 / 3; overflow: hidden; border-radius: 11px; background: #16181e; }
+.tv-lib-poster img { width: 100%; height: 100%; object-fit: cover; }
+.tv-lib-fallback { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 12px; color: #9ca3af; font-weight: 700; text-align: center; }
+.tv-lib-name { padding: 0 6px; font-size: clamp(15px, 0.95vw, 26px); font-weight: 700; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.tv-lib-meta { display: flex; gap: 0.8em; padding: 0 6px 6px; color: #9ca3af; font-size: clamp(13px, 0.85vw, 22px); }
+.tv-lib-star { color: #f4d45e; }
+
+.tv-notice {
+  position: fixed;
+  z-index: 30;
+  left: 50%;
+  bottom: 6vh;
+  transform: translateX(-50%);
+  margin: 0;
+  padding: 18px 28px;
+  border: 2px solid #00d2ff;
+  border-radius: 14px;
+  background: rgba(13, 14, 18, 0.96);
+  font-size: clamp(18px, 1.2vw, 30px);
+  font-weight: 700;
+}
+</style>

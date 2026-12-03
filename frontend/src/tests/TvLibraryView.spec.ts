@@ -1,0 +1,118 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
+import { createRouter, createMemoryHistory, type Router } from 'vue-router'
+import { nextTick } from 'vue'
+
+const h = vi.hoisted(() => ({ list: vi.fn(), authed: { value: true } }))
+
+vi.mock('@/api/library', () => ({ libraryApi: { list: h.list, membership: vi.fn(), set: vi.fn() } }))
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ isAuthenticated: { get value() { return h.authed.value } } }) }))
+
+import TvLibraryView from '@/views/tv/TvLibraryView.vue'
+import { ApiError } from '@/api/client'
+
+const item = (id: number, kind: 'movie' | 'tv', title: string) => ({ tmdb_id: id, kind, title, original_title: '', year: 2024, overview: '', poster: null, backdrop: null, rating: 7.4 })
+const page = (items: unknown[], counts = { movie: 2, tv: 1 }) => ({ items, page: 1, total: items.length, total_pages: 1, counts })
+
+function press(key: string) {
+  window.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+}
+
+let router: Router
+let wrapper: VueWrapper | undefined
+
+async function mountAt(path = '/tv/library') {
+  await router.push(path)
+  wrapper = mount(TvLibraryView, { global: { plugins: [router] }, attachTo: document.body })
+  await flushPromises()
+  await nextTick()
+}
+
+const focused = () => (wrapper as VueWrapper).findAll('.tv-focused').map(el => el.attributes('data-tv-key'))
+
+describe('TvLibraryView.vue (/tv/library)', () => {
+  beforeEach(async () => {
+    sessionStorage.clear()
+    Element.prototype.scrollIntoView = vi.fn()
+    h.authed.value = true
+    h.list.mockReset().mockResolvedValue(page([item(1, 'movie', 'Фильм 1'), item(2, 'movie', 'Фильм 2'), item(3, 'tv', 'Сериал 1')]))
+    router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/tv/library', component: TvLibraryView }, { path: '/:any(.*)*', component: { render: () => null } }] })
+  })
+
+  afterEach(() => { wrapper?.unmount(); wrapper = undefined })
+
+  it('loads the list with the default sort and shows real counts on the filters', async () => {
+    await mountAt()
+    expect(h.list).toHaveBeenCalledWith(1, undefined, 'added')
+    expect(wrapper!.findAll('[data-testid="tv-lib-kind"]').map(el => el.text())).toEqual(['Все3', 'Фильмы2', 'Сериалы1'])
+    expect(wrapper!.findAll('.tv-lib-card')).toHaveLength(3)
+    expect(wrapper!.findAll('[data-testid="tv-lib-sort"]').map(el => el.text())).toEqual(['Сначала новые', 'По рейтингу', 'По названию'])
+  })
+
+  it('the type filter and the sort are applied by the server and kept in the URL', async () => {
+    await mountAt()
+    await wrapper!.findAll('[data-testid="tv-lib-kind"]')[2].trigger('click'); await flushPromises()
+    expect(h.list).toHaveBeenLastCalledWith(1, 'tv', 'added')
+    expect(router.currentRoute.value.query).toEqual({ kind: 'tv' })
+    await wrapper!.findAll('[data-testid="tv-lib-sort"]')[1].trigger('click'); await flushPromises()
+    expect(h.list).toHaveBeenLastCalledWith(1, 'tv', 'rating')
+    expect(router.currentRoute.value.query).toEqual({ kind: 'tv', sort: 'rating' })
+    await wrapper!.findAll('[data-testid="tv-lib-sort"]')[2].trigger('click'); await flushPromises()
+    expect(h.list).toHaveBeenLastCalledWith(1, 'tv', 'title')
+    await wrapper!.findAll('[data-testid="tv-lib-kind"]')[0].trigger('click'); await flushPromises()
+    expect(h.list).toHaveBeenLastCalledWith(1, undefined, 'title')
+  })
+
+  it('drives the filters and the sort from the remote, then opens the title card with Enter', async () => {
+    await mountAt()
+    expect(focused()).toEqual(['kinds:0'])
+    press('ArrowRight'); press('Enter'); await flushPromises()
+    expect(h.list).toHaveBeenLastCalledWith(1, 'movie', 'added')
+    press('ArrowDown'); press('ArrowRight'); press('Enter'); await flushPromises()
+    expect(h.list).toHaveBeenLastCalledWith(1, 'movie', 'rating')
+    press('ArrowDown'); await nextTick()
+    expect(focused()[0]).toMatch(/^g0:/)
+    press('Enter'); await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/tv/details')
+    expect(router.currentRoute.value.query.src).toBe('torrent')
+  })
+
+  it('an empty Kinoteka names the type and offers the catalogue', async () => {
+    h.list.mockResolvedValue(page([], { movie: 3, tv: 0 }))
+    await mountAt('/tv/library?kind=tv')
+    expect(h.list).toHaveBeenCalledWith(1, 'tv', 'added')
+    expect(wrapper!.get('[data-testid="tv-lib-empty"]').text()).toContain('Сериалов в Кинотеке пока нет')
+    await wrapper!.get('[data-testid="tv-lib-action"]').trigger('click'); await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/tv/movies')
+  })
+
+  it('a guest sees the sign-in screen without any request', async () => {
+    h.authed.value = false
+    await mountAt()
+    expect(h.list).not.toHaveBeenCalled()
+    expect(wrapper!.get('[data-testid="tv-lib-guest"]').text()).toContain('Войдите')
+    await wrapper!.get('[data-testid="tv-lib-action"]').trigger('click'); await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/tv/auth')
+  })
+
+  it('a 401 from the server is the guest screen, any other failure offers a retry', async () => {
+    h.list.mockRejectedValueOnce(new ApiError(401, 'no'))
+    await mountAt()
+    expect(wrapper!.find('[data-testid="tv-lib-guest"]').exists()).toBe(true)
+    wrapper!.unmount()
+    h.list.mockRejectedValueOnce(new Error('down')).mockResolvedValueOnce(page([item(1, 'movie', 'Фильм 1')]))
+    await mountAt()
+    expect(wrapper!.find('[data-testid="tv-lib-error"]').exists()).toBe(true)
+    await wrapper!.get('[data-testid="tv-lib-action"]').trigger('click'); await flushPromises()
+    expect(wrapper!.findAll('.tv-lib-card')).toHaveLength(1)
+  })
+
+  it('reloads on every open, so a bookmark removed on the title card is gone on return', async () => {
+    await mountAt()
+    wrapper!.unmount()
+    h.list.mockResolvedValue(page([item(1, 'movie', 'Фильм 1')], { movie: 1, tv: 0 }))
+    await mountAt()
+    expect(h.list).toHaveBeenCalledTimes(2)
+    expect(wrapper!.findAll('.tv-lib-card')).toHaveLength(1)
+  })
+})
