@@ -86,7 +86,7 @@ const actions = computed<DetailsAction[]>(() => [
   ...(libraryRef.value
     ? [{ id: 'bookmark' as const, label: saved.value ? 'В Кинотеке' : 'В закладки / Кинотеку', icon: (saved.value ? 'check' : 'bookmark') as TvIconName }]
     : []),
-  ...(isTorrent.value ? [{ id: 'rebuild' as const, label: '🔄', title: 'Пересобрать источник' }] : []),
+  ...(isTorrent.value ? [{ id: 'rebuild' as const, label: 'Пересобрать', icon: 'refresh' as TvIconName, title: 'Пересобрать источник' }] : []),
 ])
 
 function qualityRank(source: TorrentSource): number {
@@ -761,7 +761,7 @@ defineExpose({ load, play })
               :key="action.id"
               type="button"
               class="tv-details-btn"
-              :class="{ primary: action.id === 'watch', 'icon-only': !action.icon, busy: action.id === 'rebuild' && preparing, 'tv-focused': nav.isFocused('actions', index) }"
+              :class="{ primary: action.id === 'watch', 'icon-only': action.id === 'rebuild', busy: action.id === 'rebuild' && preparing, 'tv-focused': nav.isFocused('actions', index) }"
               :title="action.title"
               :aria-label="action.title ?? action.label"
               :data-tv-key="`actions:${index}`"
@@ -769,7 +769,7 @@ defineExpose({ load, play })
               @click="onSelect({ area: 'content', rowId: 'actions', index })"
             >
               <TvIcon v-if="action.icon" class="tv-details-btn-icon" :name="action.icon" size="1.2em" />
-              <span>{{ action.label }}</span>
+              <span :class="{ 'tv-sr-only': action.id === 'rebuild' }">{{ action.label }}</span>
             </button>
           </div>
           <div v-if="isTorrent" class="tv-details-panel" data-testid="tv-details-panel">
@@ -808,7 +808,7 @@ defineExpose({ load, play })
                   :data-tv-key="`language:${languageChips.length}`"
                   data-testid="tv-details-audio"
                   @click="onSelect({ area: 'content', rowId: 'language', index: languageChips.length })"
-                >🔊 Аудио</button>
+                ><TvIcon name="audio" size="1.1em" /> <span>Аудио</span></button>
               </div>
             </template>
           </div>
@@ -817,7 +817,7 @@ defineExpose({ load, play })
             <!-- Same panel as the torrent card; a catalogue file has one soundtrack, so the button stays empty (nothing invented). -->
             <div class="tv-details-pillrow">
               <span class="tv-details-pill-label">ЗВУК</span>
-              <button type="button" class="tv-details-pill off-static" disabled aria-disabled="true" tabindex="-1" data-testid="tv-details-catalog-audio">🔊 Аудио</button>
+              <button type="button" class="tv-details-pill off-static" disabled aria-disabled="true" tabindex="-1" data-testid="tv-details-catalog-audio"><TvIcon name="audio" size="1.1em" /> <span>Аудио</span></button>
             </div>
           </div>
         </div>
@@ -980,6 +980,8 @@ defineExpose({ load, play })
 .tv-details-pill.off { opacity: 0.4; text-decoration: line-through; }
 .tv-details-pill.off-static { opacity: 0.4; cursor: default; }
 .tv-details-btn.icon-only { padding: 1.4vh 1.4vw; }
+.tv-sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.tv-details-pill { display: inline-flex; align-items: center; gap: 0.4em; }
 .tv-details-btn.busy { opacity: 0.7; }
 
 /* Episodes: grey = watched, yellow = new, framed + ▶ = where to continue. */

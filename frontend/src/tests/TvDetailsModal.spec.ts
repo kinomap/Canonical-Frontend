@@ -23,6 +23,7 @@ vi.mock('@/api/torrents', async (importOriginal) => {
 vi.mock('@/api/library', () => ({ libraryApi: { membership: api.membership, set: api.set } }))
 
 import TvDetailsModal from '@/views/tv/TvDetailsModal.vue'
+import { containsEmoji } from '@/views/tv/tvIcons'
 
 const source = (id: string, quality: string, seeders: number, extra: Record<string, unknown> = {}) => ({
   source_id: id, title: `Release ${quality}`, quality, source_type: 'WEB-DL', languages: ['ru'], seeders, size_bytes: 8 * 1024 ** 3,
@@ -110,7 +111,7 @@ describe('TvDetailsModal.vue', () => {
     expect(wrapper!.find('[data-testid="tv-details-panel"]').exists()).toBe(false)
     // the unified panel keeps the «🔊 Аудио» button, empty and inactive (no invented tracks)
     const audio = wrapper!.get('[data-testid="tv-details-catalog-audio"]')
-    expect(audio.text()).toBe('🔊 Аудио')
+    expect(audio.text()).toBe('Аудио')
     expect(audio.attributes('disabled')).toBeDefined()
     press('ArrowDown'); await nextTick()
     expect(focused()).toEqual(['actions:0'])
@@ -168,7 +169,7 @@ describe('TvDetailsModal.vue', () => {
     const chips = (id: string) => wrapper!.findAll(`[data-testid="tv-details-${id}"] .tv-details-pill`).map(el => el.text())
     expect(chips('quality')).toEqual(['2160p WEB-DL', '1080p WEB-DL', '720p WEB-DL', '480p'])
     expect(wrapper!.get('[data-testid="tv-details-q-1"]').classes()).toContain('off')
-    expect(chips('language')).toEqual(['RU', 'UA', 'EN', '🔊 Аудио'])
+    expect(chips('language')).toEqual(['RU', 'UA', 'EN', 'Аудио'])
     expect(wrapper!.get('[data-testid="tv-details-l-uk"]').classes()).toContain('off')
     expect(wrapper!.get('[data-testid="tv-details-selected"]').text()).toBe('✓ Выбрано: 4K HDR WEB-DL · ▲ 40 сидов · 8.0 ГБ')
     expect(wrapper!.get('[data-testid="tv-details-ready"]').text()).toBe('Готово: старт 4266 мс')
@@ -334,7 +335,10 @@ describe('TvDetailsModal.vue', () => {
       api.sources.mockResolvedValue(view('ready'))
       api.rebuild.mockResolvedValue({ ...view('ready'), rebuilding: true, rebuild: 'rebuilding' })
       await mountDetails({ src: 'torrent', kind: 'movie', id: '550' })
-      expect(wrapper!.get('[data-testid="tv-details-rebuild"]').text()).toBe('🔄')
+      const rebuildBtn = wrapper!.get('[data-testid="tv-details-rebuild"]')
+      expect(rebuildBtn.attributes('aria-label')).toBe('Пересобрать источник')
+      expect(rebuildBtn.find('svg[data-icon="refresh"]').exists()).toBe(true)
+      expect(containsEmoji(wrapper!.text())).toBe(false)
       press('ArrowRight'); press('ArrowRight'); await nextTick()
       expect(focused()).toEqual(['actions:2'])
       press('Enter'); await flushPromises()
@@ -359,10 +363,17 @@ describe('TvDetailsModal.vue', () => {
     }
   })
 
+  it('the audio button uses a vector icon, never an emoji', async () => {
+    await mountDetails({ src: 'torrent', kind: 'movie', id: '550' })
+    const audio = wrapper!.get('[data-testid="tv-details-audio"]')
+    expect(audio.find('svg[data-icon="audio"]').exists()).toBe(true)
+    expect(containsEmoji(wrapper!.text())).toBe(false)
+  })
+
   it('releases without a named language add a UND pill', async () => {
     api.sources.mockResolvedValue({ allowed: true, selected_source_id: null, episodes: [], sources: [source('u', '1080p', 50, { languages: [] }), source('r', '720p', 10)] })
     await mountDetails({ src: 'torrent', kind: 'movie', id: '550' })
-    expect(wrapper!.findAll('[data-testid="tv-details-language"] .tv-details-pill').map(el => el.text())).toEqual(['RU', 'UA', 'EN', 'UND', '🔊 Аудио'])
+    expect(wrapper!.findAll('[data-testid="tv-details-language"] .tv-details-pill').map(el => el.text())).toEqual(['RU', 'UA', 'EN', 'UND', 'Аудио'])
     expect(wrapper!.get('[data-testid="tv-details-l-und"]').classes()).toContain('active')
   })
 
