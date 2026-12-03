@@ -6,7 +6,7 @@
 import type { LocationQuery } from 'vue-router'
 
 export type TvPlayTarget =
-  | { src: 'torrent'; kind: 'movie' | 'tv'; id: string; season?: number; episode?: number; sourceId?: string }
+  | { src: 'torrent'; kind: 'movie' | 'tv'; id: string; season?: number; episode?: number; sourceId?: string; audioLang?: string; audioTrack?: number }
   | { src: 'catalog'; kind: 'movie' | 'series'; id: string; episodeId?: string }
 
 function text(value: unknown): string {
@@ -19,12 +19,19 @@ function positive(value: unknown): number | undefined {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined
 }
 
+function nonNegative(value: unknown): number | undefined {
+  const parsed = Number(text(value))
+  return text(value) !== '' && Number.isInteger(parsed) && parsed >= 0 && parsed < 64 ? parsed : undefined
+}
+
 export function tvPlayerQuery(target: TvPlayTarget): Record<string, string> {
   const query: Record<string, string> = { src: target.src, kind: target.kind, id: target.id }
   if (target.src === 'torrent') {
     if (target.season) query.season = String(target.season)
     if (target.episode) query.episode = String(target.episode)
     if (target.sourceId) query.source = target.sourceId
+    if (target.audioLang) query.audio_lang = target.audioLang
+    if (target.audioTrack !== undefined) query.audio_track = String(target.audioTrack)
   } else if (target.episodeId) {
     query.ep = target.episodeId
   }
@@ -52,7 +59,14 @@ export function parseTvPlayTarget(query: LocationQuery): TvPlayTarget | null {
   if (src === 'torrent' && (kind === 'movie' || kind === 'tv')) {
     if (!/^\d+$/.test(id)) return null
     const sourceId = text(query.source)
-    return { src, kind, id, season: positive(query.season), episode: positive(query.episode), ...(sourceId && SOURCE_ID.test(sourceId) ? { sourceId } : {}) }
+    const audioLang = text(query.audio_lang)
+    const audioTrack = nonNegative(query.audio_track)
+    return {
+      src, kind, id, season: positive(query.season), episode: positive(query.episode),
+      ...(sourceId && SOURCE_ID.test(sourceId) ? { sourceId } : {}),
+      ...(/^[a-z]{2,3}$/i.test(audioLang) ? { audioLang: audioLang.toLowerCase() } : {}),
+      ...(audioTrack !== undefined ? { audioTrack } : {}),
+    }
   }
   if (src === 'catalog' && (kind === 'movie' || kind === 'series')) {
     const episodeId = text(query.ep)

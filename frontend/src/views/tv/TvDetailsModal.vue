@@ -7,19 +7,24 @@
  * Data: apiClient.getMovie / getSeriesDetail, torrentsApi.detail, torrentPlaybackApi.sources, libraryApi.
  * «Трейлер» is not shown: no API returns a trailer.
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { apiClient } from '@/api/client'
-import { torrentPlaybackApi, torrentsApi, type TorrentSource, type TorrentSourcesView, type TorrentItem } from '@/api/torrents'
+import { torrentPlaybackApi, torrentsApi, type ContainerAudioTrack, type TorrentRebuildOutcome, type TorrentSource, type TorrentSourcesView, type TorrentItem } from '@/api/torrents'
+import { PREP_POLL_MS, PREP_PROGRESS, stageLabel, stageOf, type PrepStatusItem } from '@/api/preparation'
+import { plural } from '@/utils/ruFormat'
 import { libraryApi } from '@/api/library'
 import { posterUrl } from '@/utils/poster'
-import { useTvNavigation, type TvRow, type TvSelectTarget } from '@/composables/useTvNavigation'
+import { resolveTvKey, useTvNavigation, type TvRow, type TvSelectTarget } from '@/composables/useTvNavigation'
 import { parseTvPlayTarget, tvPlayerLocation, type TvPlayTarget } from './tvPlayback'
+import { setLibraryKeySaved } from './tvLibraryFlags'
+import { episodeProgressKey, readEpisodeProgress, seriesProgressKey, type EpisodeProgress } from './tvEpisodeProgress'
 import TvIcon from './TvIcon.vue'
 import type { TvIconName } from './tvIcons'
 
 interface DetailsEpisode { key: string; season: number; number: number; title: string; episodeId?: string; sizeBytes?: number }
-interface DetailsAction { id: 'watch' | 'bookmark'; label: string; icon: TvIconName }
+interface DetailsAction { id: 'watch' | 'bookmark' | 'rebuild'; label: string; icon?: TvIconName; title?: string }
+interface AudioOption { id: string; label: string; meta: string; active: boolean; sourceId?: string; track?: ContainerAudioTrack }
 
 const route = useRoute()
 const router = useRouter()
@@ -47,6 +52,18 @@ const saved = ref<boolean | null>(null)
 // Telegram catalogue: one file per title, so the card shows what is really there (no quality / language choice).
 const catalogQuality = ref('')
 const catalogSize = ref(0)
+// TMDB id of a catalogue title (the server returns it since PR #44): it unlocks the Kinoteka bookmark.
+const catalogTmdbId = ref<number | null>(null)
+// Torrent preparation (the «Смотреть» auto-prepare): live status, polling, the viewer's audio pick.
+const sourcesKnown = ref(false)
+const viewInLibrary = ref<boolean | null>(null)
+const prep = ref<PrepStatusItem | null>(null)
+const preparing = ref(false)
+const audioOpen = ref(false)
+const audioIndex = ref(0)
+const audioTrack = ref<number | null>(null)
+const audioLang = ref<string | null>(null)
+const progress = ref<EpisodeProgress>({ watched: new Set(), last: null })
 
 const isTorrent = computed(() => target.value?.src === 'torrent')
 const isSeries = computed(() => target.value?.kind === 'tv' || target.value?.kind === 'series')
@@ -56,11 +73,20 @@ const seasons = computed(() => [...new Set(episodes.value.map(item => item.seaso
 const activeSeason = computed(() => seasons.value[seasonIndex.value] ?? seasons.value[0] ?? null)
 const seasonEpisodes = computed(() => episodes.value.filter(item => item.season === activeSeason.value))
 
+/** The Kinoteka record of this title: torrents always have it, catalogue titles when the server gave a TMDB id. */
+const libraryRef = computed<{ kind: 'movie' | 'tv'; id: number } | null>(() => {
+  const current = target.value
+  if (!current) return null
+  if (current.src === 'torrent') return { kind: current.kind, id: Number(current.id) }
+  return catalogTmdbId.value ? { kind: current.kind === 'movie' ? 'movie' : 'tv', id: catalogTmdbId.value } : null
+})
+
 const actions = computed<DetailsAction[]>(() => [
   { id: 'watch', label: isSeries.value ? 'Смотреть' : 'Смотреть фильм', icon: 'play' },
-  ...(isTorrent.value
+  ...(libraryRef.value
     ? [{ id: 'bookmark' as const, label: saved.value ? 'В Кинотеке' : 'В закладки / Кинотеку', icon: (saved.value ? 'check' : 'bookmark') as TvIconName }]
     : []),
+  ...(isTorrent.value ? [{ id: 'rebuild' as const, label: '🔄', title: 'Пересобрать источник' }] : []),
 ])
 
 function qualityRank(source: TorrentSource): number {
@@ -77,9 +103,24 @@ function sortSources(list: TorrentSource[]): TorrentSource[] {
 
 const focusedEpisode = ref<DetailsEpisode | null>(null)
 
+// ── Series progress: grey = watched, yellow = new, highlighted = where the viewer stopped (localStorage) ──
+const pk = (episode: DetailsEpisode) => episodeProgressKey(episode.season, episode.number)
+const isWatched = (episode: DetailsEpisode) => progress.value.watched.has(pk(episode))
+const continueEpisode = computed<DetailsEpisode | null>(() => {
+  if (!isSeries.value) return null
+  const last = progress.value.last
+  if (!last) return null
+  const list = episodes.value
+  const at = list.findIndex(item => pk(item) === last)
+  if (at < 0) return null
+  // A finished episode hands the highlight to the next one.
+  return progress.value.watched.has(last) && list[at + 1] ? list[at + 1] : list[at]
+})
+const isCurrent = (episode: DetailsEpisode) => !!continueEpisode.value && pk(continueEpisode.value) === pk(episode)
+
 /** Sources that hold the chosen episode (all of them for a film). */
 const visibleSources = computed(() => {
-  const episode = focusedEpisode.value ?? seasonEpisodes.value[0] ?? null
+  const episode = focusedEpisode.value ?? continueEpisode.value ?? seasonEpisodes.value[0] ?? null
   const list = target.value?.kind === 'tv' && episode
     ? sources.value.filter(source => !source.episodes?.length || source.episodes.some(item => item.season === episode.season && item.episode === episode.number))
     : sources.value
@@ -89,7 +130,11 @@ const visibleSources = computed(() => {
 // ── The site's watch panel (TorrentWatchPanel): quality chips, language chips, «Аудио», the chosen release line ──
 interface Chip { id: string; label: string; available: boolean; active: boolean }
 const QUALITY_BY_RANK: Record<number, string> = { 4: '2160p', 3: '1080p', 2: '720p', 1: '480p' }
-const LANGUAGES: { code: 'ru' | 'uk' | 'en'; label: string }[] = [{ code: 'ru', label: 'RU' }, { code: 'uk', label: 'UA' }, { code: 'en', label: 'EN' }]
+type LanguageCode = 'ru' | 'uk' | 'en' | 'und'
+const LANGUAGES: { code: LanguageCode; label: string }[] = [{ code: 'ru', label: 'RU' }, { code: 'uk', label: 'UA' }, { code: 'en', label: 'EN' }]
+const UND_LANGUAGE: { code: LanguageCode; label: string } = { code: 'und', label: 'UND' }
+/** «und» stands for a release whose audio language is not named. */
+const speaks = (source: TorrentSource, code: string) => (code === 'und' ? !source.languages?.length : !!source.languages?.includes(code as never))
 
 const selectedSource = computed(() => visibleSources.value.find(source => source.source_id === selectedSourceId.value) ?? null)
 const selectedRank = computed(() => (selectedSource.value ? qualityRank(selectedSource.value) : 0))
@@ -105,17 +150,17 @@ const qualityChips = computed<Chip[]>(() => [4, 3, 2, 1].map((rank) => {
   return { id: `q:${rank}`, label: pool.length && kind ? `${QUALITY_BY_RANK[rank]} ${kind}` : QUALITY_BY_RANK[rank], available: pool.length > 0, active: rank === selectedRank.value }
 }))
 
-const languageChips = computed<Chip[]>(() => LANGUAGES.map(language => ({
+const languageChips = computed<Chip[]>(() => [...LANGUAGES, ...(visibleSources.value.some(source => speaks(source, 'und')) ? [UND_LANGUAGE] : [])].map(language => ({
   id: `l:${language.code}`,
   label: language.label,
-  available: visibleSources.value.some(source => source.languages?.includes(language.code)),
-  active: !!selectedSource.value?.languages?.includes(language.code),
+  available: visibleSources.value.some(source => speaks(source, language.code)),
+  active: !!selectedSource.value && speaks(selectedSource.value, language.code),
 })))
 
 /** The best release for a quality / language wish: ready first, then seeders; a missing wish is relaxed (language first). */
 function pickSource(rank: number | null, language: string | null): TorrentSource | null {
   const fits = (source: TorrentSource, wantRank: number | null, wantLanguage: string | null) =>
-    (!wantRank || qualityRank(source) === wantRank) && (!wantLanguage || !!source.languages?.includes(language as never))
+    (!wantRank || qualityRank(source) === wantRank) && (!wantLanguage || speaks(source, wantLanguage))
   const best = (list: TorrentSource[]) => [...list].sort((a, b) => Number(b.state === 'ready') - Number(a.state === 'ready') || (b.seeders ?? 0) - (a.seeders ?? 0))[0] ?? null
   return best(visibleSources.value.filter(source => fits(source, rank, language)))
     ?? best(visibleSources.value.filter(source => fits(source, null, language)))
@@ -124,17 +169,94 @@ function pickSource(rank: number | null, language: string | null): TorrentSource
 
 function choose(source: TorrentSource | null, notice?: string) {
   if (!source?.source_id) return
+  if (selectedSourceId.value !== source.source_id) { audioTrack.value = null; audioLang.value = null }
   selectedSourceId.value = source.source_id
   showNotice(notice ?? `Выбрано: ${qualityLabel(source)}`)
 }
 
-/** «Аудио» walks through the other releases of the chosen quality, one voice-over at a time. */
-function cycleAudio() {
-  const pool = withRank(selectedRank.value)
-  if (pool.length < 2) { showNotice('Других звуковых дорожек нет'); return }
-  const at = pool.findIndex(source => source.source_id === selectedSourceId.value)
-  const next = pool[(at + 1) % pool.length]
-  choose(next, `Озвучка: ${voicesLabel(next) || 'оригинал'}`)
+// ── «Выбор аудиодорожки»: the tracks of the chosen release plus the other voice-overs of the same quality ──
+const LANGUAGE_NAMES: Record<string, string> = { ru: 'Русский', uk: 'Украинский', en: 'Английский', und: 'Язык не указан' }
+
+function trackName(track: ContainerAudioTrack): string {
+  return track.title || LANGUAGE_NAMES[track.language] || `Аудио ${track.index}`
+}
+
+function channelsLabel(channels?: number | null): string {
+  if (!channels) return ''
+  return channels === 6 ? '5.1' : channels === 8 ? '7.1' : channels === 2 ? '2.0' : channels === 1 ? '1.0' : `${channels} кан.`
+}
+
+const audioOptions = computed<AudioOption[]>(() => {
+  const current = selectedSource.value
+  if (!current) return []
+  const list: AudioOption[] = []
+  const tracks = current.audio_tracks ?? []
+  if (tracks.length) {
+    tracks.forEach((track, position) => list.push({
+      id: `t:${track.index}`,
+      label: trackName(track),
+      meta: [(LANGUAGES.find(item => item.code === track.language)?.label ?? track.language.toUpperCase()), track.codec?.toUpperCase(), channelsLabel(track.channels)].filter(Boolean).join(' · '),
+      active: audioTrack.value === null ? position === 0 : audioTrack.value === track.index,
+      track,
+    }))
+  } else {
+    list.push({ id: `s:${current.source_id}`, label: voicesLabel(current) || 'Оригинал', meta: [`▲ ${current.seeders ?? 0} ${plural(current.seeders ?? 0, 'сид', 'сида', 'сидов')}`, sizeLabel(current.size_bytes)].filter(Boolean).join(' · '), active: true, sourceId: current.source_id ?? undefined })
+  }
+  for (const other of withRank(selectedRank.value)) {
+    if (other.source_id === current.source_id) continue
+    list.push({
+      id: `s:${other.source_id}`,
+      label: voicesLabel(other) || 'Оригинал',
+      meta: [(other.languages ?? []).map(code => LANGUAGES.find(item => item.code === code)?.label ?? code).join(' '), `▲ ${other.seeders ?? 0} ${plural(other.seeders ?? 0, 'сид', 'сида', 'сидов')}`, sizeLabel(other.size_bytes)].filter(Boolean).join(' · '),
+      active: false,
+      sourceId: other.source_id ?? undefined,
+    })
+  }
+  return list
+})
+
+function openAudio() {
+  if (!audioOptions.value.length) { showNotice('Других звуковых дорожек нет'); return }
+  audioIndex.value = Math.max(0, audioOptions.value.findIndex(option => option.active))
+  audioOpen.value = true
+  void scrollAudioIntoView()
+}
+
+function closeAudio() {
+  audioOpen.value = false
+  void nav.syncDom()
+}
+
+function pickAudio(index: number) {
+  const option = audioOptions.value[index]
+  if (!option) return
+  if (option.track) {
+    audioTrack.value = option.track.index
+    audioLang.value = option.track.language === 'ru' || option.track.language === 'uk' || option.track.language === 'en' ? option.track.language : null
+    showNotice(`Озвучка: ${option.label}`)
+  } else if (option.sourceId && option.sourceId !== selectedSourceId.value) {
+    const next = sources.value.find(source => source.source_id === option.sourceId)
+    choose(next ?? null, `Озвучка: ${option.label}`)
+  }
+  closeAudio()
+}
+
+async function scrollAudioIntoView() {
+  await nextTick()
+  root.value?.querySelector<HTMLElement>('.tv-audio-option.is-focus')?.scrollIntoView?.({ block: 'nearest' })
+}
+
+function onAudioKey(event: KeyboardEvent) {
+  const action = resolveTvKey(event)
+  if (!action) return
+  event.preventDefault()
+  event.stopPropagation()
+  const last = audioOptions.value.length - 1
+  if (action === 'up') audioIndex.value = Math.max(0, audioIndex.value - 1)
+  else if (action === 'down') audioIndex.value = Math.min(last, audioIndex.value + 1)
+  else if (action === 'select') pickAudio(audioIndex.value)
+  else if (action === 'back') closeAudio()
+  if (action === 'up' || action === 'down') void scrollAudioIntoView()
 }
 
 const selectedLine = computed(() => {
@@ -142,7 +264,14 @@ const selectedLine = computed(() => {
   if (!source) return ''
   const kind = source.source_type ? ` ${source.source_type}` : ''
   const size = sizeLabel(source.size_bytes)
-  return `✓ Выбрано: ${qualityLabel(source)}${kind} · ▲ ${source.seeders ?? 0} сид${size ? ` · ${size}` : ''}`
+  const seeds = source.seeders ?? 0
+  return `✓ Выбрано: ${qualityLabel(source)}${kind} · ▲ ${seeds} ${plural(seeds, 'сид', 'сида', 'сидов')}${size ? ` · ${size}` : ''}`
+})
+
+/** Green while the swarm is healthy, amber under 5 seeders or when the release is degraded. */
+const seedsLow = computed(() => {
+  const source = selectedSource.value
+  return !!source && ((source.seeders ?? 0) < 5 || source.health === 'degraded' || source.health === 'dead')
 })
 
 const readyLine = computed(() => {
@@ -153,6 +282,15 @@ const readyLine = computed(() => {
   if (source.state === 'loading') return `Готовится: ${Math.round((source.progress || 0) * (source.progress > 1 ? 1 : 100))}%`
   return 'Источник найден'
 })
+
+/** Under the poster: the live progress of a preparing torrent, otherwise the readiness line. */
+const prepPercent = computed(() => {
+  const item = prep.value
+  if (!item) return 0
+  const value = typeof item.progress === 'number' ? item.progress : (PREP_PROGRESS[item.status] ?? 0)
+  return Math.max(0, Math.min(100, Math.round(value > 0 && value <= 1 ? value * 100 : value)))
+})
+const prepText = computed(() => (prep.value ? stageLabel(prep.value) : '') || 'Подготовка…')
 
 const catalogEpisode = computed(() => (isSeries.value ? (focusedEpisode.value ?? seasonEpisodes.value[0] ?? null) : null))
 const catalogLine = computed(() => {
@@ -209,35 +347,196 @@ const runtimeLabel = computed(() => {
 })
 
 // ── Actions ──
-function play(choice: { episode?: DetailsEpisode } = {}) {
+function fitsEpisode(source: TorrentSource, episode?: DetailsEpisode | null): boolean {
+  return !episode || !source.episodes?.length || source.episodes.some(item => item.season === episode.season && item.episode === episode.number)
+}
+
+/** The release that will play: the chosen one when it holds the episode, otherwise the best ready one. */
+function resolveSource(episode?: DetailsEpisode | null): TorrentSource | null {
+  const fit = sources.value.filter(source => source.source_id && fitsEpisode(source, episode))
+  return fit.find(source => source.source_id === selectedSourceId.value)
+    ?? sortSources(fit.filter(source => source.state === 'ready'))[0]
+    ?? sortSources(fit.filter(source => source.state !== 'failed'))[0]
+    ?? null
+}
+
+function pushPlayer(source: TorrentSource | null, episode?: DetailsEpisode | null) {
   const current = target.value
-  if (!current) return
-  if (current.src === 'catalog') {
-    if (current.kind === 'movie') { void router.push(tvPlayerLocation({ src: 'catalog', kind: 'movie', id: current.id })); return }
-    const episode = choice.episode ?? seasonEpisodes.value[0] ?? episodes.value[0]
-    if (!episode?.episodeId) { showNotice('Серии ещё готовятся. Попробуйте чуть позже.'); return }
-    void router.push(tvPlayerLocation({ src: 'catalog', kind: 'series', id: current.id, episodeId: episode.episodeId }))
-    return
-  }
-  const episode = current.kind === 'tv' ? (choice.episode ?? focusedEpisode.value ?? seasonEpisodes.value[0] ?? episodes.value[0]) : undefined
-  const fits = (source: TorrentSource) => !episode || !source.episodes?.length || source.episodes.some(item => item.season === episode.season && item.episode === episode.number)
-  const chosen = sources.value.find(source => source.source_id === selectedSourceId.value && fits(source))
+  if (!current || current.src !== 'torrent') return
+  const withAudio = !!source?.source_id && source.source_id === selectedSourceId.value
   void router.push(tvPlayerLocation({
     src: 'torrent',
     kind: current.kind,
     id: current.id,
     ...(episode ? { season: episode.season, episode: episode.number } : {}),
-    ...(chosen?.source_id ? { sourceId: chosen.source_id } : {}),
+    ...(source?.source_id ? { sourceId: source.source_id } : {}),
+    ...(withAudio && audioLang.value ? { audioLang: audioLang.value } : {}),
+    ...(withAudio && audioTrack.value !== null ? { audioTrack: audioTrack.value } : {}),
   }))
 }
 
-async function toggleBookmark() {
+function play(choice: { episode?: DetailsEpisode } = {}) {
   const current = target.value
-  if (!current || current.src !== 'torrent') return
+  if (!current) return
+  if (current.src === 'catalog') {
+    // Telegram catalogue: the file is ready, so it starts at once.
+    if (current.kind === 'movie') { void router.push(tvPlayerLocation({ src: 'catalog', kind: 'movie', id: current.id })); return }
+    const episode = choice.episode ?? continueEpisode.value ?? seasonEpisodes.value[0] ?? episodes.value[0]
+    if (!episode?.episodeId) { showNotice('Серии ещё готовятся. Попробуйте чуть позже.'); return }
+    void router.push(tvPlayerLocation({ src: 'catalog', kind: 'series', id: current.id, episodeId: episode.episodeId }))
+    return
+  }
+  if (preparing.value) return
+  const episode = current.kind === 'tv' ? (choice.episode ?? focusedEpisode.value ?? continueEpisode.value ?? seasonEpisodes.value[0] ?? episodes.value[0]) : undefined
+  const chosen = resolveSource(episode)
+  // A release that is not ready yet is prepared first (the site's flow); the player opens by itself when it is.
+  if (sourcesKnown.value && chosen?.state !== 'ready') { void startPrepare(episode); return }
+  pushPlayer(chosen, episode)
+}
+
+// ── Torrent preparation: library → discover / prepare → poll every 2.5 s → the player ──
+let prepGen = 0
+let pollTimer: ReturnType<typeof setTimeout> | undefined
+let prepEpisode: DetailsEpisode | null = null
+let prepAutoplay = true
+let prepRebuild = false
+let prepPolls = 0
+let prepDead = 0
+const PREP_MAX_POLLS = 240
+const prepared = new Set<string>()
+
+/** Strict cancel: closing, leaving, another episode or a new run drop the poll and any late answer. */
+function stopPrep() {
+  prepGen++
+  clearTimeout(pollTimer)
+  pollTimer = undefined
+  preparing.value = false
+  prepRebuild = false
+}
+
+function applySources(view: TorrentSourcesView) {
+  sources.value = view.sources ?? []
+  if (typeof view.in_library === 'boolean') viewInLibrary.value = view.in_library
+  if (!sources.value.some(source => source.source_id === selectedSourceId.value)) {
+    selectedSourceId.value = view.selected_source_id ?? sortSources(sources.value)[0]?.source_id ?? null
+    audioTrack.value = null
+    audioLang.value = null
+  }
+}
+
+async function startPrepare(episode?: DetailsEpisode) {
+  const current = target.value
+  if (!current || current.src !== 'torrent' || preparing.value) return
+  const gen = ++prepGen
+  preparing.value = true
+  prepEpisode = episode ?? null
+  prepAutoplay = true
+  prepRebuild = false
+  prepPolls = 0
+  prepDead = 0
+  prep.value = { status: 'queued', playable: false, progress: PREP_PROGRESS.queued }
+  try {
+    if (viewInLibrary.value === false && saved.value !== true) {
+      const result = await libraryApi.set(current.kind, Number(current.id), true)
+      if (gen !== prepGen) return
+      saved.value = result.saved
+      viewInLibrary.value = result.saved
+      setLibraryKeySaved(`${current.kind}:${current.id}`, result.saved)
+    }
+    const chosen = resolveSource(episode)
+    if (chosen?.source_id) { prepared.add(chosen.source_id); await torrentPlaybackApi.prepareSource(chosen.source_id) }
+    else await torrentPlaybackApi.discover(current.kind, Number(current.id))
+  } catch (error) {
+    if (gen !== prepGen) return
+    stopPrep()
+    showNotice((error as { status?: number } | null)?.status === 401 ? 'Войдите в аккаунт: «Профиль» в меню ТВ.' : 'Не удалось запустить подготовку. Попробуйте ещё раз.')
+    return
+  }
+  void pollPrep(gen)
+}
+
+async function pollPrep(gen: number) {
+  const current = target.value
+  if (gen !== prepGen || !current || current.src !== 'torrent') return
+  try {
+    const view = await torrentPlaybackApi.sources(current.kind, Number(current.id))
+    if (gen !== prepGen) return
+    applySources(view)
+    if (view.status) prep.value = view.status
+    const found = resolveSource(prepEpisode)
+    if (found?.state === 'ready' && !(prepRebuild && view.rebuilding)) { finishPrep(found); return }
+    if (found?.source_id && !prepared.has(found.source_id) && (found.state === 'candidate' || found.state === 'failed')) {
+      prepared.add(found.source_id)
+      await torrentPlaybackApi.prepareSource(found.source_id).catch(() => undefined)
+      if (gen !== prepGen) return
+    }
+    const stage = stageOf(view.status)
+    prepDead = (stage === 'not_found' || stage === 'failed') && !found && !view.rebuilding ? prepDead + 1 : 0
+  } catch { /* a missed poll is retried */ }
+  prepPolls++
+  if (prepDead >= 4 || prepPolls >= PREP_MAX_POLLS) {
+    const label = prep.value ? stageLabel(prep.value) : ''
+    stopPrep()
+    showNotice(label || 'Источники пока не найдены. Попробуйте позже.')
+    return
+  }
+  pollTimer = setTimeout(() => { void pollPrep(gen) }, PREP_POLL_MS)
+}
+
+function finishPrep(source: TorrentSource) {
+  const autoplay = prepAutoplay
+  const episode = prepEpisode
+  if (source.source_id && source.source_id !== selectedSourceId.value) { selectedSourceId.value = source.source_id; audioTrack.value = null; audioLang.value = null }
+  stopPrep()
+  if (autoplay) pushPlayer(source, episode)
+  else showNotice('Подобран новый источник: ' + [qualityLabel(source), source.source_type, voicesLabel(source)].filter(Boolean).join(', '))
+}
+
+const REBUILD_MESSAGES: Record<TorrentRebuildOutcome, string> = {
+  rebuilding: 'Ищем и собираем лучший источник…',
+  cooldown: 'Пересборка уже запущена, подождите несколько секунд',
+  busy: 'Источник уже собирается, подождите немного',
+  no_source: 'Добавьте запись в Кинотеку, чтобы пересобрать источник',
+}
+
+/** «🔄»: the watched release looks dead, so the server buries it and assembles a new one; the card polls until it is ready. */
+async function rebuildSource() {
+  const current = target.value
+  if (!current || current.src !== 'torrent' || preparing.value) return
+  const gen = ++prepGen
+  preparing.value = true
+  prepEpisode = current.kind === 'tv' ? (focusedEpisode.value ?? continueEpisode.value ?? seasonEpisodes.value[0] ?? null) : null
+  prepAutoplay = false
+  prepRebuild = true
+  prepPolls = 0
+  prepDead = 0
+  prep.value = { status: 'searching', playable: false, progress: PREP_PROGRESS.searching, label: REBUILD_MESSAGES.rebuilding }
+  try {
+    const { rebuild: outcome, ...fresh } = await torrentPlaybackApi.rebuild(current.kind, Number(current.id), selectedSourceId.value)
+    if (gen !== prepGen) return
+    applySources(fresh as TorrentSourcesView)
+    if (!fresh.rebuilding) {
+      stopPrep()
+      showNotice(REBUILD_MESSAGES[outcome] ?? REBUILD_MESSAGES.rebuilding)
+      return
+    }
+  } catch (error) {
+    if (gen !== prepGen) return
+    stopPrep()
+    showNotice((error as { status?: number } | null)?.status === 401 ? 'Войдите в аккаунт: «Профиль» в меню ТВ.' : 'Не удалось пересобрать источник. Попробуйте ещё раз.')
+    return
+  }
+  pollTimer = setTimeout(() => { void pollPrep(gen) }, PREP_POLL_MS)
+}
+
+async function toggleBookmark() {
+  const record = libraryRef.value
+  if (!record) return
   const next = !saved.value
   try {
-    const result = await libraryApi.set(current.kind, Number(current.id), next)
+    const result = await libraryApi.set(record.kind, record.id, next)
     saved.value = result.saved
+    setLibraryKeySaved(`${record.kind}:${record.id}`, result.saved)
     showNotice(result.saved ? 'Добавлено в Кинотеку' : 'Убрано из Кинотеки')
   } catch (error) {
     const code = (error as { status?: number } | null)?.status
@@ -251,6 +550,7 @@ function onSelect(selected: TvSelectTarget) {
     const action = actions.value[selected.index]
     if (action?.id === 'watch') play()
     else if (action?.id === 'bookmark') void toggleBookmark()
+    else if (action?.id === 'rebuild') void rebuildSource()
     return
   }
   if (selected.rowId === 'seasons') { seasonIndex.value = selected.index; return }
@@ -258,12 +558,12 @@ function onSelect(selected: TvSelectTarget) {
   if (selected.rowId === 'quality') {
     const chip = qualityChips.value[selected.index]
     if (!chip?.available) { showNotice('Такого качества нет'); return }
-    const language = LANGUAGES.find(item => selectedSource.value?.languages?.includes(item.code))?.code ?? null
+    const language = LANGUAGES.find(item => selectedSource.value && speaks(selectedSource.value, item.code))?.code ?? null
     choose(pickSource(Number(chip.id.slice(2)), language))
     return
   }
   if (selected.rowId === 'language') {
-    if (selected.index >= languageChips.value.length) { cycleAudio(); return }
+    if (selected.index >= languageChips.value.length) { openAudio(); return }
     const chip = languageChips.value[selected.index]
     if (!chip?.available) { showNotice('Озвучка на этом языке не найдена'); return }
     choose(pickSource(selectedRank.value || null, chip.id.slice(2)))
@@ -278,18 +578,27 @@ function leave() {
 }
 
 function onBack(): boolean {
+  if (audioOpen.value) { closeAudio(); return true }
+  if (preparing.value) { stopPrep(); showNotice('Подготовка остановлена'); return true }
   if (nav.currentRow.value && nav.currentRow.value.id !== 'actions') { nav.focusRow('actions', 0); return true }
   leave()
   return true
 }
 
-const nav = useTvNavigation({ rows, root, onSelect, onBack })
+// Keys go to the audio popup while it is open, to the card otherwise (one listener, no leaks through the popup).
+const nav = useTvNavigation({ rows, root, onSelect, onBack, listen: false })
+function onKey(event: KeyboardEvent) {
+  if (audioOpen.value) onAudioKey(event)
+  else nav.onKeydown(event)
+}
 
 /** Moving along the seasons strip switches the episodes carousel; the focused episode filters the sources. */
 watch(() => nav.focusKey.value, (key) => {
   if (!key) return
   if (key.startsWith('seasons:')) seasonIndex.value = Number(key.slice(8))
   if (key.startsWith('episodes:')) focusedEpisode.value = seasonEpisodes.value[Number(key.slice(9))] ?? null
+  // Another season / episode than the one being prepared: cancel the poll.
+  if (preparing.value && !prepRebuild && prepEpisode && (key.startsWith('seasons:') || (focusedEpisode.value && pk(focusedEpisode.value) !== pk(prepEpisode)))) stopPrep()
 })
 
 function focusedIndexOf(rowId: string): number {
@@ -335,6 +644,8 @@ async function load() {
       applyTorrent(detail.value)
       const sourcesView = view.status === 'fulfilled' ? view.value : null
       sources.value = sourcesView?.sources ?? []
+      sourcesKnown.value = !!sourcesView
+      viewInLibrary.value = typeof sourcesView?.in_library === 'boolean' ? sourcesView.in_library : null
       selectedSourceId.value = sourcesView?.selected_source_id ?? sortSources(sources.value)[0]?.source_id ?? null
       if (current.kind === 'tv') episodes.value = torrentEpisodes(sourcesView, detail.value)
       saved.value = membership.status === 'fulfilled' ? membership.value.saved.includes(`${current.kind}:${current.id}`) : null
@@ -351,6 +662,7 @@ async function load() {
       overview.value = movie.overview ?? ''
       catalogQuality.value = movie.quality ?? ''
       catalogSize.value = movie.file_size ?? 0
+      catalogTmdbId.value = movie.tmdb_id ?? null
     } else {
       const series = await apiClient.getSeriesDetail(current.id)
       title.value = series.title
@@ -361,6 +673,7 @@ async function load() {
       rating.value = series.rating && series.rating > 0 ? series.rating : null
       genres.value = (series.genres ?? []).map(g => g.name)
       overview.value = series.overview ?? ''
+      catalogTmdbId.value = series.tmdb_id ?? null
       episodes.value = [...series.seasons]
         .sort((a, b) => a.season_number - b.season_number)
         .flatMap(season => [...season.episodes]
@@ -368,8 +681,25 @@ async function load() {
           .sort((a, b) => a.episode_number - b.episode_number)
           .map(item => ({ key: item.id, season: season.season_number, number: item.episode_number, title: item.title || `Серия ${item.episode_number}`, episodeId: item.id, sizeBytes: item.file_size ?? 0 })))
     }
+    const record = libraryRef.value
+    if (current.src === 'catalog' && record) {
+      try {
+        const membership = await libraryApi.membership([`${record.kind}:${record.id}`])
+        saved.value = membership.saved.includes(`${record.kind}:${record.id}`)
+      } catch { saved.value = null }
+    }
+    if (isSeries.value) progress.value = readEpisodeProgress(seriesProgressKey(current))
     status.value = 'ready'
-    nav.focusRow('actions', 0)
+    const resume = continueEpisode.value
+    if (resume) {
+      const season = seasons.value.indexOf(resume.season)
+      if (season >= 0) seasonIndex.value = season
+      focusedEpisode.value = resume
+      // Open on the episode to continue: its season is shown and the carousel scrolls to it.
+      nav.focusRow('episodes', Math.max(0, seasonEpisodes.value.findIndex(item => pk(item) === pk(resume))))
+    } else {
+      nav.focusRow('actions', 0)
+    }
   } catch {
     status.value = 'error'
   }
@@ -377,10 +707,13 @@ async function load() {
 
 onMounted(() => {
   document.documentElement.classList.add('tv-mode')
+  window.addEventListener('keydown', onKey)
   void load()
 })
 
 onBeforeUnmount(() => {
+  stopPrep()
+  window.removeEventListener('keydown', onKey)
   clearTimeout(noticeTimer)
   document.documentElement.classList.remove('tv-mode')
 })
@@ -401,7 +734,16 @@ defineExpose({ load, play })
 
     <div v-else class="tv-details-body">
       <div class="tv-details-top">
-        <img v-if="poster" class="tv-details-poster" :src="poster" alt="" />
+        <div class="tv-details-poster-col">
+          <img v-if="poster" class="tv-details-poster" :src="poster" alt="" />
+          <!-- Under the poster: live preparation progress (torrents) or the readiness line. -->
+          <div v-if="isTorrent && preparing" class="tv-details-prep" role="progressbar" :aria-valuenow="prepPercent" aria-valuemin="0" aria-valuemax="100" data-testid="tv-details-progress">
+            <div class="tv-details-prep-head"><span data-testid="tv-details-progress-label">{{ prepText }}</span><span data-testid="tv-details-progress-percent">{{ prepPercent }}%</span></div>
+            <div class="tv-details-prep-track" aria-hidden="true"><div class="tv-details-prep-fill" :style="{ width: `${prepPercent}%` }" /></div>
+          </div>
+          <p v-else-if="isTorrent && readyLine" class="tv-details-ready" data-testid="tv-details-ready">{{ readyLine }}</p>
+          <p v-else-if="!isTorrent" class="tv-details-ready" data-testid="tv-details-catalog-ready">Готово к просмотру</p>
+        </div>
         <div class="tv-details-info">
           <h1 data-testid="tv-details-title">{{ title }}</h1>
           <p v-if="originalTitle" class="tv-details-original">{{ originalTitle }}</p>
@@ -419,19 +761,20 @@ defineExpose({ load, play })
               :key="action.id"
               type="button"
               class="tv-details-btn"
-              :class="{ primary: action.id === 'watch', 'tv-focused': nav.isFocused('actions', index) }"
+              :class="{ primary: action.id === 'watch', 'icon-only': !action.icon, busy: action.id === 'rebuild' && preparing, 'tv-focused': nav.isFocused('actions', index) }"
+              :title="action.title"
+              :aria-label="action.title ?? action.label"
               :data-tv-key="`actions:${index}`"
               :data-testid="`tv-details-${action.id}`"
               @click="onSelect({ area: 'content', rowId: 'actions', index })"
             >
-              <TvIcon class="tv-details-btn-icon" :name="action.icon" size="1.2em" />
+              <TvIcon v-if="action.icon" class="tv-details-btn-icon" :name="action.icon" size="1.2em" />
               <span>{{ action.label }}</span>
             </button>
           </div>
           <div v-if="isTorrent" class="tv-details-panel" data-testid="tv-details-panel">
-            <p v-if="selectedLine" class="tv-details-selected" data-testid="tv-details-selected">{{ selectedLine }}</p>
+            <p v-if="selectedLine" class="tv-details-selected" :class="seedsLow ? 'low' : 'ok'" data-testid="tv-details-selected">{{ selectedLine }}</p>
             <p v-else class="tv-details-muted" data-testid="tv-details-no-sources">Раздачи ещё подбираются: «Смотреть» запустит лучшую доступную.</p>
-            <p v-if="readyLine" class="tv-details-ready" data-testid="tv-details-ready">{{ readyLine }}</p>
             <template v-if="visibleSources.length">
               <div class="tv-details-pillrow" data-testid="tv-details-quality">
                 <span class="tv-details-pill-label">КАЧЕСТВО</span>
@@ -465,13 +808,17 @@ defineExpose({ load, play })
                   :data-tv-key="`language:${languageChips.length}`"
                   data-testid="tv-details-audio"
                   @click="onSelect({ area: 'content', rowId: 'language', index: languageChips.length })"
-                >Аудио</button>
+                >🔊 Аудио</button>
               </div>
             </template>
           </div>
           <div v-else class="tv-details-panel" data-testid="tv-details-catalog-panel">
             <p class="tv-details-selected" data-testid="tv-details-catalog-selected">{{ catalogLine }}</p>
-            <p class="tv-details-ready" data-testid="tv-details-catalog-ready">Доступно в каталоге</p>
+            <!-- Same panel as the torrent card; a catalogue file has one soundtrack, so the button stays empty (nothing invented). -->
+            <div class="tv-details-pillrow">
+              <span class="tv-details-pill-label">ЗВУК</span>
+              <button type="button" class="tv-details-pill off-static" disabled aria-disabled="true" tabindex="-1" data-testid="tv-details-catalog-audio">🔊 Аудио</button>
+            </div>
           </div>
         </div>
       </div>
@@ -498,18 +845,41 @@ defineExpose({ load, play })
           :key="episode.key"
           type="button"
           class="tv-details-episode"
-          :class="{ 'tv-focused': nav.isFocused('episodes', index) }"
+          :class="{ watched: isWatched(episode), current: isCurrent(episode), fresh: !isWatched(episode) && !isCurrent(episode), 'tv-focused': nav.isFocused('episodes', index) }"
           :data-tv-key="`episodes:${index}`"
           :data-testid="`tv-details-episode-${episode.season}-${episode.number}`"
           @click="play({ episode })"
         >
           <span class="tv-details-frame" :style="backdrop ? { backgroundImage: `url('${backdrop}')` } : undefined">
+            <span v-if="isCurrent(episode)" class="tv-details-ep-play" aria-hidden="true">▶</span>
             <span class="tv-details-ep-num">{{ episode.number }}</span>
           </span>
           <span class="tv-details-ep-title">{{ episode.title }}</span>
         </button>
       </section>
 
+    </div>
+
+    <div v-if="audioOpen" class="tv-audio-modal" role="dialog" aria-modal="true" aria-label="Выбор аудиодорожки" data-testid="tv-audio-modal" @click.self="closeAudio">
+      <div class="tv-audio-card">
+        <h2>Выбор аудиодорожки</h2>
+        <ul class="tv-audio-list">
+          <li v-for="(option, index) in audioOptions" :key="option.id">
+            <button
+              type="button"
+              class="tv-audio-option"
+              :class="{ active: option.active, 'is-focus': index === audioIndex }"
+              data-testid="tv-audio-option"
+              @click="pickAudio(index)"
+            >
+              <span class="tv-audio-mark" aria-hidden="true">{{ option.active ? '✓' : '' }}</span>
+              <span class="tv-audio-name">{{ option.label }}</span>
+              <span v-if="option.meta" class="tv-audio-meta">{{ option.meta }}</span>
+            </button>
+          </li>
+        </ul>
+        <p class="tv-audio-hint">↑/↓ — выбрать · OK — применить · Назад — закрыть</p>
+      </div>
     </div>
 
     <p v-if="notice" class="tv-details-notice" role="status" aria-live="polite" data-testid="tv-notice">{{ notice }}</p>
@@ -552,6 +922,13 @@ defineExpose({ load, play })
 .tv-details-body, .tv-details-status { position: relative; padding: 8vh 5vw 10vh; }
 .tv-details-top { display: flex; gap: 3vw; align-items: flex-start; }
 .tv-details-poster { width: 16vw; max-width: 340px; aspect-ratio: 2 / 3; object-fit: cover; border-radius: 18px; box-shadow: 0 30px 80px rgba(0, 0, 0, 0.6); }
+.tv-details-poster-col { display: flex; flex: none; flex-direction: column; gap: 1.2vh; width: 16vw; max-width: 340px; }
+.tv-details-poster-col .tv-details-poster { width: 100%; }
+.tv-details-poster-col .tv-details-ready { margin: 0; text-align: center; }
+.tv-details-prep { display: flex; flex-direction: column; gap: 0.8vh; color: #cbd5e1; font-size: clamp(13px, 0.85vw, 22px); font-weight: 700; }
+.tv-details-prep-head { display: flex; justify-content: space-between; gap: 0.8vw; }
+.tv-details-prep-track { height: clamp(6px, 0.6vh, 12px); overflow: hidden; border-radius: 999px; background: rgba(255, 255, 255, 0.14); }
+.tv-details-prep-fill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, #4caf7d, #e8a030); transition: width 0.4s ease; }
 .tv-details-info { max-width: 56vw; }
 .tv-details-info h1 { margin: 0; font-size: clamp(34px, 3.2vw, 86px); font-weight: 900; line-height: 1.05; }
 .tv-details-original { margin: 0.8vh 0 0; color: #9ca3af; font-size: clamp(16px, 1.1vw, 28px); }
@@ -592,6 +969,8 @@ defineExpose({ load, play })
 .tv-details-ep-title { display: block; padding: 1vh 0.4vw 0; font-size: clamp(14px, 0.95vw, 24px); font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .tv-details-panel { margin-top: 2.4vh; }
+.tv-details-selected.ok { color: #4ade80; }
+.tv-details-selected.low { color: #f59e0b; }
 .tv-details-selected { margin: 0 0 0.6vh; color: #f4d45e; font-size: clamp(15px, 1vw, 26px); font-weight: 700; }
 .tv-details-ready { margin: 0 0 1.2vh; color: #4ade80; font-size: clamp(13px, 0.85vw, 22px); font-weight: 700; }
 .tv-details-pillrow { display: flex; align-items: center; flex-wrap: wrap; gap: 0.8vw; margin-top: 1.2vh; }
@@ -599,6 +978,31 @@ defineExpose({ load, play })
 .tv-details-pill { padding: 0.8vh 1.3vw; font-size: clamp(14px, 0.95vw, 24px); }
 .tv-details-pill.active { background: rgba(244, 212, 94, 0.18); color: #f4d45e; }
 .tv-details-pill.off { opacity: 0.4; text-decoration: line-through; }
+.tv-details-pill.off-static { opacity: 0.4; cursor: default; }
+.tv-details-btn.icon-only { padding: 1.4vh 1.4vw; }
+.tv-details-btn.busy { opacity: 0.7; }
+
+/* Episodes: grey = watched, yellow = new, framed + ▶ = where to continue. */
+.tv-details-episode.watched { opacity: 0.55; }
+.tv-details-episode.watched .tv-details-frame { filter: grayscale(1); }
+.tv-details-episode.fresh .tv-details-frame { box-shadow: inset 0 0 0 100vmax rgba(244, 212, 94, 0.14), inset 0 0 0 2px rgba(244, 212, 94, 0.5); }
+.tv-details-episode.fresh .tv-details-ep-num { color: #f4d45e; }
+.tv-details-episode.current { border-color: #f4d45e; background: rgba(244, 212, 94, 0.16); }
+.tv-details-episode.current .tv-details-frame { box-shadow: inset 0 0 0 3px #f4d45e; }
+.tv-details-ep-play { position: absolute; top: 8px; left: 10px; color: #f4d45e; font-size: clamp(16px, 1.2vw, 30px); text-shadow: 0 2px 10px rgba(0, 0, 0, 0.9); }
+
+.tv-audio-modal { position: fixed; z-index: 60; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(4, 5, 8, 0.78); }
+.tv-audio-card { width: min(46vw, 900px); max-height: 80vh; display: flex; flex-direction: column; padding: 3vh 2.4vw; border: 2px solid rgba(255, 255, 255, 0.14); border-radius: 22px; background: #11131a; box-shadow: 0 30px 90px rgba(0, 0, 0, 0.7); }
+.tv-audio-card h2 { margin: 0 0 2vh; font-size: clamp(22px, 1.8vw, 48px); font-weight: 900; }
+.tv-audio-list { margin: 0; padding: 0.4vh 0.3vw; overflow-y: auto; list-style: none; scrollbar-width: none; }
+.tv-audio-option { display: flex; align-items: baseline; gap: 1vw; width: 100%; margin-bottom: 1vh; padding: 1.2vh 1.2vw; border: 3px solid transparent; border-radius: 14px; background: rgba(255, 255, 255, 0.07); color: #e5e7eb; font: inherit; font-size: clamp(16px, 1.15vw, 30px); font-weight: 700; text-align: left; cursor: pointer; }
+.tv-audio-option.active { color: #f4d45e; }
+.tv-audio-option.is-focus { border-color: #00d2ff; box-shadow: 0 0 0 4px rgba(0, 210, 255, 0.25), 0 0 28px rgba(0, 210, 255, 0.5); }
+.tv-audio-mark { width: 1.4em; flex: none; color: #4ade80; }
+.tv-audio-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tv-audio-meta { flex: none; color: #9ca3af; font-size: 0.8em; font-weight: 600; }
+.tv-audio-hint { margin: 1.6vh 0 0; color: #6b7280; font-size: clamp(12px, 0.8vw, 20px); }
+
 .tv-details-muted { color: #9ca3af; font-size: clamp(15px, 1vw, 26px); }
 
 .tv-details-notice { position: fixed; z-index: 30; right: 4vw; bottom: 8vh; margin: 0; padding: 1.4vh 1.6vw; border-radius: 14px; background: rgba(17, 19, 26, 0.95); color: #fff; font-size: clamp(16px, 1.1vw, 28px); font-weight: 700; }
