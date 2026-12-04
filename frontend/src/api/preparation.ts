@@ -22,7 +22,7 @@ export type PrepStatusItem = {
 }
 export type PrepStatusMap = Record<string, PrepStatusItem>
 
-export const NOT_FOUND_LABEL = 'Раздачи на трекерах пока не найдены'
+export const NOT_FOUND_LABEL = 'Надёжный источник не найден'
 /** Stage texts of the live progress bar; the backend sends the same `label`. */
 export const STAGE_LABELS: Record<PrepStage, string> = {
   idle: '',

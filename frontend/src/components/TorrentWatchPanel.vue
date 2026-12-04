@@ -95,7 +95,7 @@ const hint = computed(() => {
     // The list or the access check did not arrive (network / server): never a dead end.
     case 'retry': return state.view || state.loadError ? 'Связь с сервером прервалась — повторяем автоматически' : 'Не удалось проверить доступ — нажмите «Повторить»'
     case 'discover':
-      if (state.stage === 'not_found') return 'Раздачи на трекерах пока не найдены — можно поискать ещё раз'
+      if (state.stage === 'not_found') return 'Надёжный источник не найден — можно поискать ещё раз'
       if (state.stage === 'failed') return `${state.view?.status.reason_label || 'Подготовка временно не удалась'} — можно повторить поиск`
       return ''
     default: return state.view?.rebuilding ? REBUILD_PROGRESS : ''

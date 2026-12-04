@@ -416,8 +416,9 @@ describe('TvDetailsModal.vue', () => {
     const options = wrapper!.findAll('[data-testid="tv-audio-option"]')
     expect(options).toHaveLength(2)
     expect(options[0].text()).toContain('Дубляж')
-    expect(options[0].text()).toContain('AC3 · 5.1')
-    expect(options[1].text()).toContain('AAC · 2.0')
+    expect(options[0].text()).toContain('RU')
+    expect(options[0].text()).not.toMatch(/AC3|5\.1|kbps/) // 0.4.4: no codecs / channels on TV modals
+    expect(options[1].text()).not.toMatch(/AAC|2\.0/)
     press('Escape'); await nextTick()
     expect(wrapper!.find('[data-testid="tv-audio-modal"]').exists()).toBe(false)
     press('Enter'); press('ArrowDown'); press('Enter'); await nextTick()

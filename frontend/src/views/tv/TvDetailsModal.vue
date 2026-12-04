@@ -16,6 +16,7 @@ import { plural } from '@/utils/ruFormat'
 import { libraryApi } from '@/api/library'
 import { posterUrl } from '@/utils/poster'
 import { markTvSelectKey, resolveTvKey, useTvNavigation, type TvRow, type TvSelectTarget } from '@/composables/useTvNavigation'
+import { cleanTrackTitle } from '@/lib/audioTrackLabel'
 import type { AudioTrack } from '@/types/movie'
 import { parseTvPlayTarget, tvPlayerLocation, type TvPlayTarget } from './tvPlayback'
 import { setLibraryKeySaved } from './tvLibraryFlags'
@@ -204,12 +205,14 @@ function choose(source: TorrentSource | null, notice?: string) {
 const LANGUAGE_NAMES: Record<string, string> = { ru: 'Русский', uk: 'Украинский', en: 'Английский', und: 'Язык не указан' }
 
 function trackName(track: ContainerAudioTrack): string {
-  return track.title || LANGUAGE_NAMES[track.language] || `Аудио ${track.index}`
+  return cleanTrackTitle(track.title, track.language, track.index)
 }
 
-function channelsLabel(channels?: number | null): string {
-  if (!channels) return ''
-  return channels === 6 ? '5.1' : channels === 8 ? '7.1' : channels === 2 ? '2.0' : channels === 1 ? '1.0' : `${channels} кан.`
+/** Viewer-facing language of a track; codecs and channels are not TV-modal content (0.4.4). */
+function trackLanguageLabel(language?: string | null): string {
+  const code = String(language ?? '').toLowerCase()
+  const norm = code === 'rus' ? 'ru' : code === 'ukr' || code === 'ua' ? 'uk' : code === 'eng' ? 'en' : code
+  return LANGUAGES.find(item => item.code === norm)?.label ?? ''
 }
 
 const CATALOG_LANGS: Record<string, 'ru' | 'uk' | 'en'> = { ru: 'ru', rus: 'ru', uk: 'uk', ukr: 'uk', ua: 'uk', en: 'en', eng: 'en' }
@@ -224,8 +227,8 @@ const audioOptions = computed<AudioOption[]>(() => {
       const track: ContainerAudioTrack = { index: item.track_index, language: lang ?? 'und', title: item.title, codec: item.codec, channels: item.channels }
       return {
         id: `c:${item.track_index}`,
-        label: item.title || (lang ? LANGUAGE_NAMES[lang] : '') || `Дорожка ${position + 1}`,
-        meta: [String(item.language ?? '').toUpperCase(), item.codec?.toUpperCase(), channelsLabel(item.channels)].filter(Boolean).join(' · '),
+        label: cleanTrackTitle(item.title, lang ?? item.language, position + 1),
+        meta: trackLanguageLabel(lang ?? item.language),
         active: audioTrack.value === null ? (item.is_default || (position === 0 && !tracks.some(other => other.is_default))) : audioTrack.value === item.track_index,
         track,
       }
@@ -239,7 +242,7 @@ const audioOptions = computed<AudioOption[]>(() => {
     tracks.forEach((track, position) => list.push({
       id: `t:${track.index}`,
       label: trackName(track),
-      meta: [(LANGUAGES.find(item => item.code === track.language)?.label ?? track.language.toUpperCase()), track.codec?.toUpperCase(), channelsLabel(track.channels)].filter(Boolean).join(' · '),
+      meta: trackLanguageLabel(track.language),
       active: audioTrack.value === null ? position === 0 : audioTrack.value === track.index,
       track,
     }))

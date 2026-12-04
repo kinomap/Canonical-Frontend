@@ -42,7 +42,7 @@ import TorrentPlaybackSubscription from './TorrentPlaybackSubscription.vue'
 import PlaybackCompatibility from './PlaybackCompatibility.vue'
 import { torrentPlaybackApi, type StreamChoice, type TorrentPlaybackStatus } from '@/api/torrents'
 import { codecList, containerRisk, missingPicture, soundWatcher, unsupportedCodecs, type CodecRisk, type CompatibilityIssue } from '@/lib/browserCodecs'
-import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, fadeInFilm, firstFrameWatcher, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, prefersReducedMotion, type IntroGate } from '@/lib/cinemaIntro'
+import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, fadeInFilm, firstFrameWatcher, holdWarm, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, prefersReducedMotion, type IntroGate } from '@/lib/cinemaIntro'
 const props = withDefaults(defineProps<{
   access: boolean | null
   accessError: boolean
@@ -77,6 +77,8 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{retry: []; desktop: []; silent: [kind: 'audio']}>()
 
 const streamUrl = ref<string | null>(null)
+/** Background read-ahead of the held film (holdFilm), aborted on play / reset / unmount. */
+let holdAbort: AbortController | null = null
 const streamError = ref('')
 const streamLoading = ref(false)
 /** From «Смотреть в браузере» until the video really plays; cleared on an error or stop. */
@@ -253,6 +255,7 @@ function stopPlayback() {
 }
 
 function reset() {
+  releaseHold()
   stopPlayback()
   issue.value = null
   riskAccepted.value = false
@@ -282,7 +285,24 @@ function silent(kind: 'video' | 'audio') {
   if (kind === 'audio') emit('silent', 'audio')
 }
 /** A refused play() is caught, never thrown: the intro keeps holding instead of a black, paused film. */
+/**
+ * The film holds (paused, muted) under the intro / pre-roll, and its stream keeps being read ahead in
+ * the background (holdWarm): no cold swarm and no buffering when the ad hands over (0.4.4).
+ */
+function holdFilm(v: HTMLVideoElement) {
+  v.pause()
+  const url = streamUrl.value
+  if (holdAbort || !url || v.currentTime > 5 || typeof AbortController !== 'function') return
+  const controller = new AbortController()
+  holdAbort = controller
+  void holdWarm(url, { signal: controller.signal }).catch(() => 0)
+}
+function releaseHold() {
+  holdAbort?.abort()
+  holdAbort = null
+}
 function playFilm(v: HTMLVideoElement, refused?: () => void) {
+  releaseHold()
   try {
     const played = v.play() as Promise<void> | undefined
     played?.catch?.((error: unknown) => { if ((error as { name?: string } | null)?.name === 'NotAllowedError') refused?.() })
@@ -328,7 +348,7 @@ function onProgress() {
   if (!v || !launching.value || filmWarm || !frames.check(v)) return
   filmWarm = true
   // The pre-roll is already on: the film waits for it, paused and muted.
-  if (adsRequested.value && !adsSettled.value) return v.pause()
+  if (adsRequested.value && !adsSettled.value) return holdFilm(v)
   handoff()
 }
 /**
@@ -343,7 +363,7 @@ function handoff() {
     if (!introGate?.open(filmReady(), clipEnded)) {
       // A status only once the clip has played out and the film is still not there; never over a moving intro.
       waitingFilm.value = clipEnded && introRemaining(introStart) <= 0
-      if (filmWarm && !adsRequested.value) v?.pause() // The ready film holds, paused and muted, under the intro.
+      if (filmWarm && !adsRequested.value && v) holdFilm(v) // The ready film holds, paused and muted, under the intro.
       const wait = introRemaining(introStart)
       if (wait > 0 && !introHold) introHold = setTimeout(() => { introHold = undefined; handoff() }, wait)
       return
@@ -368,7 +388,7 @@ function handoff() {
   }
   if (adsRequested.value) return
   // Intro (>= 5 s) → Pre-roll: the film holds (paused, muted) while the ad container takes over.
-  v?.pause()
+  if (v) holdFilm(v)
   adsRequested.value = true
   clearTimeout(adWait)
   adWait = setTimeout(() => { if (!adsSettled.value && !adsRef.value?.active) onAdsSettled() }, AD_WAIT_MS)
@@ -488,7 +508,7 @@ watch(() => props.audioRisk ?? '', () => {
   if (watching) void startPlayback()
 })
 watch(isPlayable, (ready) => { if (!ready) reset() })
-onBeforeUnmount(() => { clearTimeout(soundGuard); clearTimeout(adWait); clearTimeout(adReveal); clearTimeout(introHold) })
+onBeforeUnmount(() => { clearTimeout(soundGuard); clearTimeout(adWait); clearTimeout(adReveal); clearTimeout(introHold); releaseHold() })
 defineExpose({ startPlayback, playInBrowser })
 </script>
 <template>

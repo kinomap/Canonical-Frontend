@@ -4,6 +4,7 @@
  * page only remembers what the user picked.
  */
 import { computed, onBeforeUnmount, reactive, ref, watch, type Ref } from 'vue'
+import { cleanTrackTitle } from '@/lib/audioTrackLabel'
 import { ApiError } from '@/api/client'
 import {
   torrentPlaybackApi,
@@ -117,8 +118,10 @@ function compareRank(a: number[], b: number[]): number {
 }
 
 type AudioTrack = NonNullable<TorrentSource['audio_tracks']>[number]
+export { cleanTrackTitle }
+
 /** Name of a container track as the audio list shows it (and KINOSOTA Player is asked for). */
-export const audioTrackName = (t: AudioTrack) => t.title || (LANGUAGE_NAMES[t.language] ?? `Аудио ${t.index}`)
+export const audioTrackName = (t: AudioTrack) => cleanTrackTitle(t.title, t.language, t.index)
 /**
  * The track the browser really sounds: the Chromium Matroska demuxer skips the tracks whose codec
  * it cannot decode (AC-3, DTS…) and plays the FIRST track of a codec it decodes, whatever its
@@ -403,14 +406,21 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     for (const n of available) if (!options.has(n)) options.set(n, { value: n, label: n ? `${n} сезон` : 'Спецвыпуски', episodes: 0, available: true })
     return [...options.values()].sort((a, b) => a.value - b.value)
   })
-  /** Episode grid of the chosen season: TMDB count, the ready ones with their file size. */
+  /**
+   * Episode grid of the chosen season: 1..TMDB count (upcoming ones disabled) plus every real
+   * episode beyond it, one cell each. A release number is never stretched into a range: an
+   * inflated or compact number (`516` of a 16-episode season) adds one cell, not 500 (0.4.4).
+   */
   const episodeOptions = computed<EpisodeOption[]>(() => {
     if (season.value === null) return []
     const files = new Map((seasonFiles.value.find((s) => s.season === season.value)?.episodes ?? []).map((e) => [e.episode, e]))
     const available = new Set(knownEpisodes.value.filter((e) => e.season === season.value).map((e) => e.episode))
     const hasZero = available.has(0) || files.has(0)
-    const maxEp = Math.max(seasonOptions.value.find((s) => s.value === season.value)?.episodes ?? 0, 0, ...available)
-    const count = Math.min(2000, maxEp)
+    const tmdbCount = Math.min(2000, Math.max(0, seasonOptions.value.find((s) => s.value === season.value)?.episodes ?? 0))
+    const numbers = new Set<number>()
+    for (let i = 1; i <= tmdbCount; i++) numbers.add(i)
+    for (const n of available) if (n > 0 && n <= 9999) numbers.add(n)
+    const ordered = [...numbers].sort((a, b) => a - b).slice(0, 2000)
     const list: EpisodeOption[] = []
     if (hasZero) {
       const file0 = files.get(0)
@@ -421,7 +431,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
         sourceId: file0?.source_id ?? null,
       })
     }
-    for (let i = 1; i <= count; i++) {
+    for (const i of ordered) {
       const file = files.get(i)
       list.push({
         value: i,

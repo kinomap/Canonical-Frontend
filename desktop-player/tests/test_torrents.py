@@ -851,7 +851,15 @@ def test_audio_tracks_group_the_release_audio_for_the_dialog():
                                   {'language': 'de', 'title': 'Deutsch', 'index': 4},
                                   {'language': 'ukr', 'title': 'Укр', 'index': 'x'}]}
     assert [(t['language'], t['label'], t['index']) for t in audio_tracks(container)] == [
-        ('ru', 'DUB BD', 1), ('ru', 'MVO Позитив-мультимедиа', 2), ('uk', 'Укр', None), ('en', 'eng ac3', 3)]
+        ('ru', 'DUB BD', 1), ('ru', 'MVO Позитив-мультимедиа', 2), ('uk', 'Укр', None), ('en', 'Английская дорожка', 3)]
+    raw_tech = {
+        'languages': ['ru', 'en'],
+        'audio_tracks': [
+            {'language': 'rus', 'title': 'LostFilm / AC3 5.1 / 448kbps / 48kHz', 'index': 1},
+            {'language': 'eng', 'title': 'Dolby Atmos / DDP7.1 / 1280kbps / 48kHz (Core: DDP5.1 / 640kbps / 48kHz) ~ The.PunisheR', 'index': 2},
+        ],
+    }
+    assert [t['label'] for t in audio_tracks(raw_tech)] == ['LostFilm', 'Английская дорожка']
     assert [track_count_text(n) for n in (1, 2, 5, 11, 21, 22)] == [
         '1 дорожка', '2 дорожки', '5 дорожек', '11 дорожек', '21 дорожка', '22 дорожки']
     assert track_count_text(1, 'en') == '1 track' and track_count_text(4, 'en') == '4 tracks'
@@ -886,7 +894,7 @@ def test_audio_button_replaces_the_voice_pills_and_opens_the_track_dialog():
     assert not page.findChildren(QPushButton, 'voice')
     assert [page.language_row.indexOf(button) for button in page.language_buttons.values()] == [0, 1, 2]
     assert page.language_row.indexOf(page.audio_button) == 3 and page.audio_button.isVisibleTo(page)
-    assert page.audio_button.text() == 'Аудио: 3 дорожки' and page.audio_button.toolTip() == 'Выбор аудиодорожки'
+    assert page.audio_button.text() == 'Аудио' and page.audio_button.toolTip() == 'Выбор аудиодорожки'
     page.audio_button.click()
     dialog = page.audio_dialog
     assert isinstance(dialog, AudioTrackDialog) and dialog.isVisible() and dialog.isModal()
@@ -894,6 +902,7 @@ def test_audio_button_replaces_the_voice_pills_and_opens_the_track_dialog():
     assert [label.text() for label in dialog.group_labels.values()] == ['РУССКИЙ', 'АНГЛИЙСКИЙ']
     assert [button.text() for button in dialog.track_buttons.values()] == [
         'Дубляж', 'MVO Позитив-мультимедиа', 'Английская дорожка']
+    assert all(button.maximumWidth() <= dialog.width() for button in dialog.track_buttons.values())
     assert dialog.track_buttons['ru:Дубляж'].isChecked()  # The start track: the first of the audio language.
     # The quick switch in the player (💬) is explained right in the dialog.
     assert dialog.tip_text.text() == AUDIO_TIP and AUDIO_TIP.startswith('Быстро переключить звуковую дорожку')
@@ -903,7 +912,7 @@ def test_audio_button_replaces_the_voice_pills_and_opens_the_track_dialog():
     dialog.choose_button.click()
     assert page.audio_dialog is None and not dialog.isVisible()
     assert page.audio_track['id'] == 'ru:MVO Позитив-мультимедиа'
-    assert page.audio_button.text() == 'Аудио: MVO Позитив-мультимедиа'
+    assert page.audio_button.text() == 'Аудио' and 'MVO Позитив-мультимедиа' in page.audio_button.toolTip()
     assert page.choice()['audio_lang'] == 'ru' and 'audio_track' not in page.choice()  # No container numbering.
     assert not any(call[0] == 'prepare' for call in api.calls)  # mpv switches tracks: nothing is prepared again.
     page.audio_button.click()
@@ -912,14 +921,14 @@ def test_audio_button_replaces_the_voice_pills_and_opens_the_track_dialog():
     dialog.track_buttons['en:Английская дорожка'].click()
     dialog.confirm()
     assert page.choice()['audio_lang'] == 'en' and page.language_buttons['en'].isChecked()
-    assert page.audio_button.text() == 'Аудио: Английская дорожка'
+    assert page.audio_button.text() == 'Аудио' and 'Английская дорожка' in page.audio_button.toolTip()
     page.pick_language('ru')  # A language click starts with that language's first track again.
-    assert page.audio_track is None and page.audio_button.text() == 'Аудио: 3 дорожки'
+    assert page.audio_track is None and page.audio_button.text() == 'Аудио' and page.audio_button.toolTip() == 'Выбор аудиодорожки'
     page.audio_button.click()
     page.audio_dialog.cancel_button.click()
     assert page.audio_dialog is None and page.audio_track is None
     page.retranslate('en')
-    assert page.audio_button.text() == 'Audio: 3 tracks' and page.audio_button.toolTip() == 'Choose an audio track'
+    assert page.audio_button.text() == 'Audio' and page.audio_button.toolTip() == 'Choose an audio track'
     page.close()
 
 
@@ -934,9 +943,9 @@ def test_container_track_pick_starts_mpv_on_that_track():
     w.signed_in({'username': 'viewer'})
     page = w.torrents
     page.open_title({'kind': 'movie', 'tmdb_id': 155, 'title': 'Тёмный рыцарь', 'year': 2008, 'poster': None})
-    assert page.audio_button.text() == 'Аудио: 3 дорожки' and 'audio_track' not in page.choice()
+    assert page.audio_button.text() == 'Аудио' and 'audio_track' not in page.choice()
     page.apply_audio_track(page.offered_tracks()[1])  # «Выбрать» in AudioTrackDialog.
-    assert page.audio_button.text() == 'Аудио: MVO DDV' and page.choice()['audio_track'] == 2
+    assert page.audio_button.text() == 'Аудио' and 'MVO DDV' in page.audio_button.toolTip() and page.choice()['audio_track'] == 2
     page.act()
     assert ('ticket', 'movie', 155, A, None, None) in api.calls
     assert engine.started == [('https://torrent-01.scenrix.com/stream/opaque-ticket',

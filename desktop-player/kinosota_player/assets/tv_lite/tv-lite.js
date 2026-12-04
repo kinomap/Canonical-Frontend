@@ -2559,7 +2559,7 @@
     var QUALITY_OTHER = 'Другое';
     var LANG_UND = { code: 'und', api: 'und', label: 'UND', name: 'язык не указан' };
     var PREP_POLL_MS = 2500;
-    var PREP_STAGE_LABELS = { idle: '', queued: 'В очереди...', searching: 'Поиск источников...', checking: 'Проверка потока...', ready: 'Готово', not_found: 'Раздачи на трекерах пока не найдены', failed: 'Подготовка временно не удалась', locked: '' };
+    var PREP_STAGE_LABELS = { idle: '', queued: 'В очереди...', searching: 'Поиск источников...', checking: 'Проверка потока...', ready: 'Готово', not_found: 'Надёжный источник не найден', failed: 'Подготовка временно не удалась', locked: '' };
     var PREP_STATUS_STAGE = { not_queued: 'idle', queued: 'queued', retrying: 'queued', searching: 'searching', loading: 'checking', partial: 'ready', playable: 'ready', unavailable: 'not_found' };
     var PREP_PROGRESS = { not_queued: 0, unavailable: 0, queued: 10, retrying: 10, searching: 35, loading: 75, partial: 100, playable: 100 };
     var PREP_HINT = 'Готовим раздачу — кнопка станет активной автоматически';
@@ -2794,18 +2794,43 @@
         return '';
     }
 
+    function cleanTrackTitle(title, lang, index) {
+        var raw = String(title || '').replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '');
+        var code = String(lang || '').toLowerCase();
+        var hadOrg = /(?:^|[\s([,/|-])(org\.?|orig\.?|original)(?:$|[\s)\],/|-])/i.test(raw);
+        var cleaned = raw.replace(/\(\s*core\s*:[^)]*\)|\[\s*core\s*:[^\]]*\]/gi, ' ');
+        cleaned = cleaned.replace(/\s*~\s*[A-Za-z0-9._-]{2,}$/, '');
+        cleaned = cleaned.replace(/(^|[\s([,/|+·:-])(?:dolby\s+atmos|dts-?hd\s*(?:ma|hr)?|dts\s*:\s*x|true\s*hd|e-?ac-?3|ac-?3|dd\+?p?|dd\+?|dts|aac(?:\s*lc)?|opus|flac|vorbis|lpcm|pcm|mp[23]|\d+(?:\.\d+)?\s*(?:k|kb|kbps|mbps|hz|khz)|(?:\d+(?:\.\d+)?\s*)?ch|\d+(?:\.\d+)?\s*кан\.?|\d+-?bit|[1257]\.[01]|2\.0|\d{2,}\s*k|atms|amzn|nf|dsnp|atvp|hmax)(?=$|[\s)\],/+·|:-])/gi, '$1 ');
+        if (cleaned !== raw) {
+            cleaned = cleaned.replace(/(^|[\s([,/|-])(?:org\.?|orig\.?|original)(?=$|[\s)\],/|-])/gi, '$1 ');
+        }
+        for (var pass = 0; pass < 3; pass++) {
+            cleaned = cleaned.replace(/\(\s*[,/+|·\s-]*\s*\)|\[\s*[,/+|·\s-]*\s*\]/g, ' ');
+        }
+        cleaned = cleaned.replace(/\s*[/|·]+\s*/g, ' / ');
+        cleaned = cleaned.replace(/^(?:\s*[/|·,+:@-]+\s*)+|(?:\s*[/|·,+:@-]+\s*)+$/g, '');
+        cleaned = cleaned.replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '');
+        if (!cleaned || /^(?:amzn|nf|dsnp|atvp|hmax|rus|ru|eng|en|ukr|uk|ua)$/i.test(cleaned)) {
+            if (hadOrg && (!code || code === 'und')) return 'Оригинал';
+            if (code === 'ru') return 'Русская озвучка';
+            if (code === 'uk') return 'Украинская озвучка';
+            if (code === 'en') return 'Английская дорожка';
+            if (hadOrg) return 'Оригинал';
+            return typeof index === 'number' && index > 0 ? ('Аудио ' + index) : 'Аудио';
+        }
+        return cleaned;
+    }
+
     function audioOptions() {
         var out = [];
         var sel = det.selected;
         var tracks = sel && sel.audio_tracks ? sel.audio_tracks : [];
         for (var t = 0; t < tracks.length; t++) {
             var tr = tracks[t] || {};
-            var meta = [];
-            if (tr.language) meta.push(String(tr.language).toUpperCase());
-            if (tr.codec) meta.push(String(tr.codec).toUpperCase());
-            if (tr.channels) meta.push(tr.channels + ' кан.');
+            var langCode = trackLangCode(tr);
+            var langName = langCode === 'ru' ? 'Русский' : (langCode === 'uk' ? 'Украинский' : (langCode === 'en' ? 'Английский' : ''));
             var index = typeof tr.index === 'number' ? tr.index : t;
-            out.push({ kind: 'track', source: sel, track: index, lang: trackLangCode(tr), title: tr.title || ('Дорожка ' + (t + 1)), meta: meta.join(' · '),
+            out.push({ kind: 'track', source: sel, track: index, lang: langCode, title: cleanTrackTitle(tr.title, langCode, t + 1), meta: langName,
                 active: det.audioTrack === index || (det.audioTrack === null && t === 0) });
         }
         for (var i = 0; i < det.sources.length; i++) {
@@ -2835,12 +2860,10 @@
         var tracks = det.catalogAudio || [];
         for (var t = 0; t < tracks.length; t++) {
             var tr = tracks[t] || {};
-            var meta = [];
-            if (tr.language) meta.push(String(tr.language).toUpperCase());
-            if (tr.codec) meta.push(String(tr.codec).toUpperCase());
-            if (tr.channels) meta.push(tr.channels + ' кан.');
+            var langCode = trackLangCode(tr);
+            var langName = langCode === 'ru' ? 'Русский' : (langCode === 'uk' ? 'Украинский' : (langCode === 'en' ? 'Английский' : ''));
             var index = typeof tr.track_index === 'number' ? tr.track_index : t;
-            out.push({ kind: 'catalog', source: null, track: index, lang: trackLangCode(tr), title: tr.title || ('Дорожка ' + (t + 1)), meta: meta.join(' · '),
+            out.push({ kind: 'catalog', source: null, track: index, lang: langCode, title: cleanTrackTitle(tr.title, langCode, t + 1), meta: langName,
                 active: det.audioTrack === index || (det.audioTrack === null && (tr.is_default || (t === 0 && !hasDefaultTrack(tracks)))) });
         }
         if (!out.length) out.push({ kind: 'catalog', source: null, track: null, lang: '', title: 'Встроенная звуковая дорожка', meta: 'Дорожки можно переключить во время просмотра', active: true });
@@ -3229,7 +3252,7 @@
     function voiceNameOf(source) {
         if (source.voices && source.voices.length) return source.voices[0];
         var tracks = source.audio_tracks || [];
-        for (var i = 0; i < tracks.length; i++) if (tracks[i].title) return tracks[i].title;
+        for (var i = 0; i < tracks.length; i++) if (tracks[i].title) return cleanTrackTitle(tracks[i].title, trackLangCode(tracks[i]), i + 1);
         var code = langCodeOf(source);
         for (var j = 0; j < LANGS.length; j++) if (LANGS[j].code === code) return LANGS[j].name;
         return 'оригинал';
@@ -3991,16 +4014,6 @@
         return null;
     }
 
-    function orsayCodecOf(extra) {
-        if (!extra) return '';
-        try {
-            var parsed = JSON.parse(extra);
-            if (parsed && (parsed.codec || parsed.fourCC)) return String(parsed.codec || parsed.fourCC).toUpperCase();
-        } catch (e) {}
-        var m = String(extra).match(/(e-?ac-?3|ac-?3|dts|truehd|aac|mp3|mpeg|pcm|wma)/i);
-        return m ? m[1].toUpperCase() : '';
-    }
-
     function readOrsayTracks(call) {
         var list = [];
         var total = 0;
@@ -4008,11 +4021,9 @@
         if (total > 16) total = 16;
         for (var i = 0; i < total; i++) {
             var lang = '';
-            var codec = '';
             try { lang = orsayLangName(call('GetStreamLanguageInfo', 1, i)); } catch (e1) {}
-            try { codec = orsayCodecOf(call('GetStreamExtraData', 1, i)); } catch (e2) {}
-            var detail = (lang && codec) ? (lang + ' · ' + codec) : (lang || codec);
-            list.push({ index: i, label: detail ? ('Дорожка ' + (i + 1) + ' (' + detail + ')') : ('Дорожка ' + (i + 1)), active: i === nativeSession.activeTrack });
+            // 0.4.4: language only; codecs / channels are not viewer content.
+            list.push({ index: i, label: lang ? ('Аудио ' + (i + 1) + ' (' + lang + ')') : ('Аудио ' + (i + 1)), active: i === nativeSession.activeTrack });
         }
         return list;
     }
@@ -4036,14 +4047,11 @@
                     if (all[i].type !== 'AUDIO') continue;
                     var tIdx = parseInt(all[i].index, 10);
                     var tLang = '';
-                    var tCodec = '';
                     try {
                         var tExtra = JSON.parse(all[i].extra_info || '{}');
                         tLang = tExtra.language ? String(tExtra.language).toUpperCase() : '';
-                        tCodec = tExtra.codec ? String(tExtra.codec).toUpperCase() : '';
                     } catch (e4) {}
-                    var tDet = (tLang && tCodec) ? (tLang + ' · ' + tCodec) : (tLang || tCodec);
-                    list.push({ index: tIdx, label: tDet ? ('Дорожка ' + (pos + 1) + ' (' + tDet + ')') : ('Дорожка ' + (pos + 1)), active: tIdx === nativeSession.activeTrack || (nativeSession.activeTrack === 0 && pos === 0) });
+                    list.push({ index: tIdx, label: tLang ? ('Аудио ' + (pos + 1) + ' (' + tLang + ')') : ('Аудио ' + (pos + 1)), active: tIdx === nativeSession.activeTrack || (nativeSession.activeTrack === 0 && pos === 0) });
                     pos += 1;
                 }
             } catch (e5) {}
@@ -4053,7 +4061,7 @@
             if (audio && audio.length) {
                 for (i = 0; i < audio.length; i++) {
                     var label = (audio[i].label || audio[i].language || '').trim();
-                    list.push({ index: i, label: label || ('Дорожка ' + (i + 1)), active: !!audio[i].enabled });
+                    list.push({ index: i, label: label || ('Аудио ' + (i + 1)), active: !!audio[i].enabled });
                 }
             }
         }
