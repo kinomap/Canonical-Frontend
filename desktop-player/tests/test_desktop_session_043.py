@@ -315,3 +315,24 @@ def test_dpapi_round_trip(tmp_path):
 def test_machine_secret_is_stable():
     assert credentials.machine_secret() == credentials.machine_secret()
 
+
+# ---------------- the PC id is created on first real use, never at start-up ----------------
+class MemorySettings:
+    def __init__(self): self.values, self.syncs = {}, 0
+    def value(self, key, default=None): return self.values.get(key, default)
+    def setValue(self, key, value): self.values[key] = value
+    def sync(self): self.syncs += 1
+
+
+def test_device_id_is_not_written_at_start_up_only_on_first_use():
+    from kinosota_player.preferences import Preferences
+    settings = MemorySettings()
+    prefs = Preferences(settings)
+    api = Api('https://watch.scenrix.com', transport=httpx.MockTransport(lambda r: httpx.Response(500)))
+    api.device_id, api.device_provider = prefs.peek_device_id(), prefs.get_device_id
+    assert api.device_id == '' and settings.values == {} and settings.syncs == 0
+    identity = api.desktop_identity()
+    assert identity['client_kind'] == 'desktop' and identity['device_id'].startswith('kp-')
+    assert settings.values['desktop_device_id'] == identity['device_id']
+    assert Preferences(settings).peek_device_id() == identity['device_id'] == api.desktop_identity()['device_id']
+
