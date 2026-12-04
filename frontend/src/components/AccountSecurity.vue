@@ -6,6 +6,7 @@ import ChangePassword from './ChangePassword.vue'
 import {MonitorSmartphone, ShieldCheck, ArrowRight, Trash2} from 'lucide-vue-next'
 import TwoFactorStatus from './TwoFactorStatus.vue'
 import TvDevicesCard from './TvDevicesCard.vue'
+import DesktopDevicesCard from './DesktopDevicesCard.vue'
 const emit=defineEmits(['changed'])
 const account=ref<any>(null),sessions=ref<any[]>([]),password=ref(''),otp=ref(''),setup=ref<any>(null),codes=ref<string[]>([]),busy=ref(false),message=ref(''),error=ref('')
 async function load(){[account.value,sessions.value]=await Promise.all([api('/account'),api('/account/sessions')])}
@@ -34,6 +35,7 @@ onMounted(()=>load().catch(e=>error.value=e.message));onBeforeUnmount(()=>{setup
   </section>
   <ChangePassword v-if="account?.password_login_available" @changed="load" />
   <section class="security-card devices-card"><img class="devices-art" src="/account/security-devices.webp" width="262" height="108" alt=""/><div class="device-heading"><span class="section-symbol" aria-hidden="true"><MonitorSmartphone :size="28"/></span><div><p class="eyebrow">{{tr('КОНТРОЛЬ ДОСТУПА','ACCESS CONTROL')}}</p><h2>{{tr('Устройства и сеансы','Devices & sessions')}}</h2></div></div><p class="muted">{{tr('Список наблюдавшихся активных сессий. Название устройства берётся из браузера и может быть неточным. Для завершения других сеансов заполните пароль и код выше.','Observed active sessions. Device names come from the browser and may be inaccurate. Enter your password and code above to end other sessions.')}}</p><p v-if="!sessions.length&&!error" class="muted">{{tr('Активных сеансов не найдено.','No active sessions found.')}}</p><ul class="device-list"><li v-for="(s,i) in sessions" :key="i"><MonitorSmartphone class="device-icon" :size="24" aria-hidden="true"/><div><strong>{{s.current?tr('Текущее устройство','This device'):tr('Другое устройство','Other device')}}</strong><small>{{s.device || tr('Неизвестный браузер','Unknown browser')}}</small><small>{{tr('Последняя активность','Last activity')}} · {{date(s.last_seen_at)}}</small></div><span v-if="s.current" class="status enabled">{{tr('Текущий','Current')}}</span></li></ul><button class="revoke-sessions" @click="revoke" :disabled="busy"><Trash2 :size="21" aria-hidden="true"/>{{tr('Завершить все остальные сеансы','End all other sessions')}}</button></section>
+  <DesktopDevicesCard class="desktop-devices-slot"/>
   <TvDevicesCard class="tv-devices-slot"/>
  </div>
 </template>
@@ -57,5 +59,5 @@ onMounted(()=>load().catch(e=>error.value=e.message));onBeforeUnmount(()=>{setup
 
 .wizard form{display:flex;flex-wrap:wrap;gap:12px}.wizard form>label{width:100%;margin:0 0 4px}.wizard form>button{min-height:44px}
 @media(max-width:1023px){.wizard,.recovery{scroll-margin-top:80px}}
-.security-stack>.tv-devices-slot{grid-column:1/-1;grid-row:3}@media(max-width:1199px){.security-stack>.tv-devices-slot{grid-column:auto;grid-row:auto;order:4}}
+.security-stack>.desktop-devices-slot{grid-column:1/-1;grid-row:3}.security-stack>.tv-devices-slot{grid-column:1/-1;grid-row:4}@media(max-width:1199px){.security-stack>.desktop-devices-slot{grid-column:auto;grid-row:auto;order:4}.security-stack>.tv-devices-slot{grid-column:auto;grid-row:auto;order:5}}
 </style>

@@ -68,7 +68,7 @@ onMounted(load)
         <h2 data-testid="tv-devices-title">{{ tr('Телевизоры', 'TVs') }} ({{ devices.length }} {{ tr('из', 'of') }} {{ limit }})</h2>
       </div>
     </div>
-    <p class="tv-devices-muted">{{ tr('К аккаунту можно привязать не более ' + limit + ' телевизоров (одинаково для всех тарифов). Компьютер и браузер место не занимают.', 'Up to ' + limit + ' TVs per account, the same for every plan. Your computer and browser do not take a slot.') }}</p>
+    <p class="tv-devices-muted">{{ tr('К аккаунту можно привязать не более ' + limit + ' телевизоров (одинаково для всех тарифов). Браузер место не занимает, компьютеры учитываются отдельно (см. «Компьютеры»).', 'Up to ' + limit + ' TVs per account, the same for every plan. A browser takes no slot; computers have their own limit (see “Computers”).') }}</p>
     <p v-if="error" role="alert" class="tv-devices-error" data-testid="tv-devices-error">{{ error }}</p>
     <p v-if="message" role="status" class="tv-devices-ok">{{ message }}</p>
     <p v-if="loaded && !devices.length" class="tv-devices-muted" data-testid="tv-devices-empty">{{ tr('Привязанных телевизоров нет.', 'No TVs linked yet.') }}</p>

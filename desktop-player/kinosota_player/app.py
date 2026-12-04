@@ -12,7 +12,7 @@ from .series import SeriesPage, episode_label
 from PySide6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,QLabel,
  QLineEdit,QPushButton,QStackedWidget,QListWidget,QListWidgetItem,QCheckBox,QFormLayout,QFrame,QScrollArea,QSizePolicy,QButtonGroup)
 from . import __version__
-from .api import API_ORIGIN, Api, ApiError
+from .api import API_ORIGIN, DESKTOP_SESSION_ERRORS, Api, ApiError
 from .credentials import SessionVault
 from .engine import Mpv
 from .catalog import PosterGrid, bookmarkable
@@ -139,10 +139,23 @@ class Window(QMainWindow):
         self.process_timer=QTimer(self);self.process_timer.setInterval(1000);self.process_timer.timeout.connect(self.check_process);self.process_timer.start()
         self.tv_timer=QTimer(self);self.tv_timer.setInterval(1000);self.tv_timer.timeout.connect(self.sync_tv);self.tv_timer.start()
         self.start_timer=QTimer(self);self.start_timer.setSingleShot(True);self.start_timer.setInterval(3000);self.start_timer.timeout.connect(self.slow_start)
-        self.remember.setChecked(self.preferences.get_remember_session() and bool(self.vault.backend))
+        self.remember.setChecked(self.preferences.get_remember_session() and self.vault_persistent())
+        # 0.4.3: this PC's stable id (the account's single PC slot) and a vault kept in step
+        # with every silent renewal of the 365-day session.
+        self.api.device_id=self.preferences.get_device_id();self.api.on_session=self.session_renewed
         if restore:
-            self.api.token=self.vault.load()
-            if self.api.token:self.work(self.api.access,self.signed_in)
+            blob=self.vault.load()
+            restored=self.api.restore(blob) if hasattr(self.api,'restore') else bool(setattr(self.api,'token',blob) or blob)
+            if restored:self.work(self.api.access,self.signed_in)
+    def vault_persistent(self):
+        """An OS vault or the native encrypted file can keep the session across restarts."""
+        return bool(getattr(self.vault,'persistent',getattr(self.vault,'backend',None)))
+    def session_blob(self):
+        return self.api.session_blob() if hasattr(self.api,'session_blob') else self.api.token
+    def session_renewed(self,blob):
+        """The API renewed (or lost) the PC session: keep the OS vault in step (any thread)."""
+        if not blob:self.vault.clear();return
+        if self.preferences.get_remember_session() and self.vault_persistent():self.vault.save(blob)
     def brand_label(self):
         x=QLabel('KINO<span style="color:#ffd400">SOTA</span> <span style="color:#aeb5be;font-weight:500">Player</span>')
         x.setObjectName('brand');return x
@@ -217,7 +230,7 @@ class Window(QMainWindow):
         self.identity=QLineEdit();self.password=QLineEdit();self.password.setEchoMode(QLineEdit.EchoMode.Password);self.otp=QLineEdit();self.otp.setMaxLength(32)
         for title,field in [('Логин или email',self.identity),('Пароль',self.password),('Код 2FA',self.otp)]:
             l=self.text(title,'fieldLabel');l.setBuddy(field);v.addWidget(l);v.addWidget(field)
-        self.remember=QCheckBox();self.remember.setChecked(bool(self.vault.backend));self.remember.toggled.connect(self.set_remember_session);v.addWidget(self.remember)
+        self.remember=QCheckBox();self.remember.setChecked(self.vault_persistent());self.remember.toggled.connect(self.set_remember_session);v.addWidget(self.remember)
         self.login_button=button('',self.login,True);v.addWidget(self.login_button);self.password.returnPressed.connect(self.login);self.otp.returnPressed.connect(self.login)
         self.browser_button=button('',self.start_pair);v.addWidget(self.browser_button)
         self.pair_label=self.text('','hint',True);self.pair_label.hide();v.addWidget(self.pair_label);outer.addWidget(card,1,Qt.AlignmentFlag.AlignVCenter);self.pages.addWidget(page)
@@ -274,7 +287,7 @@ class Window(QMainWindow):
             if box is not None and box.isChecked()!=checked:
                 box.blockSignals(True);box.setChecked(checked);box.blockSignals(False)
         if not checked:self.vault.clear()
-        elif self.api.token:self.vault.save(self.api.token)
+        elif self.api.token:self.vault.save(self.session_blob())
     def refresh_titles(self):
         self.results.title_language=self.title_language
         for i in range(self.results.count()):
@@ -327,7 +340,7 @@ class Window(QMainWindow):
         if not self.remember.isChecked():self.vault.clear()
         self.pair_timer.stop();self.pair=None;self.pair_label.clear();self.section=self.catalog_section;self.pages.setCurrentIndex(1);self.backdrop.set_catalog(True)
         self.account=dict(account);self.drawer.update_account(self.account);self.set_avatar(account.get('username',''));self.message.setText('Вход выполнен. Выберите фильм.')
-        if self.remember.isChecked() and not self.vault.save(self.api.token):self.message.setText('Вход выполнен. Защищённое хранилище недоступно: сессия останется только в памяти.')
+        if self.remember.isChecked() and not self.vault.save(self.session_blob()):self.message.setText('Вход выполнен. Защищённое хранилище недоступно: сессия останется только в памяти.')
         self.update_nav();self.tv.session_changed();self.tv.autostart_if_enabled();self.new_search()
         if not self.genres:self.load_genres()
         if self.pending_launch:self.redeem_launch()
@@ -722,8 +735,8 @@ class Window(QMainWindow):
         if isinstance(error,ApiError):
             self.message.setText(str(error))
             if error.status==401:
-                self.api.token=''
-                self.epoch+=1;self.search_timer.stop();self.search_generation+=1;self.search_running=False;self.search_queued=False;self.pair_timer.stop();self.pair=None;self.pending_poll=False;self.login_button.setEnabled(True);self.drawer.dismiss();self.account={};self.drawer.update_account({});self.results.posters.clear();self.results.clear();self.password.clear();self.otp.clear();self.vault.clear();self.stop();self.tv.session_changed();self.torrents.reset();self.series.reset();self.clear_catalog();self.pages.setCurrentIndex(0);self.backdrop.set_catalog(False);self.message.setText('Срок действия сессии истек. Пожалуйста, войдите снова.');self.identity.setFocus()
+                self.api.token='';self.api.refresh_token=''
+                self.epoch+=1;self.search_timer.stop();self.search_generation+=1;self.search_running=False;self.search_queued=False;self.pair_timer.stop();self.pair=None;self.pending_poll=False;self.login_button.setEnabled(True);self.drawer.dismiss();self.account={};self.drawer.update_account({});self.results.posters.clear();self.results.clear();self.password.clear();self.otp.clear();self.vault.clear();self.stop();self.tv.session_changed();self.torrents.reset();self.series.reset();self.clear_catalog();self.pages.setCurrentIndex(0);self.backdrop.set_catalog(False);self.message.setText(str(error) if error.code in DESKTOP_SESSION_ERRORS else 'Срок действия сессии истек. Пожалуйста, войдите снова.');self.identity.setFocus()
         elif isinstance(error,RuntimeError) and str(error) and str(error)!='Cancelled':self.message.setText(str(error))
         else:self.message.setText('Не удалось выполнить действие. Проверьте установку mpv и соединение.')
     def logout(self):
@@ -744,7 +757,7 @@ class Window(QMainWindow):
             # The viewer's own running browser (its signed-in session): one click on the site, no password.
             if not open_url(data['verification_uri']):self.message.setText('Откройте в браузере: '+data['verification_uri'])
             self.pair_timer.start()
-        self.work(lambda:self.api.request('POST','/desktop/pairing/start',{}),done)
+        self.work(self.api.pair_start if hasattr(self.api,'pair_start') else (lambda:self.api.request('POST','/desktop/pairing/start',{})),done)
     def poll_pair(self):
         if not self.pair:return
         if time.monotonic()>self.pair_until:self.pair_timer.stop();self.pair=None;self.message.setText('Время подтверждения истекло. Повторите вход через браузер.');return
@@ -754,9 +767,11 @@ class Window(QMainWindow):
             self.pending_poll=False
             if code!=self.pair:return
             if data.get('status')=='authorized':
-                self.pair_timer.stop();self.api.token=data['access_token'];self.work(self.api.access,self.signed_in)
+                self.pair_timer.stop()
+                if not getattr(self.api,'refresh_token',''):self.api.token=data['access_token']
+                self.work(self.api.access,self.signed_in)
         def fail(e):self.pending_poll=False;self.pair_timer.stop();self.show_error(e)
-        self.work(lambda:self.api.request('POST','/desktop/pairing/exchange',{'device_code':code}),done,fail)
+        self.work((lambda:self.api.pair_exchange(code)) if hasattr(self.api,'pair_exchange') else (lambda:self.api.request('POST','/desktop/pairing/exchange',{'device_code':code})),done,fail)
     def play_torrent(self,choice,force=False,attempt=0,recover_cinema=True,force_commercial=False):
         """Torrent title from the «Торренты» page or a website launch: ticket → mpv (--alang)."""
         if self.busy and not force:return
@@ -917,6 +932,7 @@ class Window(QMainWindow):
             elif isinstance(error,ApiError) and error.status==404:self.message.setText('Этот запуск создан другим аккаунтом. Войдите в приложение тем же аккаунтом, что и на сайте.')
             elif isinstance(error,ApiError) and error.status==410:self.message.setText('Ссылка устарела. Нажмите «Смотреть» на сайте ещё раз.')
             elif isinstance(error,ApiError) and error.status==403:self.message.setText('Для просмотра торрентов нужна подписка PRO.')
+            elif isinstance(error,ApiError) and error.code=='DESKTOP_DEVICE_LIMIT_REACHED':self.pending_launch=launch;self.message.setText(str(error))
             elif isinstance(error,ApiError) and error.status==409:self.message.setText('Источник ещё готовится. Попробуйте открыть фильм чуть позже.')
             else:self.show_error(error)
         self.work(lambda:self.api.open_launch(launch),done,fail)
@@ -937,12 +953,14 @@ class Window(QMainWindow):
         # expired or stale local session and persist only through the OS vault.
         token=meta.get('access_token')
         if isinstance(token,str) and token.strip():
-            self.api.token=token
+            # 0.4.3: a PC session (refresh token) adopted from the link is kept; a plain
+            # token from the link never replaces this PC's own long-lived session.
+            if not getattr(self.api,'refresh_token','') or meta.get('refresh_token'):self.api.token=token
             self.remember.setChecked(True)
             if self.pages.currentIndex()==0:
                 self.signed_in({})
             else:
-                self.vault.save(token)
+                self.vault.save(self.session_blob())
 
         if is_catalog_movie:
             # A KINOSOTA film the browser could not decode: same lease as a catalogue card.

@@ -2659,13 +2659,16 @@
         var sel = det.selected;
         var status = det.view && det.view.status ? det.view.status : null;
         var stage = prepStageOf(status);
+        /* 0.4.3: a rebuild runs for the whole title: its bar shows even while the current (ready) release is selected */
+        var rebuilding = !!(det.view && det.view.rebuilding) || !!(det.prep && det.prep.active && det.prep.rebuild);
         var active = !!(det.prep && det.prep.active) || (sel && (sel.state === 'queued' || sel.state === 'loading')) ||
             !!(det.view && (det.view.discovering || det.view.rebuilding)) || stage === 'queued' || stage === 'searching' || stage === 'checking';
-        if (!card || !isTorrentCard(card) || selectedIsReady(sel) || !active) {
+        if (!card || !isTorrentCard(card) || (selectedIsReady(sel) && !rebuilding) || !active) {
             hide(box);
             return;
         }
-        var pct = prepPercent(status, sel);
+        var pct = prepPercent(status, rebuilding ? null : sel);
+        if (rebuilding && (stage === 'ready' || stage === 'idle')) pct = PREP_PROGRESS.queued || 5;
         if (det.prep && det.prep.active && pct < 5) pct = 5;
         var label = (status && status.label) || PREP_STAGE_LABELS[stage] || (sel && sel.state === 'loading' ? PREP_STAGE_LABELS.checking : PREP_STAGE_LABELS.queued);
         if (det.view && (det.view.discovering || det.view.rebuilding) && !(status && status.label)) label = PREP_STAGE_LABELS.searching;
