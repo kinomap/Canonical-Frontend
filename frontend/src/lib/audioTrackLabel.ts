@@ -4,7 +4,7 @@
  * The Control Plane already sends clean `title`s (mkv_tracks.clean_track_title); this is the
  * defensive client pass for cached / older payloads. KINOSOTA Player (Python) and TV Lite (ES5)
  * implement the same contract and are tested against the same fixture:
- * `contracts/audio-track-labels.json`. ES5-safe regexes only (no lookbehind: WebKit 537).
+ * `desktop-player/contracts/audio-track-labels.json`. ES5-safe regexes only (no lookbehind: WebKit 537).
  */
 export const TRACK_LANG_FALLBACK: Record<string, string> = {
   ru: 'Русская озвучка',

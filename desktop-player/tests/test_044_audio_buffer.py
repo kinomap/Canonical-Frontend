@@ -9,10 +9,12 @@ import pytest
 
 from kinosota_player import __version__, cinema
 from kinosota_player.torrents import clean_track_label
+from kinosota_player.tv_bridge import ASSETS
+from test_tv_bridge import _js_function
 
-ROOT = Path(__file__).resolve().parents[2]
-CONTRACT = json.loads((ROOT / 'contracts' / 'audio-track-labels.json').read_text(encoding='utf-8'))
-TV_LITE = ROOT / 'desktop-player' / 'kinosota_player' / 'assets' / 'tv_lite' / 'tv-lite.js'
+CONTRACT_PATH = Path(__file__).resolve().parents[1] / 'contracts' / 'audio-track-labels.json'
+CONTRACT = json.loads(CONTRACT_PATH.read_text(encoding='utf-8'))
+TV_LITE = ASSETS / 'tv-lite.js'
 
 
 def test_version_is_044():
@@ -25,17 +27,17 @@ def test_player_audio_label_follows_the_shared_contract(case):
 
 
 @pytest.mark.skipif(shutil.which('node') is None, reason='node is required for the TV Lite contract')
-def test_tv_lite_audio_label_follows_the_shared_contract():
-    script = r"""
-    var fs = require('fs');
-    var src = fs.readFileSync(process.argv[1], 'utf8');
-    var i = src.indexOf('    function cleanTrackTitle(');
-    var j = src.indexOf('\n    }\n', i) + 6;
-    var f = new Function(src.slice(i, j) + '; return cleanTrackTitle;')();
-    var cases = JSON.parse(fs.readFileSync(process.argv[2], 'utf8')).cases;
-    console.log(JSON.stringify(cases.map(function (c) { return f(c.title, c.language, c.index); })));
-    """
-    out = subprocess.run(['node', '-e', script, str(TV_LITE), str(ROOT / 'contracts' / 'audio-track-labels.json')],
+def test_tv_lite_audio_label_follows_the_shared_contract(tmp_path):
+    fn_src = _js_function(TV_LITE.read_text(encoding='utf-8'), 'cleanTrackTitle')
+    script = tmp_path / 'audio_contract.js'
+    script.write_text(
+        '"use strict";\n'
+        + fn_src
+        + '\nvar cases = JSON.parse(require("fs").readFileSync(process.argv[2], "utf8")).cases;\n'
+        + 'console.log(JSON.stringify(cases.map(function (c) { return cleanTrackTitle(c.title, c.language, c.index); })));\n',
+        encoding='utf-8',
+    )
+    out = subprocess.run([shutil.which('node'), str(script), str(CONTRACT_PATH)],
                          check=True, capture_output=True, text=True).stdout
     assert json.loads(out) == [c['label'] for c in CONTRACT['cases']]
 
