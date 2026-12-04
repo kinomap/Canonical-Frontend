@@ -142,7 +142,8 @@ class Window(QMainWindow):
         self.remember.setChecked(self.preferences.get_remember_session() and self.vault_persistent())
         # 0.4.3: this PC's stable id (the account's single PC slot) and a vault kept in step
         # with every silent renewal of the 365-day session.
-        self.api.device_id=self.preferences.get_device_id();self.api.on_session=self.session_renewed
+        # The PC id is written to the settings only on first sign-in / launch (smoke / first start write nothing).
+        self.api.device_id=self.preferences.peek_device_id();self.api.device_provider=self.preferences.get_device_id;self.api.on_session=self.session_renewed
         if restore:
             blob=self.vault.load()
             restored=self.api.restore(blob) if hasattr(self.api,'restore') else bool(setattr(self.api,'token',blob) or blob)

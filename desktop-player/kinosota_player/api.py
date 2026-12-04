@@ -89,6 +89,7 @@ class Api:
         # 0.4.3 PC session: a stable per-PC id (preferences), the 365-day refresh token and a
         # callback that keeps the OS vault in step with every renewal.
         self.refresh_token='';self.device_id='';self.device_name=default_device_name();self.on_session=None
+        self.device_provider=None  # 0.4.3: creates + stores the PC id on first real use (never at start-up)
         self.refresh_lock=threading.Lock()
         self.client=httpx.Client(base_url=self.origin+'/api/v1/',timeout=20,follow_redirects=False,transport=transport,
             headers={'User-Agent':USER_AGENT,'Accept':'application/json'})
@@ -99,8 +100,15 @@ class Api:
             transport=transport,headers={'User-Agent':USER_AGENT})
     # ---- 0.4.3: the player's own long-lived session (1 PC slot, 365-day sliding refresh) ----
     REFRESH_AHEAD=15*60  # renew the access token this long before it expires
+    def current_device_id(self):
+        """The PC slot id; created and saved only when a login / pairing / launch / refresh needs it."""
+        if not self.device_id and self.device_provider:
+            try:self.device_id=str(self.device_provider() or '')
+            except Exception:self.device_id=''
+        return self.device_id
     def desktop_identity(self):
-        return {'client_kind':'desktop','device_id':self.device_id,'device_name':self.device_name} if self.device_id else {}
+        device=self.current_device_id()
+        return {'client_kind':'desktop','device_id':device,'device_name':self.device_name} if device else {}
     def session_blob(self):
         """What the OS vault keeps: the access + refresh pair (a plain token for an old server)."""
         if self.refresh_token:return json.dumps({'v':2,'access':self.token,'refresh':self.refresh_token},separators=(',',':'))
@@ -133,7 +141,7 @@ class Api:
         with self.refresh_lock:
             refresh=self.refresh_token
             if not refresh:return False
-            try:r=self.client.post('desktop/session/refresh',json={'refresh_token':refresh,'device_id':self.device_id or None},headers={'Accept':'application/json'})
+            try:r=self.client.post('desktop/session/refresh',json={'refresh_token':refresh,'device_id':self.current_device_id() or None},headers={'Accept':'application/json'})
             except httpx.HTTPError:return False  # offline: keep the session, try again later
             if r.status_code in (401,403):
                 if self.refresh_token==refresh:self.token='';self.refresh_token='';self._session_changed()

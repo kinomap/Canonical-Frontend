@@ -337,6 +337,10 @@ class Preferences:
     def set_remember_session(self,remember):
         self.settings.setValue('remember_session','true' if remember else 'false')
         self.settings.sync()
+    def peek_device_id(self):
+        """The stored PC id, or '' (never creates or writes one)."""
+        value=str(self.settings.value('desktop_device_id','') or '')
+        return value if re.fullmatch(r'kp-[0-9a-f]{32}',value) else ''
     def get_device_id(self):
         """A stable random id of this PC install (0.4.3: the account's single PC slot)."""
         value=str(self.settings.value('desktop_device_id','') or '')
