@@ -75,7 +75,11 @@ async function mountPlayer(query: Record<string, string>) {
   return wrapper
 }
 
-describe('TV player: KINOSOTA intro -> pre-roll -> film', () => {
+// Every wait in this suite runs on fake timers (the assertions never depend on
+// the wall clock); a full parallel run of the repository can still take more
+// than the default 5 s of real CPU time for one mount + timeline (0.4.5: one
+// test measured 5.9 s under load), so the wall-clock budget is wider.
+describe('TV player: KINOSOTA intro -> pre-roll -> film', { timeout: 20_000 }, () => {
   beforeEach(async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
     vi.spyOn(introClock, 'now').mockImplementation(() => Date.now())

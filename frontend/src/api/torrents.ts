@@ -74,6 +74,13 @@ export type TorrentSourcesView = {
   warning?: string | null
   /** A rebuild is still picking a working release (search or probe in flight). */
   rebuilding?: boolean
+  /**
+   * 0.4.5 quiet card, the server's verdict: 'preparing' / 'rebuilding' show progress and poll;
+   * 'idle' (the title plays, or nothing runs) shows none.
+   */
+  activity?: 'idle' | 'preparing' | 'rebuilding'
+  /** 'idle' while later seasons / alternatives load behind «Готово»: refresh slowly, no spinner. */
+  background?: boolean
 }
 export type StreamChoice = { source_id?: string | null; season?: number | null; episode?: number | null; file_index?: number | null }
 export type PlaybackTicket = { stream_url: string; expires_at: string; title: string; source_id?: string | null; season?: number | null; episode?: number | null }

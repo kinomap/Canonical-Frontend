@@ -44,6 +44,9 @@ PREP_PROGRESS = {'not_queued': 0, 'unavailable': 0, 'queued': 10, 'retrying': 10
                  'loading': 75, 'partial': 100, 'playable': 100}
 IN_PROGRESS = ('queued', 'searching', 'loading', 'retrying')
 POLL_MS = 4000
+# 0.4.5 quiet card: «Готово» and later seasons / alternatives load behind it — a slow refresh, no spinner.
+BACKGROUND_POLL_MS = 60000
+RETRY_POLL_MS = 30000
 ACTION_TEXT = {'loading': 'Загружаем…', 'retry': 'Повторить', 'subscribe': 'Нужна подписка PRO',
                'launch': 'Смотреть', 'missing': 'Серия не найдена', 'prepare': 'Подготовить раздачу',
                'wait': 'Готовим раздачу…', 'discover': 'Найти раздачи', 'library': 'Добавить в кинотеку'}
@@ -207,6 +210,26 @@ def in_flight(view):
     status = ((view or {}).get('status') or {}).get('status')
     return bool((view or {}).get('discovering') or (view or {}).get('rebuilding')) or status in IN_PROGRESS or any(
         isinstance(s, dict) and s.get('state') in ('queued', 'loading') for s in (view or {}).get('sources') or [])
+
+
+def poll_delay(view, selected=None):
+    """Next refresh of the title page in ms, or None (0.4.5, the website's nextPollDelay).
+
+    A server that reports ``activity`` decides: once the title plays ('idle') the page stops the
+    4-second poll and its re-render even while later seasons / alternatives load behind «Готово»
+    (a slow refresh only), unless the viewer waits for a release they picked themselves.
+    """
+    view = view or {}
+    activity = view.get('activity')
+    if activity is None or view.get('rebuilding'):
+        return POLL_MS if in_flight(view) else None
+    if isinstance(selected, dict) and not selected.get('default') and selected.get('state') in ('queued', 'loading'):
+        return POLL_MS
+    if activity == 'idle':
+        if view.get('background'):
+            return BACKGROUND_POLL_MS
+        return RETRY_POLL_MS if view.get('discovering') else None
+    return POLL_MS
 
 
 def progress_state(view, selected):
@@ -462,6 +485,11 @@ class AudioTrackDialog(QDialog):
         self.setWindowTitle(self.t('Выбор аудиодорожки'))
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        # 0.4.5 (GNOME Wayland, Qt 6.6+): showing a new top-level window makes Qt ask for an
+        # xdg-activation token carrying the app id; GNOME Shell counts that as an application start and
+        # shows the busy (spinner) cursor until the start times out. The dialog is transient for the
+        # focused player window, which GNOME focuses on map without that request.
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setModal(True)
         self.setFixedWidth(480)
         outer = QVBoxLayout(self)
@@ -1186,12 +1214,17 @@ class TorrentPage(QWidget):
         def done(view):
             if generation != self.detail_generation:
                 return
-            self.view = view if isinstance(view, dict) else {}
+            view = view if isinstance(view, dict) else {}
+            # 0.4.5: an unchanged answer re-renders nothing (the quiet page behind «Готово»).
+            changed = view != self.view or self.load_failed
+            self.view = view
             self.load_failed = False
-            self.ensure_episode()
-            self.render()
-            if in_flight(self.view):
-                self.poll.start(POLL_MS)
+            if changed:
+                self.ensure_episode()
+                self.render()
+            delay = poll_delay(self.view, self.selected())
+            if delay is not None:
+                self.poll.start(delay)
 
         def fail(error):
             if generation != self.detail_generation:
@@ -1402,6 +1435,7 @@ class TorrentPage(QWidget):
                 return
             self.busy = ''
             self.hint = message(result) if callable(message) else message
+            self.render()   # the refresh below re-renders only a changed answer (0.4.5)
             self.refresh()
 
         def fail(error):
@@ -1685,6 +1719,8 @@ class TorrentPage(QWidget):
     def _audio_dialog_closed(self, dialog):
         if self.audio_dialog is dialog:
             self.audio_dialog = None
+        # 0.4.5: every «Аудио» built a new native window that stayed alive hidden (one per open).
+        dialog.deleteLater()
         dialog.deleteLater()
 
     def close_audio_dialog(self):

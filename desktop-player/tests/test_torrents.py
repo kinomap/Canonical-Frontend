@@ -10,8 +10,8 @@ from PySide6.QtWidgets import QApplication
 from kinosota_player.api import Api, ApiError
 from kinosota_player.app import Window
 from kinosota_player.direct import DirectPlayer, launch_args, stream_of
-from kinosota_player.torrents import (TorrentPage, audio_args, best_source, in_flight, media_title_args,
-    progress_state, progress_text, size_text)
+from kinosota_player.torrents import (BACKGROUND_POLL_MS, POLL_MS, TorrentPage, audio_args, best_source, in_flight,
+    media_title_args, poll_delay, progress_state, progress_text, size_text)
 from kinosota_player.preferences import translate
 from kinosota_player.suggest import highlight_parts
 
@@ -967,4 +967,47 @@ def test_card_of_choices_ends_on_the_poster_line_in_both_layouts():
     page.resize(800, 700)
     app.processEvents()
     assert page.poster_size == (180, 270) and page.info_body.minimumHeight() == 270
+    page.close()
+
+
+def test_quiet_page_after_ready_follows_the_server_activity():
+    """0.4.5: «Готово» stops the 4-second poll even while later seasons load behind it."""
+    ready = tv_view()
+    ready.update(activity='idle', background=False)
+    assert poll_delay(ready) is None
+    loading = copy.deepcopy(ready)
+    loading['sources'].append(source(C, '1080p', ['ru'], state='loading', seeders=60, episodes=[(3, 1)]))
+    loading['background'] = True
+    assert in_flight(loading)                         # the 0.4.4 rule would poll every 4 s
+    assert poll_delay(loading, loading['sources'][0]) == BACKGROUND_POLL_MS
+    # A release the viewer picked themselves keeps the live poll while it loads.
+    assert poll_delay(loading, loading['sources'][2]) == POLL_MS
+    assert poll_delay(dict(ready, activity='preparing')) == POLL_MS
+    rebuilding = dict(ready, activity='rebuilding', rebuilding=True)
+    assert poll_delay(rebuilding) == POLL_MS
+    legacy = copy.deepcopy(loading)
+    legacy.pop('activity'), legacy.pop('background')
+    assert poll_delay(legacy) == POLL_MS              # an older server keeps the 0.4.4 rule
+
+
+def test_an_unchanged_answer_does_not_re_render_the_page(monkeypatch):
+    view = tv_view()
+    view['sources'].append(source(C, '1080p', ['ru'], state='loading', seeders=60, episodes=[(3, 1)]))
+    view.update(activity='idle', background=True)
+    api = FakeApi()
+    api.views = [view]
+    page, notes, errors = page_for(api)
+    page.open_title({'kind': 'tv', 'tmdb_id': 1399, 'title': 'Игра престолов'})
+    assert page.poll.isActive() and page.poll.interval() == BACKGROUND_POLL_MS
+    renders = []
+    monkeypatch.setattr(page, 'render', lambda: renders.append(1))
+    api.views = [copy.deepcopy(view)]
+    page.refresh()
+    assert renders == [] and page.poll.interval() == BACKGROUND_POLL_MS
+    changed = copy.deepcopy(view)
+    changed['sources'][2].update(state='ready', progress=100)
+    changed['background'] = False
+    api.views = [changed]
+    page.refresh()
+    assert renders == [1] and not page.poll.isActive()
     page.close()

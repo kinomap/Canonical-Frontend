@@ -26,6 +26,8 @@ import { audioCodecLabel, audioCodecPlayable, codecList, containerRisk, markCode
 export const POLL_MS = PREP_POLL_MS
 /** The server scheduled a retry (nothing found yet / tracker error): look again now and then. */
 export const RETRY_POLL_MS = 30000
+/** 0.4.5: «Готово», later seasons / alternatives load quietly — a slow refresh, never a spinner. */
+export const BACKGROUND_POLL_MS = 60000
 /** The access check never hangs the button: after this the viewer gets a clickable «Повторить». */
 export const ACCESS_TIMEOUT_MS = 5000
 /** Preparation that shows no progress this long offers a forced restart instead of a dead button. */
@@ -267,6 +269,41 @@ const moving = (v: TorrentSourcesView) =>
 /** Final for now: nothing found on the trackers / the attempt failed. */
 const settled = (stage: PrepStage) => stage === 'not_found' || stage === 'failed'
 
+/**
+ * Next live refresh of the card, or null when nothing can change by itself (0.4.5).
+ * A server that reports `activity` decides: once the title plays ('idle') the card stops the
+ * fast poll even while later seasons / alternatives load behind «Готово» (slow refresh only),
+ * unless the viewer waits for a release they picked themselves.
+ */
+export function nextPollDelay(
+  v: TorrentSourcesView | null,
+  state: { rebuildPending?: boolean; loadError?: boolean; selected?: TorrentSource | null } = {},
+): number | null {
+  if (state.rebuildPending) return REBUILD_POLL_MS
+  if (!v) return state.loadError ? POLL_MS * 2 : null
+  const fast = state.loadError ? POLL_MS * 2 : POLL_MS
+  if (v.activity !== undefined && !v.rebuilding) {
+    const picked = state.selected
+    if (picked && !picked.default && (picked.state === 'queued' || picked.state === 'loading')) return fast
+    if (v.activity === 'idle') return v.background ? BACKGROUND_POLL_MS : (v.discovering ? RETRY_POLL_MS : null)
+    return fast
+  }
+  if (moving(v) || v.rebuilding || (v.discovering && !settled(stageOf(v.status)))) return fast
+  return v.discovering ? RETRY_POLL_MS : null
+}
+
+/**
+ * One background look for alternatives, only for a title prepared before releases were tracked
+ * (its list holds nothing but the legacy entry). 0.4.4+ remembers every searched candidate, so a
+ * ready title with a single release never starts a search behind «Готово» (0.4.5).
+ */
+export function wantsAutoDiscover(v: TorrentSourcesView): boolean {
+  if (!v.allowed || !v.in_library || v.discovering || v.rebuilding) return false
+  if (stageOf(v.status) !== 'ready') return false
+  const live = v.sources.filter((s) => s.state !== 'failed')
+  return live.length <= 1 && live.every((s) => !s.source_id)
+}
+
 function discoverMessage(result: string, scope: 'title' | 'episodes', stage: PrepStage): string {
   if (result === 'cooldown') return scope === 'episodes' ? 'Новые серии можно будет проверить чуть позже' : 'Повторный поиск станет доступен чуть позже'
   if (result === 'no_demand') return 'Добавьте запись в кинотеку, чтобы начать поиск'
@@ -322,6 +359,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
   const voicePicked = ref(false)
   let generation = 0
   let timer: ReturnType<typeof setTimeout> | undefined
+  let viewSignature = ''
   let controller: AbortController | undefined
   let launchController: AbortController | undefined
 
@@ -645,11 +683,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
 
   /** Next live refresh, or null when nothing can change by itself. */
   function pollDelay(): number | null {
-    if (rebuildPending.value) return REBUILD_POLL_MS
-    const v = view.value
-    if (!v) return loadError.value ? POLL_MS * 2 : null
-    if (moving(v) || v.rebuilding || (v.discovering && !settled(stageOf(v.status)))) return loadError.value ? POLL_MS * 2 : POLL_MS
-    return v.discovering ? RETRY_POLL_MS : null
+    return nextPollDelay(view.value, { rebuildPending: rebuildPending.value, loadError: loadError.value, selected: selected.value })
   }
 
   function schedule() {
@@ -678,7 +712,12 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     try {
       const result = await torrentPlaybackApi.sources(target.kind, target.tmdb_id, controller.signal)
       if (version !== generation) return
-      view.value = result
+      // 0.4.5: an unchanged answer re-renders nothing (the quiet card behind «Готово»).
+      const signature = JSON.stringify(result)
+      if (signature !== viewSignature || !view.value) {
+        viewSignature = signature
+        view.value = result
+      }
       loadError.value = false
       if (rebuildPending.value) settleRebuild(result)
       autoDiscover(result)
@@ -722,9 +761,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
   /** A title prepared before alternatives were tracked: look once for other qualities/voices. */
   function autoDiscover(v: TorrentSourcesView) {
     const target = item.value
-    if (!target || !v.allowed || !v.in_library || v.discovering) return
-    if (stageOf(v.status) !== 'ready') return
-    if (v.sources.filter((s) => s.state !== 'failed').length > 1) return
+    if (!target || !wantsAutoDiscover(v)) return
     const k = `${target.kind}:${target.tmdb_id}`
     if (autoDiscovered.has(k)) return
     autoDiscovered.add(k)
