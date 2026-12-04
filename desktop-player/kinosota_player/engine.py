@@ -135,8 +135,14 @@ def native_loader():
         finally:
             if not kernel.SetDllDirectoryW(previous or None):raise OSError('Cannot restore DLL search directory')
 
+# A cold first launch of the bundled mpv may take several seconds: macOS verifies the
+# signatures of ~40 freshly installed dylibs (Gatekeeper), Windows Defender scans the
+# DLLs. 1 s turned a healthy install into a false "mpv is not installed" (CI Run
+# 47421730841 macOS attempt 1); 10 s still bounds a truly hung binary.
+MPV_PROBE_TIMEOUT=10.0
+
 def _is_executable_mpv(path):
-    """Return True only when ``[path, '--version']`` exits with code 0 within 1s."""
+    """Return True only when ``[path, '--version']`` exits with code 0 within MPV_PROBE_TIMEOUT."""
     if not path:
         return False
     candidate=Path(str(path))
@@ -150,7 +156,7 @@ def _is_executable_mpv(path):
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=1,
+                timeout=MPV_PROBE_TIMEOUT,
                 check=False,
                 creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0) if os.name=='nt' else 0,
             )
