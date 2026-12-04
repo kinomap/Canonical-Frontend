@@ -9,7 +9,7 @@ Windows/Linux pass the link in argv (a second process), macOS delivers a FileOpe
 event to the running app. A per-user local socket forwards links from a second
 process to the window that is already open.
 """
-import getpass, hashlib, re, uuid
+import getpass, hashlib, os, re, uuid
 from urllib.parse import parse_qs, urlsplit
 from PySide6.QtCore import QEvent, QObject, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -113,7 +113,22 @@ class Instance(QObject):
             probe.disconnectFromServer()
             return False
         QLocalServer.removeServer(name)  # Stale socket left by a crashed run.
-        return self.server.listen(name)
+        if os.name != 'posix':
+            return self.server.listen(name)
+        # 0.4.5: UserAccessOption alone was not deterministic (a full test run saw
+        # the socket at 0o775 under umask 0002). The socket is created under a
+        # private umask, so it is never reachable by the group even for a moment,
+        # and its mode is pinned to 0o700 after the bind.
+        previous = os.umask(0o077)
+        try:
+            listening = self.server.listen(name)
+        finally:
+            os.umask(previous)
+        if listening:
+            path = self.server.fullServerName()
+            if path and os.path.exists(path):
+                os.chmod(path, 0o700)
+        return listening
 
     def close(self):
         """Stop receiving links and remove the socket now (quit, update restart), not when the OS reaps us.
