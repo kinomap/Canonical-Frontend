@@ -517,8 +517,10 @@ class AudioTrackDialog(QDialog):
         self.meta_label = QLabel(caption)
         self.meta_label.setObjectName('audioDialogMeta')
         self.meta_label.setWordWrap(True)
-        self.meta_label.setVisible(bool(caption))
+        # 0.4.5: parent first. setVisible(True) on the still parentless label mapped it as a stray top-level
+        # window on every «Аудио» (GNOME Wayland: an xdg-activation start that never completes, the busy cursor).
         box.addWidget(self.meta_label)
+        self.meta_label.setVisible(bool(caption))
         box.addSpacing(14)
         # Language groups of checkable rows, one checked: the track mpv starts with.
         listing = QWidget()
@@ -696,8 +698,8 @@ class TorrentPage(QWidget):
         self.list_controls = QWidget()
         self.list_controls.setLayout(row)
         row.setContentsMargins(0, 0, 0, 0)
+        v.addWidget(self.list_controls)   # 0.4.5: parent first, never a stray top-level window
         self.list_controls.setVisible(not self.embedded)
-        v.addWidget(self.list_controls)
         self.grid = PosterGrid(self.api.origin)
         self.grid.title_language = self.title_language
         self.grid.itemClicked.connect(self.open_item)

@@ -195,8 +195,10 @@ class AdaptiveStack(QWidget):
 
     def addWidget(self, widget):
         self._pages.append(widget)
-        widget.setVisible(len(self._pages) - 1 == self._index)
+        # 0.4.5: parent first. setVisible(True) on a still parentless page mapped it as a stray top-level
+        # window for a moment (GNOME Wayland: an xdg-activation start that never completes, the busy cursor).
         self._box.addWidget(widget)
+        widget.setVisible(len(self._pages) - 1 == self._index)
         return len(self._pages) - 1
 
     def count(self):
