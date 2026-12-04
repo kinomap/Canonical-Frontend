@@ -159,6 +159,47 @@ def test_mpv_validation_rejects_broken_opt_binary_and_falls_back_to_system_mpv(t
     assert '--osd-level=0' in mpv._base_args()
 
 
+def test_mpv_probe_timeout_tolerates_cold_first_launch(monkeypatch, tmp_path):
+    """0.4.5: a 1 s probe made a healthy cold-start bundle look like "mpv is not installed"."""
+    import os
+    import subprocess
+    from kinosota_player import engine
+    assert engine.MPV_PROBE_TIMEOUT >= 8
+    fake = tmp_path / ('mpv.exe' if os.name == 'nt' else 'mpv')
+    fake.write_bytes(b'')
+    fake.chmod(0o755)
+    seen = {}
+    def run(args, **kwargs):
+        seen.update(kwargs, args=args)
+        return subprocess.CompletedProcess(args, 0)
+    monkeypatch.setattr(engine.subprocess, 'run', run)
+    assert engine._is_executable_mpv(fake)
+    assert seen['args'] == [str(fake), '--version'] and seen['timeout'] == engine.MPV_PROBE_TIMEOUT
+    def slow(args, **kwargs):
+        raise subprocess.TimeoutExpired(args, kwargs['timeout'])
+    monkeypatch.setattr(engine.subprocess, 'run', slow)
+    assert not engine._is_executable_mpv(fake)
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Exercises POSIX #!/bin/sh mpv stand-ins')
+def test_bundled_mpv_slow_version_probe_is_still_selected(tmp_path, monkeypatch):
+    """A bundled mpv answering --version after 1.5 s (cold dylib load) must win over PATH."""
+    from kinosota_player import engine
+    bundle = tmp_path / 'mpv'
+    bundle.mkdir()
+    slow_mpv = bundle / 'mpv'
+    slow_mpv.write_text('#!/bin/sh\nsleep 1.5\nexit 0\n')
+    slow_mpv.chmod(0o755)
+    monkeypatch.setattr(engine.sys, '_MEIPASS', str(tmp_path), raising=False)
+    monkeypatch.setattr(engine.shutil, 'which', lambda name: None)
+    assert engine.Mpv().executable == str(slow_mpv)
+    hung = tmp_path / 'hung_mpv'
+    hung.write_text('#!/bin/sh\nexec sleep 30\n')
+    hung.chmod(0o755)
+    monkeypatch.setattr(engine, 'MPV_PROBE_TIMEOUT', 0.3)
+    assert not engine._is_executable_mpv(hung)
+
+
 def test_the_external_mpv_window_binds_the_wheel_to_volume_and_never_seeks(tmp_path):
     import tempfile
     from pathlib import Path
