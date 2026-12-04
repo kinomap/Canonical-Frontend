@@ -207,7 +207,14 @@ def test_the_bar_takes_the_live_percent_of_the_loading_release():
     assert "sel.state === 'loading' && typeof sel.progress === 'number'" in percent
     assert 'sel.progress * (sel.progress > 1 ? 1 : 100)' in percent
     bar = _js_function(js, 'renderPrepBar')
-    assert 'prepPercent(status, sel)' in bar and "PREP_STAGE_LABELS.checking" in bar
+    # 0.4.3: during a rebuild the bar follows the title's rebuild, not the (ready) selected release.
+    assert 'prepPercent(status, rebuilding ? null : sel)' in bar and "PREP_STAGE_LABELS.checking" in bar
+
+
+def test_043_rebuild_bar_shows_even_while_the_ready_release_is_selected():
+    bar = _js_function(_read('tv-lite.js'), 'renderPrepBar')
+    assert 'var rebuilding = !!(det.view && det.view.rebuilding)' in bar
+    assert '(selectedIsReady(sel) && !rebuilding)' in bar
 
 
 # ---------------------------------------------------------------- Kinoteka: catalogue (Telegram) vs torrents --

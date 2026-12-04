@@ -484,6 +484,22 @@ describe('0.4.1: live progress, visible button texts, SVG flags', () => {
     expect(wrapper!.get('[data-testid="tv-details-progress-percent"]').text()).toBe('70%')
   })
 
+  it('0.4.3: a running rebuild names its steps and never shows the old release as 100%', async () => {
+    api.sources.mockResolvedValue(live('ready', {}, { status: 'playable', playable: true, progress: 100 }))
+    api.rebuild.mockResolvedValue({ ...live('ready', {}, { status: 'playable', playable: true, progress: 100 }, { rebuilding: true }), rebuild: 'rebuilding' })
+    await mountDetails({ src: 'torrent', kind: 'movie', id: '550' })
+    press('ArrowRight'); press('ArrowRight'); press('Enter'); await flushPromises()
+    expect(wrapper!.get('[data-testid="tv-details-progress-label"]').text()).toBe('Ищем новую раздачу…')
+    expect(wrapper!.get('[data-testid="tv-details-progress-percent"]').text()).not.toBe('100%')
+    api.sources.mockResolvedValue({ ...live('loading', { progress: 0.8 }, { status: 'loading', playable: false, progress: 80 }, { rebuilding: true }) })
+    await vi.advanceTimersByTimeAsync(2500); await flushPromises()
+    expect(wrapper!.get('[data-testid="tv-details-progress-label"]').text()).toBe('Проверяем раздачу…')
+    api.sources.mockResolvedValue({ ...live('loading', { progress: 0.93 }, { status: 'loading', playable: false, progress: 93 }, { rebuilding: true }) })
+    await vi.advanceTimersByTimeAsync(2500); await flushPromises()
+    expect(wrapper!.get('[data-testid="tv-details-progress-label"]').text()).toBe('Сохраняем на сервер…')
+    expect(wrapper!.get('[data-testid="tv-details-progress-percent"]').text()).toBe('93%')
+  })
+
   it('rebuild answered busy with NOTHING running on the server stops the bar and explains why', async () => {
     api.sources.mockResolvedValue(live('ready', {}, { status: 'playable', playable: true, progress: 100 }))
     api.rebuild.mockResolvedValue({ ...live('ready', {}, { status: 'playable', playable: true, progress: 100 }), rebuild: 'busy' })

@@ -337,6 +337,14 @@ class Preferences:
     def set_remember_session(self,remember):
         self.settings.setValue('remember_session','true' if remember else 'false')
         self.settings.sync()
+    def get_device_id(self):
+        """A stable random id of this PC install (0.4.3: the account's single PC slot)."""
+        value=str(self.settings.value('desktop_device_id','') or '')
+        if not re.fullmatch(r'kp-[0-9a-f]{32}',value):
+            import uuid
+            value='kp-'+uuid.uuid4().hex
+            self.settings.setValue('desktop_device_id',value);self.settings.sync()
+        return value
 
 _CYRILLIC = re.compile('[а-яёіїєґ]', re.IGNORECASE)
 

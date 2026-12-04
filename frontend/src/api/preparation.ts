@@ -60,6 +60,19 @@ export function stageLabel(item: StageSource | null | undefined): string {
 }
 export const isActiveStage = (item: StageSource | null | undefined): boolean => ACTIVE_STAGES.includes(stageOf(item))
 
+/** 0.4.3: a running rebuild names its own steps (the KINOSOTA Player shows the same three). */
+export const REBUILD_STAGE_LABELS = {
+  search: 'Ищем новую раздачу…',
+  check: 'Проверяем раздачу…',
+  save: 'Сохраняем на сервер…',
+} as const
+/** The last stretch of «loading» (75 -> 95 on the server) is the release being kept on the server. */
+export const REBUILD_SAVE_FROM = 90
+export function rebuildStageLabel(item: StageSource | null | undefined, percent: number): string {
+  if (stageOf(item) !== 'checking') return REBUILD_STAGE_LABELS.search
+  return percent >= REBUILD_SAVE_FROM ? REBUILD_STAGE_LABELS.save : REBUILD_STAGE_LABELS.check
+}
+
 export const preparationApi = {
   status(keys: string[]): Promise<{ statuses: PrepStatusMap }> {
     if (!keys.length) return Promise.resolve({ statuses: {} })

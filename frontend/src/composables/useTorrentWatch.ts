@@ -279,7 +279,7 @@ export const REBUILD_MESSAGES: Record<TorrentRebuildOutcome, string> = {
   rebuilding: REBUILD_PROGRESS,
   cooldown: 'Пересборка уже запущена — подождите несколько секунд',
   busy: 'Источник уже собирается — подождите немного',
-  no_source: 'Добавьте запись в кинотеку, чтобы пересобрать источник',
+  no_source: 'Источник пока не найден — попробуйте пересобрать чуть позже',
 }
 /** «Подобран новый источник: 2160p WEB-DL, Пифагор, LostFilm, Оригинал» — what the rebuild assembled. */
 export function rebuiltSummary(source: TorrentSource | null): string {
@@ -531,6 +531,22 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     const v = view.value
     if (access.value !== true || !v?.allowed) return null
     const s = selected.value
+    // A rebuild runs for the whole title: its bar follows the server's rebuild
+    // status (search -> rank -> load) and never hides behind an older ready /
+    // candidate release the viewer happens to have selected.
+    if (rebuildPending.value || v.rebuilding) {
+      const st = v.status
+      const current = stageOf(st)
+      const moving = ACTIVE_STAGES.includes(current)
+      const stage: PrepStage = moving ? current : 'queued'
+      return {
+        status: moving ? st.status : 'queued', stage,
+        progress: moving ? (st.progress ?? PREP_PROGRESS[st.status] ?? 10) : PREP_PROGRESS.queued,
+        startMs: null,
+        label: moving ? stageLabel(st) : REBUILD_PROGRESS,
+        quality: s?.quality ?? null,
+      }
+    }
     if (s && !s.default) {
       if (s.state === 'failed') return { status: 'unavailable', stage: 'failed', progress: 0, startMs: null, label: 'Раздача не отвечает' }
       if (s.state === 'candidate') return { status: 'not_queued', stage: 'idle', progress: 0, startMs: null, label: 'Раздача не подготовлена' }

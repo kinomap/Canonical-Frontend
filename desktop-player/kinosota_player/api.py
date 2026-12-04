@@ -1,5 +1,5 @@
 """HTTPS API client. No passwords on disk, no tokens in URLs or logs."""
-import hashlib, json, os, re, secrets, threading, time, uuid
+import base64, hashlib, json, os, platform, re, secrets, socket, threading, time, uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 import httpx
@@ -10,6 +10,19 @@ USER_AGENT='KINOSOTA-Player/'+__version__
 # Stream warm-up: the first bytes of a cold torrent may take a while; mpv gets the URL only once they flow.
 WARM_RANGE='bytes=0-262143';WARM_ENOUGH=65536
 STALE_STREAM=(400,401,403,404,410)
+def _jwt_exp(token):
+    """The exp claim of a JWT (read only, never trusted for auth: the server checks it)."""
+    try:
+        part=str(token).split('.')[1];part+='='*(-len(part)%4)
+        return float(json.loads(base64.urlsafe_b64decode(part.encode()))['exp'])
+    except Exception:return None
+
+def default_device_name():
+    """How this PC appears in Profile -> Security (no personal data beyond the host name)."""
+    host=re.sub(r'[^\w .-]+','',socket.gethostname() or '')[:60].strip() or 'PC'
+    system={'Darwin':'macOS'}.get(platform.system(),platform.system() or 'PC')
+    return f'{host} ({system})'
+
 class ApiError(Exception):
     def __init__(self,status,code='',message=''):
         self.status=status;self.code=code
@@ -23,6 +36,12 @@ TICKET_ERRORS={403:'Для просмотра торрентов нужна по
     409:'Раздача ещё готовится. Попробуйте через минуту.',422:'Такой серии нет в выбранной раздаче.',
     503:'Медиасервер временно недоступен. Попробуйте открыть фильм чуть позже.'}
 KINDS=('movie','tv')
+# 0.4.3: the account's single PC slot (the server sends the exact text; these are fallbacks).
+DESKTOP_SESSION_ERRORS={
+    'DESKTOP_DEVICE_LIMIT_REACHED':'К аккаунту уже привязан 1 компьютер. Отвяжите его в Профиле -> Безопасность, чтобы войти на новом устройстве.',
+    'DESKTOP_DEVICE_REVOKED':'Этот компьютер отвязан от аккаунта или сессия завершена. Войдите снова.',
+    'DESKTOP_SESSION_INVALID':'Сессия плеера недействительна. Войдите снова.',
+    'SESSION_REVOKED':'Пароль изменён или выполнен выход на всех устройствах. Войдите снова.'}
 # 0.2.3: /series_playback/start reasons in the app's words (the server answers in English).
 SERIES_ERRORS={404:'Серия не найдена. Обновите страницу сериала.',409:'Для этой серии пока нет доступного источника.',
     503:'Медиасервер временно недоступен. Попробуйте открыть серию чуть позже.',
@@ -67,6 +86,10 @@ class Api:
         if parsed.scheme!='https' or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ('','/'):
             raise ValueError('A plain HTTPS origin is required')
         self.origin=origin.rstrip('/');self.token='';self.lock=threading.RLock()
+        # 0.4.3 PC session: a stable per-PC id (preferences), the 365-day refresh token and a
+        # callback that keeps the OS vault in step with every renewal.
+        self.refresh_token='';self.device_id='';self.device_name=default_device_name();self.on_session=None
+        self.refresh_lock=threading.Lock()
         self.client=httpx.Client(base_url=self.origin+'/api/v1/',timeout=20,follow_redirects=False,transport=transport,
             headers={'User-Agent':USER_AGENT,'Accept':'application/json'})
         # Media node client: no session token, no redirects; the signed stream URL is the only credential.
@@ -74,7 +97,61 @@ class Api:
         # Player builds: long transfers on their own client, so catalogue requests never wait behind them.
         self.downloads=httpx.Client(base_url=self.origin+'/api/v1/',timeout=httpx.Timeout(60,connect=10),follow_redirects=False,
             transport=transport,headers={'User-Agent':USER_AGENT})
+    # ---- 0.4.3: the player's own long-lived session (1 PC slot, 365-day sliding refresh) ----
+    REFRESH_AHEAD=15*60  # renew the access token this long before it expires
+    def desktop_identity(self):
+        return {'client_kind':'desktop','device_id':self.device_id,'device_name':self.device_name} if self.device_id else {}
+    def session_blob(self):
+        """What the OS vault keeps: the access + refresh pair (a plain token for an old server)."""
+        if self.refresh_token:return json.dumps({'v':2,'access':self.token,'refresh':self.refresh_token},separators=(',',':'))
+        return self.token
+    def restore(self,blob):
+        blob=str(blob or '').strip();self.token='';self.refresh_token=''
+        if blob.startswith('{'):
+            try:data=json.loads(blob)
+            except ValueError:data={}
+            self.token=str(data.get('access') or '');self.refresh_token=str(data.get('refresh') or '')
+        else:self.token=blob
+        return bool(self.token or self.refresh_token)
+    def adopt(self,result):
+        """Take a session the server issued (login, pairing, launch link or refresh)."""
+        result=result if isinstance(result,dict) else {}
+        token=str(result.get('access_token') or '')
+        if token and token!='cookie-session':self.token=token
+        if result.get('refresh_token'):self.refresh_token=str(result['refresh_token'])
+        self._session_changed()
+    def _session_changed(self):
+        callback=self.on_session
+        if callback is not None:
+            try:callback(self.session_blob())
+            except Exception:pass  # the vault is best effort; the session stays in memory
+    def _expiring(self):
+        exp=_jwt_exp(self.token)
+        return not self.token or (exp is not None and exp-time.time()<self.REFRESH_AHEAD)
+    def refresh_session(self):
+        """Slide the PC session: a fresh pair for the refresh token (False when it is gone for good)."""
+        with self.refresh_lock:
+            refresh=self.refresh_token
+            if not refresh:return False
+            try:r=self.client.post('desktop/session/refresh',json={'refresh_token':refresh,'device_id':self.device_id or None},headers={'Accept':'application/json'})
+            except httpx.HTTPError:return False  # offline: keep the session, try again later
+            if r.status_code in (401,403):
+                if self.refresh_token==refresh:self.token='';self.refresh_token='';self._session_changed()
+                return False
+            if not r.is_success:return False
+            try:data=r.json()
+            except ValueError:return False
+            self.adopt(data);return bool(self.token)
     def request(self,method,path,body=None,extra_headers=None):
+        own=str(path).startswith(('/desktop/session/','/auth/login','/desktop/pairing/'))
+        if self.refresh_token and not own and self._expiring():self.refresh_session()
+        try:return self._send(method,path,body,extra_headers)
+        except ApiError as error:
+            # A 401 on a PC session: renew once and repeat (a browser logout never ends it).
+            if error.status==401 and self.refresh_token and not own and self.refresh_session():
+                return self._send(method,path,body,extra_headers)
+            raise
+    def _send(self,method,path,body=None,extra_headers=None):
         if not path.startswith('/') or path.startswith('//') or '://' in path:raise ValueError('Relative API path required')
         with self.lock:
             headers=dict(extra_headers or {})
@@ -88,6 +165,11 @@ class Api:
                 detail=data.get('detail',{}) if isinstance(data,dict) else {}
                 code=detail.get('code','') if isinstance(detail,dict) else str(detail)
                 if r.status_code==401 and self.token==request_token:self.token=''
+                if code in DESKTOP_SESSION_ERRORS:
+                    # 0.4.3 PC slot: the server's own Russian reason (which PC holds the slot, where to unbind it).
+                    message=detail.get('message') if isinstance(detail,dict) else ''
+                    if not isinstance(message,str) or not 0<len(message)<=400:message=DESKTOP_SESSION_ERRORS[code]
+                    raise ApiError(r.status_code,code,message)
                 if r.status_code==503 and path.startswith('/desktop/playback/'):
                     raise ApiError(503,code,'Медиасервер временно недоступен. Приложение продолжает работать — попробуйте открыть фильм чуть позже.')
                 if path.startswith('/series_playback/'):
@@ -104,12 +186,17 @@ class Api:
                 raise ApiError(r.status_code,code)
             return data
     def login(self,identity,password,otp=''):
-        result=self.request('POST','/auth/login',{'username_or_email':identity,'password':password},
+        result=self.request('POST','/auth/login',{'username_or_email':identity,'password':password,**self.desktop_identity()},
             {'X-TOTP-Code':otp} if otp else {})
         token=result.get('access_token','')
         if not token or token=='cookie-session':raise ApiError(0,message='Сервер не вернул сессию приложения.')
-        self.token=token
+        self.refresh_token='';self.adopt(result)
         return self.access()
+    def pair_start(self):return self.request('POST','/desktop/pairing/start',self.desktop_identity())
+    def pair_exchange(self,device_code):
+        result=self.request('POST','/desktop/pairing/exchange',{'device_code':device_code})
+        if result.get('status')=='authorized':self.refresh_token='';self.adopt(result)
+        return result
     def account(self):return self.request('GET','/account')
     def access(self):return self.request('GET','/desktop/access')
     def search(self,query='',page=1):
@@ -184,9 +271,16 @@ class Api:
     def torrent_sources(self,kind,tmdb_id):return self.request('GET',f'/torrents/sources/{_kind(kind)}/{_tmdb(tmdb_id)}')
     def prepare_source(self,source_id):return self.request('POST',f'/torrents/sources/{_uuid(source_id)}/prepare',{})
     def discover_sources(self,kind,tmdb_id):return self.request('POST',f'/torrents/sources/{_kind(kind)}/{_tmdb(tmdb_id)}/discover',{})
+    def rebuild_source(self,kind,tmdb_id,source_id=None):
+        # «Пересобрать источник»: an honest full rebuild of the title (the watched release stays in the race).
+        return self.request('POST',f'/torrents/sources/{_kind(kind)}/{_tmdb(tmdb_id)}/rebuild',{'source_id':_uuid(source_id)} if source_id else {})
     def add_to_library(self,kind,tmdb_id):return self.request('PUT',f'/account/library/{_kind(kind)}/{_tmdb(tmdb_id)}',{})
     def remove_from_library(self,kind,tmdb_id):return self.request('DELETE',f'/account/library/{_kind(kind)}/{_tmdb(tmdb_id)}')
-    def open_launch(self,launch_id):return self.request('POST',f'/torrents/desktop-launch/{_uuid(launch_id)}/open',{})
+    def open_launch(self,launch_id):
+        # A signed-out player takes this PC's slot through the site link (365-day session).
+        result=self.request('POST',f'/torrents/desktop-launch/{_uuid(launch_id)}/open',{} if self.refresh_token else self.desktop_identity())
+        if isinstance(result,dict) and result.get('refresh_token'):self.adopt(result)
+        return result
     def torrent_ticket(self,kind,tmdb_id,source_id=None,season=None,episode=None):
         body={'kind':_kind(kind),'tmdb_id':_tmdb(tmdb_id)}
         if source_id:body['source_id']=_uuid(source_id)
@@ -266,7 +360,9 @@ class Api:
                 try:partial.unlink()
                 except OSError:pass
     def logout(self):
+        """The player's «Выйти»: ends this PC's session only (the browser and TVs stay signed in)."""
         try:
-            if self.token:self.request('POST','/auth/logout',{})
-        finally:self.token='';self.client.cookies.clear()
+            if self.token and self.refresh_token:self._send('POST','/desktop/session/logout',{})
+            elif self.token:self._send('POST','/auth/logout',{})
+        finally:self.token='';self.refresh_token='';self.client.cookies.clear()
     def close(self):self.client.close();self.media.close();self.downloads.close()

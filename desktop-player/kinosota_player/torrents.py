@@ -53,10 +53,27 @@ ACTIONABLE = ('retry', 'launch', 'prepare', 'discover', 'library', 'subscribe', 
 STATUS_LABELS = {'Ended': 'Завершён', 'Canceled': 'Закрыт', 'Returning Series': 'Продолжается',
                  'In Production': 'В производстве', 'Post Production': 'Постпродакшн', 'Planned': 'Запланирован',
                  'Rumored': 'Анонсирован', 'Pilot': 'Пилот'}
+# 0.4.3 «Пересобрать источник»: the server outcome -> what the viewer reads (as on the website).
+REBUILD_PROGRESS = 'Ищем и собираем лучший источник…'
+REBUILD_MESSAGES = {'rebuilding': REBUILD_PROGRESS,
+                    'cooldown': 'Пересборка уже запущена — подождите несколько секунд',
+                    'busy': 'Источник уже собирается — подождите немного',
+                    'no_source': 'Источник пока не найден — попробуйте пересобрать чуть позже'}
+# The rebuild bar names its own stages: search -> check the release -> keep it on the server.
+REBUILD_SEARCH = 'Ищем новую раздачу…'
+REBUILD_CHECK = 'Проверяем раздачу…'
+REBUILD_SAVE = 'Сохраняем на сервер…'
+REBUILD_SAVE_FROM = 90   # the last stretch of «loading» (75 -> 95 on the server) is the server-side save
 EN = {
     'В очереди': 'Queued', 'Поиск раздач': 'Searching releases', 'Проверка и буферизация': 'Checking and buffering',
     'Готово': 'Ready', 'Раздачи не найдены': 'No releases found', 'Раздача не отвечает': 'Release is not responding',
     'Раздача не подготовлена': 'Release is not prepared yet',
+    'Пересобрать источник': 'Rebuild source', REBUILD_PROGRESS: 'Finding and assembling the best source…',
+    'Пересборка уже запущена — подождите несколько секунд': 'A rebuild is already running — wait a few seconds',
+    'Источник уже собирается — подождите немного': 'The source is already being assembled — please wait',
+    'Источник пока не найден — попробуйте пересобрать чуть позже': 'No source yet — try rebuilding a bit later',
+    REBUILD_SEARCH: 'Looking for a new release…', REBUILD_CHECK: 'Checking the release…',
+    REBUILD_SAVE: 'Saving to the server…',
 }
 
 
@@ -135,7 +152,7 @@ def best_source(sources, quality=None, language=None, episode=None):
 
 def in_flight(view):
     status = ((view or {}).get('status') or {}).get('status')
-    return bool((view or {}).get('discovering')) or status in IN_PROGRESS or any(
+    return bool((view or {}).get('discovering') or (view or {}).get('rebuilding')) or status in IN_PROGRESS or any(
         isinstance(s, dict) and s.get('state') in ('queued', 'loading') for s in (view or {}).get('sources') or [])
 
 
@@ -143,6 +160,21 @@ def progress_state(view, selected):
     """(status, percent, start_ms, label) exactly like the website progress bar, or None."""
     if not view or not view.get('allowed'):
         return None
+    if view.get('rebuilding'):
+        # 0.4.3: a rebuild runs for the whole title: the bar follows the server's rebuild
+        # status and never hides behind the (ready) release that keeps playing meanwhile.
+        payload = view.get('status') or {}
+        status = payload.get('status')
+        if status in IN_PROGRESS:
+            progress = payload.get('progress')
+            return (status, _percent(progress, PREP_PROGRESS.get(status, 0)), None, None)
+        # The title still plays the old release: follow the new one being loaded, if any.
+        moving = [x for x in view.get('sources') or [] if isinstance(x, dict) and x.get('state') in ('queued', 'loading')]
+        moving.sort(key=lambda x: (x.get('health') != 'healthy', x.get('state') != 'loading'))
+        if moving:
+            state = 'loading' if moving[0].get('state') == 'loading' else 'queued'
+            return (state, _percent(moving[0].get('progress'), PREP_PROGRESS[state]), None, None)
+        return ('queued', PREP_PROGRESS['queued'], None, None)
     if selected and not selected.get('default'):
         state = selected.get('state')
         if state == 'failed':
@@ -158,6 +190,20 @@ def progress_state(view, selected):
     progress = payload.get('progress')
     start = payload.get('start_ms') or (selected or {}).get('start_ms')
     return (status, int(progress) if type(progress) is int else PREP_PROGRESS.get(status, 0), start, None)
+
+
+def _percent(value, default):
+    return max(0, min(100, int(value))) if type(value) is int else default
+
+
+def rebuild_caption(state):
+    """«Ищем новую раздачу…» -> «Проверяем раздачу…» -> «Сохраняем на сервер…» for a running rebuild."""
+    if not state:
+        return REBUILD_SEARCH
+    status, percent = state[0], state[1]
+    if status == 'loading':
+        return REBUILD_SAVE if type(percent) is int and percent >= REBUILD_SAVE_FROM else REBUILD_CHECK
+    return REBUILD_SEARCH
 
 
 def progress_text(state, language='ru'):
@@ -722,6 +768,15 @@ class TorrentPage(QWidget):
         self.library_button.setIconSize(QSize(22, 22))
         self.library_button.clicked.connect(self.toggle_library)
         actions.addWidget(self.library_button)
+        # 0.4.3 «Пересобрать источник»: next to «Смотреть», as on the website and the TV.
+        self.rebuild_button = QPushButton()
+        self.rebuild_button.setObjectName('iconBtn')
+        self.rebuild_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.rebuild_button.setFixedSize(56, 56)
+        self.rebuild_button.setIconSize(QSize(22, 22))
+        self.rebuild_button.setIcon(icon('refresh-cw', '#c9ced6', 22))
+        self.rebuild_button.clicked.connect(self.rebuild)
+        actions.addWidget(self.rebuild_button)
         actions.addStretch(1)
         controls.addWidget(self.actions)
         self.selected_label = self._label('selectedInfo', wrap=True)
@@ -1316,6 +1371,20 @@ class TorrentPage(QWidget):
         self._run('discover', lambda: self.api.discover_sources(kind, tmdb_id),
                   lambda r: results.get((r or {}).get('result'), 'Ищем раздачи…'))
 
+    def can_rebuild(self):
+        """Any viewer with torrent access may rebuild a title (it does not have to be in the library)."""
+        view = self.view or {}
+        return bool(view.get('allowed')) and not view.get('rebuilding') and self.busy != 'rebuild'
+
+    def rebuild(self):
+        if self.busy or not self.item or not self.can_rebuild():
+            return
+        kind, tmdb_id = self.item['kind'], self.item['tmdb_id']
+        source_id = (self.selected() or {}).get('source_id')
+        self.hint = REBUILD_PROGRESS
+        self._run('rebuild', lambda: self.api.rebuild_source(kind, tmdb_id, source_id),
+                  lambda r: REBUILD_MESSAGES.get((r or {}).get('rebuild'), REBUILD_PROGRESS))
+
     def add_library(self):
         kind, tmdb_id = self.item['kind'], self.item['tmdb_id']
         self._run('library', lambda: self.api.add_to_library(kind, tmdb_id), 'Добавлено в кинотеку — ищем раздачи')
@@ -1435,7 +1504,8 @@ class TorrentPage(QWidget):
         self.progress_box.setVisible(active)
         if active:
             percent = max(0, min(100, int(state[1])))
-            label = PREP_LABELS.get(state[0], '')
+            rebuilding = bool((self.view or {}).get('rebuilding')) or self.busy == 'rebuild'
+            label = rebuild_caption(state) if rebuilding else PREP_LABELS.get(state[0], '')
             self.progress_caption.setText(EN.get(label, label) if self.language == 'en' else label)
             self.progress_value.setText(f'{percent}%')
             self.progress.setValue(percent)
@@ -1488,6 +1558,11 @@ class TorrentPage(QWidget):
         self.library_button.setIcon(icon('bookmark-check' if saved else 'bookmark', '#ffd24d' if saved else '#c9ced6', 22))
         self.library_button.setToolTip(t('Убрать из кинотеки') if saved else t('Добавить в кинотеку'))
         self.library_button.setAccessibleName(self.library_button.toolTip())
+        rebuilding = bool((self.view or {}).get('rebuilding')) or self.busy == 'rebuild'
+        self.rebuild_button.setVisible(bool((self.view or {}).get('allowed')))
+        self.rebuild_button.setEnabled(self.can_rebuild() and not self.busy)
+        self.rebuild_button.setToolTip(t(REBUILD_PROGRESS) if rebuilding else t('Пересобрать источник'))
+        self.rebuild_button.setAccessibleName(t('Пересобрать источник'))
         self._show(self.hint_label, t(self.hint))
         self.poster_col.refresh()
         self.on_detail_scroll()

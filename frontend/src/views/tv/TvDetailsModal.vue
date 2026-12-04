@@ -11,7 +11,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { apiClient } from '@/api/client'
 import { torrentPlaybackApi, torrentsApi, type ContainerAudioTrack, type TorrentRebuildOutcome, type TorrentSource, type TorrentSourcesView, type TorrentItem } from '@/api/torrents'
-import { PREP_POLL_MS, PREP_PROGRESS, isActiveStage, stageLabel, stageOf, type PrepStatusItem } from '@/api/preparation'
+import { PREP_POLL_MS, PREP_PROGRESS, isActiveStage, rebuildStageLabel, stageLabel, stageOf, type PrepStatusItem } from '@/api/preparation'
 import { plural } from '@/utils/ruFormat'
 import { libraryApi } from '@/api/library'
 import { posterUrl } from '@/utils/poster'
@@ -193,7 +193,10 @@ function choose(source: TorrentSource | null, notice?: string) {
   // 0.4.2: a running (non-rebuild) preparation belongs to ONE release. Another quality / voice stops it, so the
   // finished 2160p can never start the player in place of the chosen 1080p.
   if (preparing.value && !prepRebuild && prepTargetSourceId !== source.source_id) { stopPrep(); prep.value = null }
-  if (!preparing.value && (source.state === 'queued' || source.state === 'loading')) followSource(source)
+  // 0.4.3: a running rebuild has priority over following one release: picking a quality never
+  // replaces the rebuild bar (and a rebuild already running on the server is resumed instead).
+  if (!preparing.value && openedView?.rebuilding) resumeActivePrep()
+  else if (!preparing.value && (source.state === 'queued' || source.state === 'loading')) followSource(source)
   showNotice(notice ?? `Выбрано: ${qualityLabel(source)}`)
 }
 
@@ -345,7 +348,8 @@ const prepPercent = computed(() => {
   const value = own ?? (typeof item.progress === 'number' ? item.progress : (PREP_PROGRESS[item.status] ?? 0))
   return Math.max(0, Math.min(100, Math.round(value > 0 && value <= 1 ? value * 100 : value)))
 })
-const prepText = computed(() => (prep.value ? stageLabel(prep.value) : '') || 'Подготовка…')
+// 0.4.3: a rebuild names its steps «Ищем новую раздачу…» -> «Проверяем раздачу…» -> «Сохраняем на сервер…».
+const prepText = computed(() => (prep.value ? (prepRebuildActive.value ? rebuildStageLabel(prep.value, prepPercent.value) : stageLabel(prep.value)) : '') || 'Подготовка…')
 
 const catalogEpisode = computed(() => (isSeries.value ? (focusedEpisode.value ?? seasonEpisodes.value[0] ?? null) : null))
 const catalogLine = computed(() => {
@@ -507,6 +511,17 @@ function followSource(source: TorrentSource) {
   pollTimer = setTimeout(() => { void pollPrep(gen) }, PREP_POLL_MS)
 }
 
+/** 0.4.3: while a rebuild runs the old release may still report «ready»: the bar follows the rebuild, never 100%. */
+function rebuildStatus(view: Pick<TorrentSourcesView, 'sources' | 'status'>): PrepStatusItem {
+  if (view.status && isActiveStage(view.status)) return view.status
+  const list = view.sources ?? []
+  const moving = list.find(source => source.state === 'loading') ?? list.find(source => source.state === 'queued')
+  const status = moving?.state === 'loading' ? 'loading' as const : 'queued' as const
+  const own = typeof moving?.progress === 'number' && moving.progress > 0 && moving.progress < 100 ? moving.progress : null
+  const progress = own === null ? PREP_PROGRESS[status] : Math.round(own <= 1 ? own * 100 : own)
+  return { status, playable: false, progress }
+}
+
 /** The server is already preparing / rebuilding this title (also when somebody else started it). */
 function serverBusy(view: Pick<TorrentSourcesView, 'sources' | 'status' | 'rebuilding' | 'discovering'> | null | undefined): boolean {
   if (!view) return false
@@ -569,7 +584,8 @@ async function pollPrep(gen: number) {
     const view = await torrentPlaybackApi.sources(current.kind, Number(current.id))
     if (gen !== prepGen) return
     applySources(view)
-    if (view.status) prep.value = view.status
+    if (prepRebuild && view.rebuilding) prep.value = rebuildStatus(view)
+    else if (view.status) prep.value = view.status
     // A preparation bound to a release only ever completes THAT release (a finished 2160p must not start instead of 1080p).
     const bound = prepTargetSourceId ? sources.value.find(source => source.source_id === prepTargetSourceId && fitsEpisode(source, prepEpisode)) ?? null : null
     const found = prepTargetSourceId ? bound : resolveSource(prepEpisode)
@@ -605,7 +621,7 @@ const REBUILD_MESSAGES: Record<TorrentRebuildOutcome, string> = {
   rebuilding: 'Ищем и собираем лучший источник…',
   cooldown: 'Пересборка уже запущена, подождите несколько секунд',
   busy: 'Источник уже собирается, подождите немного',
-  no_source: 'Добавьте запись в Кинотеку, чтобы пересобрать источник',
+  no_source: 'Источник пока не найден — попробуйте пересобрать чуть позже',
 }
 
 /** «Rebuild source»: the watched release looks dead, so the server buries it and assembles a new one; the card polls until it is ready. */
@@ -625,7 +641,8 @@ async function rebuildSource() {
     const { rebuild: outcome, ...fresh } = await torrentPlaybackApi.rebuild(current.kind, Number(current.id), selectedSourceId.value)
     if (gen !== prepGen) return
     applySources(fresh as TorrentSourcesView)
-    if ((fresh as TorrentSourcesView).status) prep.value = (fresh as TorrentSourcesView).status
+    if ((fresh as TorrentSourcesView).rebuilding) prep.value = rebuildStatus(fresh as TorrentSourcesView)
+    else if ((fresh as TorrentSourcesView).status) prep.value = (fresh as TorrentSourcesView).status
     // `busy` / `cooldown` with a build already running on the server keeps the live bar going.
     if (outcome !== 'rebuilding' && !serverBusy(fresh as TorrentSourcesView)) {
       stopPrep()
@@ -802,7 +819,7 @@ function resumeActivePrep() {
   prepTargetSourceId = !prepRebuild && busyChosen?.source_id ? busyChosen.source_id : null
   prepPolls = 0
   prepDead = 0
-  prep.value = view.status ?? { status: 'searching', playable: false, progress: PREP_PROGRESS.searching }
+  prep.value = prepRebuild ? rebuildStatus(view) : (view.status ?? { status: 'searching', playable: false, progress: PREP_PROGRESS.searching })
   pollTimer = setTimeout(() => { void pollPrep(gen) }, PREP_POLL_MS)
 }
 

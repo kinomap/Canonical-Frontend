@@ -11,6 +11,17 @@ def isolated_preferences(tmp_path,monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolated_session_vault_file(tmp_path, monkeypatch):
+    """0.4.3: the encrypted-file vault fallback never touches the workstation's real ~/.config/KINOSOTA."""
+    from kinosota_player import credentials
+    real = credentials.config_dir
+
+    def isolated(platform=None, env=None, home=None):
+        return real(platform, {} if env is None else env, tmp_path / 'home' if home is None else home)
+    monkeypatch.setattr(credentials, 'config_dir', isolated)
+
+
+@pytest.fixture(autouse=True)
 def never_ask_for_the_system_password(monkeypatch):
     # No test may open a real pkexec / sudo prompt on the developer machine.
     import subprocess

@@ -8,6 +8,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { AlertTriangle, Check, Globe, Monitor, Play, RefreshCw, RotateCw, Volume2 } from 'lucide-vue-next'
 import LibraryButton from './LibraryButton.vue'
+import TorrentProgress from './TorrentProgress.vue'
 import DesktopPlayerModal from './DesktopPlayerModal.vue'
 import KSelect from './KSelect.vue'
 import type { TorrentItem } from '@/api/torrents'
@@ -102,6 +103,12 @@ const hint = computed(() => {
 })
 /** The rebuild spinner: our own click, or the rebuild the server is still assembling. */
 const rebuilding = computed(() => props.state.busy === 'rebuild' || props.state.rebuildPending)
+/** The live bar right under the buttons while a rebuild / preparation moves (the poster shows the same one). */
+const actionProgress = computed(() => {
+  const p = props.state.progress
+  if (!p || p.stage === 'ready' || p.stage === 'idle' || p.stage === 'locked') return null
+  return p.stage === 'queued' || p.stage === 'searching' || p.stage === 'checking' ? p : null
+})
 /** «Подобран новый источник: …» stays a few seconds, then leaves by itself. */
 const TOAST_MS = 8000
 let toastTimer: ReturnType<typeof setTimeout> | undefined
@@ -172,6 +179,7 @@ function browser() {
         <LibraryButton :item="item" />
         <button v-if="canRebuild" type="button" class="watch-rebuild" data-testid="rebuild-button" title="Пересобрать источник (подобрать рабочую раздачу)" aria-label="Пересобрать источник (подобрать рабочую раздачу)" :disabled="!!state.busy || state.rebuildPending" :aria-busy="rebuilding" @click="state.rebuild()"><RefreshCw :size="20" :class="{ spinning: rebuilding }" aria-hidden="true" /><span class="watch-rebuild-tooltip" role="tooltip">Пересобрать источник (подобрать рабочую раздачу)</span></button>
       </div>
+      <TorrentProgress v-if="actionProgress" class="watch-action-progress" data-testid="watch-action-progress" :status="actionProgress.status" :stage="actionProgress.stage" :progress="actionProgress.progress" :start-ms="actionProgress.startMs" :label="actionProgress.label" />
       <div v-if="atRisk && !rebuilding" class="source-warning-badge" :class="health === 'dead' ? 'text-red' : 'text-amber'" data-testid="source-warning" role="status" :title="riskTitle"><AlertTriangle :size="16" aria-hidden="true" /><span>Раздача может не запуститься. Нажмите 🔄 рядом со «Смотреть», чтобы пересобрать</span></div>
       <p v-if="statusShown" class="watch-status" data-testid="watch-status"><span class="watch-check" aria-hidden="true">✓</span> Выбрано: <span class="watch-facts"><template v-for="(fact, i) in statusFacts" :key="i">{{ i ? ' · ' : '' }}<span :class="fact.cls || undefined" :data-testid="fact.cls ? 'watch-seeders' : undefined">{{ fact.text }}</span></template></span></p>
       <p v-if="hint" class="watch-hint" data-testid="watch-hint"><RefreshCw v-if="hintSpinning" class="watch-hint-spinner spinning" data-testid="watch-hint-spinner" :size="14" aria-hidden="true" />{{ hint }}</p>
@@ -255,6 +263,7 @@ function browser() {
 .watch-panel{--ease:cubic-bezier(.22,1,.36,1);--honey-grad:linear-gradient(135deg,#ffe36e 0%,#ffc21a 46%,#ff9e1b 100%);display:flex;flex-direction:column;margin:20px 0 0;min-width:0}
 .watch-card{background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.08);border-radius:16px;padding:20px 24px;display:flex;flex-direction:column;gap:0}
 .watch-actions{display:flex;align-items:center;gap:12px;min-height:56px;flex-wrap:nowrap}
+.watch-action-progress{margin-top:10px;min-height:40px}
 .watch-actions :deep(.library-tooltip){left:auto;right:0;transform:none}
 .watch-actions :deep(.library-button){width:56px;height:56px;border:1px solid rgba(255,255,255,.12);border-radius:10px;background:rgba(255,255,255,.07);color:rgba(255,255,255,.75);transition:background-color .2s,border-color .2s,color .2s}
 .watch-actions :deep(.library-button:hover){background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.25);color:#f5f5f5}
