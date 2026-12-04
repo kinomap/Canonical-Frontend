@@ -5,6 +5,7 @@ ROOT=Path(__file__).resolve().parents[1]
 def test_public_build_never_copies_admin_sources():
     text=(ROOT/'Dockerfile.public-frontend').read_text()
     assert 'COPY frontend/' in text
+    assert 'COPY desktop-player/contracts/ /desktop-player/contracts/' in text
     assert 'admin-frontend/' not in text and 'admin-builder' not in text
     assert '/usr/share/nginx/html/admin' not in text
     assert 'RUN npm ci\n' in text and 'npm install' not in text
