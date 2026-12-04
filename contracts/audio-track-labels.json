@@ -1,0 +1,18 @@
+{
+  "about": "0.4.4 audio track label contract. One expected label per case for every client sanitizer: web/TV Modern (frontend/src/lib/audioTrackLabel.ts), KINOSOTA Player (kinosota_player/torrents.py clean_track_label), TV Lite (tv-lite.js cleanTrackTitle). Technical tokens (codec, channels, bitrate, core:) never reach a viewer; an empty result falls back to the language, then to 'Аудио N'.",
+  "cases": [
+    {"title": "Пифагор | 384 kbps AC3 5.1", "language": "ru", "index": 1, "label": "Пифагор"},
+    {"title": "LostFilm (AC3, 6ch, 448 kbps)", "language": "ru", "index": 2, "label": "LostFilm"},
+    {"title": "DTS-HD MA 5.1", "language": "en", "index": 3, "label": "Английская дорожка"},
+    {"title": "AC3 5.1 448k", "language": "ru", "index": 4, "label": "Русская озвучка"},
+    {"title": "", "language": "ru", "index": 5, "label": "Русская озвучка"},
+    {"title": "", "language": "uk", "index": 6, "label": "Украинская озвучка"},
+    {"title": "", "language": "en", "index": 7, "label": "Английская дорожка"},
+    {"title": "Hurtom | AC3 5.1", "language": "uk", "index": 8, "label": "Hurtom"},
+    {"title": "Dolby Atmos TrueHD 7.1", "language": "und", "index": 9, "label": "Аудио 9"},
+    {"title": "Дубляж [Пифагор] (core: DTS)", "language": "ru", "index": 10, "label": "Дубляж [Пифагор]"},
+    {"title": "MVO / Jaskier / 2.0 / 192 kbps", "language": "ru", "index": 11, "label": "MVO / Jaskier"},
+    {"title": "E-AC-3 5.1 @ 640 kbps", "language": "uk", "index": 12, "label": "Украинская озвучка"},
+    {"title": "", "language": "und", "index": 3, "label": "Аудио 3"}
+  ]
+}

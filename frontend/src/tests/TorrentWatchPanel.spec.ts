@@ -802,4 +802,20 @@ describe('rebuild: the spinner next to «Смотреть» and the dead-source 
   expect(w.find('[data-testid="rebuild-button"]').attributes('aria-busy')).toBe('false')
   expect(w.text()).toContain('Не удалось пересобрать источник. Повторите попытку.')
  })
+
+ it('audio modal and track label strip raw Dolby Atmos / kbps / kHz / encoder telemetry',async()=>{
+  const rawTrack={index:2,language:'en',title:'Dolby Atmos / DDP7.1 / 1280kbps / 48kHz (Core: DDP5.1 / 640kbps / 48kHz) ~ The.PunisheR',codec:'eac3'}
+  const orgTrack={index:1,language:'und',title:'Org. AMZN / DDP5.1 / 640kbps / 48kHz ~ The.PunisheR',codec:'eac3'}
+  const dubTrack={index:3,language:'ru',title:'Кубик в Кубе (E-AC-3, 5.1, 640 kbps, 48 kHz)',codec:'eac3'}
+  vi.mocked(torrentPlaybackApi.sources).mockResolvedValue(view({selected_source_id:'s1',sources:[src({
+   languages:['ru','en'],
+   audio_tracks:[orgTrack,rawTrack,dubTrack],
+  })]}) as any)
+  const w=await at()
+  await w.find('[data-testid="audio-track-button"]').trigger('click');await flushPromises()
+  const names=[...document.body.querySelectorAll('.audio-modal-name')].map(n=>n.textContent?.trim())
+  expect(names).toEqual(['Оригинал','Английская дорожка','Кубик в Кубе'])
+  const modalText=document.body.querySelector('.audio-modal')?.textContent||''
+  expect(modalText).not.toMatch(/kbps|kHz|Core:|PunisheR|Atmos/i)
+ })
 })

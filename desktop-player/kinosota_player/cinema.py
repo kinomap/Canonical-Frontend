@@ -131,10 +131,14 @@ INTRO_OPTIONS = [*COMMON_OPTIONS, ('keep-open', 'always'), ('panscan', '1.0'), (
 AD_OPTIONS = [*COMMON_OPTIONS, ('keep-open', 'always'), ('panscan', '0'), ('osd-level', '0'), ('osc', 'no'),
               ('input-default-bindings', 'no'), ('pause', 'yes'), ('volume', str(INTRO_VOLUME)), ('mute', 'no'),
               ('cache', 'yes'), ('background', '#070b0e'), ('background-color', '#070b0e')]
+FILM_CACHE_AHEAD, FILM_CACHE_BACK, FILM_READAHEAD_S = '400MiB', '64MiB', '120'
 # The film starts paused and silent; mpv's own key bindings and OSC take over once it plays.
 FILM_OPTIONS = [*COMMON_OPTIONS, ('keep-open', 'no'), ('pause', 'yes'), ('volume', '0'), ('osd-level', '0'), ('osc', 'no'),
-                ('input-default-bindings', 'yes'), ('cache', 'yes'), ('demuxer-max-bytes', '150MiB'),
-                ('demuxer-readahead-secs', '10'), ('cache-pause-wait', '1'), ('cache-pause-initial', 'no'),
+                # 0.4.4 continuous buffer: the held film keeps reading ahead under the intro / ad and
+                # through swarm dips (2 min / 400 MiB ahead, 64 MiB back for short seeks).
+                ('input-default-bindings', 'yes'), ('cache', 'yes'), ('demuxer-max-bytes', FILM_CACHE_AHEAD),
+                ('demuxer-max-back-bytes', FILM_CACHE_BACK), ('demuxer-readahead-secs', FILM_READAHEAD_S),
+                ('cache-secs', FILM_READAHEAD_S), ('cache-pause-wait', '1'), ('cache-pause-initial', 'no'),
                 ('network-timeout', '60'), ('stream-lavf-o', 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=3'),
                 ('scripts', FILM_SCRIPTS), ('script-opts', FILM_SCRIPT_OPTS)]
 # engine.Mpv window flags have no meaning here: the surface is the window.

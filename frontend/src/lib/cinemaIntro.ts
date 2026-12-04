@@ -88,6 +88,24 @@ export const FILM_PROBE_RETRY_MS = 1500
 export const AD_WARM_BYTES = 3 * 1024 * 1024
 export const FILM_WARM_BYTES = 4 * 1024 * 1024
 export const WARM_TIMEOUT_MS = 12_000
+/**
+ * 0.4.4 continuous background buffer: while the film is held paused under the intro / pre-roll it
+ * keeps being read ahead in HOLD_WARM_CHUNK steps up to HOLD_WARM_LIMIT (a paused <video> stops
+ * loading in most browsers, and an idle TorrServer reader lets the swarm go cold).
+ */
+export const HOLD_WARM_CHUNK = 8 * 1024 * 1024
+export const HOLD_WARM_LIMIT = 48 * 1024 * 1024
+/** Read the film ahead chunk by chunk until the limit, an error or the abort signal. */
+export async function holdWarm(url: string, options: { signal: AbortSignal; fetcher?: typeof fetch; limit?: number; chunk?: number }): Promise<number> {
+    const chunk = options.chunk ?? HOLD_WARM_CHUNK
+    const limit = options.limit ?? HOLD_WARM_LIMIT
+    let start = 0
+    while (start < limit && !options.signal.aborted) {
+        if (await warmBytes(url, chunk, { start, signal: options.signal, fetcher: options.fetcher, timeoutMs: 30_000 }) !== 'done') break
+        start += chunk
+    }
+    return start
+}
 /** After the 5 s mark the hand-over waits for the pre-roll warm-up at most this long. */
 export const AD_WARM_WAIT_MS = 3000
 function pause(ms: number, signal?: AbortSignal): Promise<void> {
@@ -140,7 +158,7 @@ export async function probeFilmBytes(url: string, options: { signal?: AbortSigna
  * keeps them) so the engine's own open of that stage starts at once. Never throws: 'done' when the bytes arrived,
  * 'failed' on an HTTP / network error, abort or timeout. The response body is cancelled as soon as enough was read.
  */
-export async function warmBytes(url: string, bytes: number, options: { signal?: AbortSignal; timeoutMs?: number; fetcher?: typeof fetch } = {}): Promise<'done' | 'failed'> {
+export async function warmBytes(url: string, bytes: number, options: { signal?: AbortSignal; timeoutMs?: number; fetcher?: typeof fetch; start?: number } = {}): Promise<'done' | 'failed'> {
     const fetcher = options.fetcher ?? (typeof fetch === 'function' ? fetch.bind(globalThis) : null)
     if (!fetcher || !url || !(bytes > 0)) return 'failed'
     const controller = typeof AbortController === 'function' ? new AbortController() : null
@@ -148,7 +166,7 @@ export async function warmBytes(url: string, bytes: number, options: { signal?: 
     const forward = () => controller?.abort()
     options.signal?.addEventListener('abort', forward, { once: true })
     try {
-        const response = await fetcher(url, { headers: { Range: `bytes=0-${Math.floor(bytes) - 1}` }, credentials: 'omit', signal: controller?.signal })
+        const response = await fetcher(url, { headers: { Range: `bytes=${Math.max(0, Math.floor(options.start ?? 0))}-${Math.max(0, Math.floor(options.start ?? 0)) + Math.floor(bytes) - 1}` }, credentials: 'omit', signal: controller?.signal })
         if (response.status !== 200 && response.status !== 206) {
             void response.body?.cancel?.()?.catch?.(() => { })
             return 'failed'

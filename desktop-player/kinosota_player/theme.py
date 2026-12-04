@@ -377,9 +377,10 @@ PREMIUM_STYLE += '\nQLabel#updateStatus{font-size:15px;font-weight:600;color:#f3
 PREMIUM_STYLE += """
 QWidget#detailInfoBody,QWidget#audioList,QScrollArea#audioScroll{background:transparent;}
 QFrame#detailControls{background:rgba(255,255,255,8);border:1px solid rgba(255,255,255,20);border-radius:16px;}
-QPushButton#audioButton{padding:6px 14px;min-height:20px;border-radius:16px;font-weight:600;color:#ffd24d;background:rgba(255,194,26,20);border:1px solid rgba(255,194,26,110);}
-QPushButton#audioButton:hover{background:rgba(255,194,26,36);border-color:rgba(255,194,26,170);}
-QPushButton#audioButton:disabled{color:#5f6870;background:transparent;border-color:rgba(255,255,255,13);}
+QPushButton#audioButton{background:rgba(255,255,255,15);border:1px solid rgba(255,255,255,31);border-radius:8px;padding:7px 18px;min-height:18px;color:rgba(255,255,255,191);font-size:13px;font-weight:600;}
+QPushButton#audioButton:hover{background:rgba(255,255,255,26);border-color:rgba(255,255,255,56);color:#f5f5f5;}
+QPushButton#audioButton:focus{border:1px solid rgba(255,194,26,160);}
+QPushButton#audioButton:disabled{color:rgba(255,255,255,64);background:rgba(255,255,255,8);border-color:rgba(255,255,255,15);}
 QDialog#audioDialog{background:transparent;}
 QDialog, QMessageBox{background-color:#0c1319;border:1px solid rgba(255,255,255,36);border-radius:12px;color:#f5f6f7;}
 QDialog QLabel, QMessageBox QLabel{color:#f5f6f7;background:transparent;font-size:14px;}

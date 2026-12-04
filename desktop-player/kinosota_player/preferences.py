@@ -148,7 +148,7 @@ TEXT.update({
 
 # 0.2.0: one «Аудио» button and the audio track dialog on the title page.
 TEXT.update({
- 'АУДИО':'AUDIO','Аудио:':'Audio:','Выбор аудиодорожки':'Choose an audio track','Выбрать':'Select',
+ 'Аудио':'Audio','АУДИО':'AUDIO','Аудио:':'Audio:','Выбор аудиодорожки':'Choose an audio track','Выбрать':'Select',
  'Русский':'Russian','Украинский':'Ukrainian','Английский':'English',
  'Дубляж':'Dubbing','Многоголосый':'Multi-voice','Двухголосый':'Two-voice','Одноголосый':'Single-voice',
  'Авторский':'Author voice-over',

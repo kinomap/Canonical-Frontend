@@ -10,10 +10,11 @@ server knows the container numbering). The prepared file keeps every track and m
 the fly (💬), so a voice-over is never a new preparation.
 """
 from datetime import date
+import re
 from PySide6.QtCore import QLocale, QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (QButtonGroup, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidgetItem,
-    QProgressBar, QPushButton, QScrollArea, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget)
+    QProgressBar, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QStyledItemDelegate, QVBoxLayout, QWidget)
 from .api import API_ORIGIN, ApiError
 from .artwork import Sink, rounded
 from .catalog import PosterGrid, Posters
@@ -65,6 +66,7 @@ REBUILD_CHECK = 'Проверяем раздачу…'
 REBUILD_SAVE = 'Сохраняем на сервер…'
 REBUILD_SAVE_FROM = 90   # the last stretch of «loading» (75 -> 95 on the server) is the server-side save
 EN = {
+    'Аудио': 'Audio',
     'В очереди': 'Queued', 'Поиск раздач': 'Searching releases', 'Проверка и буферизация': 'Checking and buffering',
     'Готово': 'Ready', 'Раздачи не найдены': 'No releases found', 'Раздача не отвечает': 'Release is not responding',
     'Раздача не подготовлена': 'Release is not prepared yet',
@@ -75,6 +77,56 @@ EN = {
     REBUILD_SEARCH: 'Looking for a new release…', REBUILD_CHECK: 'Checking the release…',
     REBUILD_SAVE: 'Saving to the server…',
 }
+
+
+_TECH_CORE_PAREN = re.compile(r'\(\s*core\s*:[^)]*\)|\[\s*core\s*:[^\]]*\]', re.I)
+_TECH_TAIL_GROUP = re.compile(r'\s*[~@]\s*[A-Za-z0-9._-]+$')
+_TECH_STREAM_TOKENS = re.compile(
+    r'(?<![0-9a-zа-яё])(?:'
+    r'\d+(?:[.,]\d+)?\s*(?:kbps|kbit/s|kbit|mbps|bps|kHz|hz|кгц|гц|кбит/с|кб/с|ch|кан(?:ал\w*)?)|'
+    r'(?:16|24|32)\s*-?\s*(?:bit|бит)|'
+    r'dolby\s+(?:atmos|truehd|digital(?:\s+plus)?)|atmos|'
+    r'(?:ddpa?|dd\+|dd|e-?ac-?3|ac-?3|dts(?:-?hd(?:\s*(?:ma|hra|hr))?|:x)?|truehd|mlp|lpcm|pcm|aac(?:-?lc)?|he-?aac|flac|opus|vorbis|mp3|mp2)(?:\s*\d(?:\.\d){1,2})?|'
+    r'core\s*:|'
+    r'(?:7\.1(?:\.\d)?|5\.1(?:\.\d)?|2\.0|1\.0)|'
+    r'\d{2,}\s*k'
+    r')(?![0-9a-zа-яё])',
+    re.I,
+)
+_ORG_SOURCE_TAG = re.compile(
+    r'(?<![0-9a-zа-яё])org\.?(?:\s+(?:amzn|nf|dsnp|atvp|hmax|it|web-?dl))?(?![0-9a-zа-яё])',
+    re.I,
+)
+_BARE_SOURCE_TAG = re.compile(
+    r'^(?:amzn|nf|dsnp|atvp|hmax|rus|ru|eng|en|ukr|uk|ua)$',
+    re.I,
+)
+
+
+def clean_track_label(label, language='und', index=None):
+    """Strip raw Matroska bitrate/codec/encoder noise into a concise viewer label."""
+    raw = ' '.join(str(label or '').split())
+    lang = AUDIO_TAGS.get(str(language or '').lower(), str(language or '').lower())
+    had_org = bool(_ORG_SOURCE_TAG.search(raw))
+    cleaned = _TECH_CORE_PAREN.sub(' ', raw)
+    cleaned = _TECH_TAIL_GROUP.sub('', cleaned)
+    cleaned = _TECH_STREAM_TOKENS.sub(' ', cleaned)
+    if _ORG_SOURCE_TAG.search(cleaned) and cleaned != raw:
+        cleaned = _ORG_SOURCE_TAG.sub(' ', cleaned)
+    for _ in range(3):
+        cleaned = re.sub(r'\(\s*[,/+|·\s-]*\s*\)|\[\s*[,/+|·\s-]*\s*\]', ' ', cleaned)
+    cleaned = re.sub(r'\s*[/|·]+\s*', ' / ', cleaned)
+    cleaned = re.sub(r'^(?:\s*[/|·,+:@-]+\s*)+|(?:\s*[/|·,+:@-]+\s*)+$', '', cleaned)
+    cleaned = ' '.join(cleaned.split())
+    if not cleaned or _BARE_SOURCE_TAG.fullmatch(cleaned):
+        if had_org and lang not in LANGUAGES:
+            return 'Оригинал'
+        if lang in LANGUAGE_NAMES:
+            return LANGUAGE_NAMES[lang]
+        if had_org:
+            return 'Оригинал'
+        return f'Аудио {index}' if type(index) is int and index > 0 else 'Аудио'
+    return cleaned[:60]
 
 
 def audio_args(language, track=None):
@@ -101,11 +153,12 @@ def audio_tracks(source):
     def add(language, label, index=None):
         language = str(language or '').lower()
         language = AUDIO_TAGS.get(language, language)
-        label = ' '.join(str(label or '').split())[:60]
+        idx = index if type(index) is int and 0 < index < 100 else None
+        label = clean_track_label(label, language, idx)[:60]
         if language in LANGUAGES and label and (language, label.casefold()) not in seen:
             seen.add((language, label.casefold()))
             tracks.append({'id': f'{language}:{label}', 'language': language, 'label': label,
-                           'index': index if type(index) is int and 0 < index < 100 else None})
+                           'index': idx})
 
     for entry in source.get('audio_tracks') or []:
         if isinstance(entry, dict):
@@ -457,12 +510,18 @@ class AudioTrackDialog(QDialog):
             rows.addWidget(heading)
             self.group_labels[language] = heading
             for track in entries:
-                button = QPushButton(self.t(track['label']))
+                full_label = self.t(track['label'])
+                button = QPushButton()
                 button.setObjectName('audioTrack')
                 button.setCheckable(True)
                 button.setCursor(Qt.CursorShape.PointingHandCursor)
+                button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+                button.setMaximumWidth(428)
                 button.setIcon(QIcon(flag(language)))
                 button.setIconSize(QSize(18, 12))
+                button.setText(button.fontMetrics().elidedText(full_label, Qt.TextElideMode.ElideRight, 356))
+                button.setToolTip(full_label)
+                button.setAccessibleName(full_label)
                 self.group.addButton(button)
                 self.track_buttons[track['id']] = button
                 rows.addWidget(button)
@@ -1589,24 +1648,22 @@ class TorrentPage(QWidget):
                 or (tracks[0] if tracks else None))
 
     def _render_audio(self):
-        """«Аудио: Дубляж» for a pick (or the only track), else «Аудио: 4 дорожки»; hidden without audio."""
+        """Compact «Аудио» pill right next to the language pills; active pick stays in the tooltip."""
         tracks = self.offered_tracks()
         button = self.audio_button
         button.setVisible(bool(tracks))
         if not tracks:
             return tracks
-        picked = self.picked_audio_track(tracks) or (tracks[0] if len(tracks) == 1 else None)
-        name = self.t(picked['label']) if picked else track_count_text(len(tracks), self.language)
-        button.setText(self.t('Аудио:') + ' ' + name)
-        if picked:
-            button.setIcon(QIcon(flag(picked['language'])))
-            button.setIconSize(QSize(18, 12))
-        else:
-            button.setIcon(icon('audio-lines', '#ffd24d', 16))
-            button.setIconSize(QSize(16, 16))
+        picked = self.picked_audio_track(tracks)
+        button.setText(self.t('Аудио'))
+        button.setIcon(icon('volume-2', '#c9ced6', 15))
+        button.setIconSize(QSize(15, 15))
         button.setEnabled(not self.busy)
-        button.setToolTip(self.t('Выбор аудиодорожки'))
-        button.setAccessibleName(button.text())
+        tip = self.t('Выбор аудиодорожки')
+        if picked:
+            tip += ' · ' + self.t(picked['label'])
+        button.setToolTip(tip)
+        button.setAccessibleName(tip)
         return tracks
 
     def open_audio_dialog(self):
