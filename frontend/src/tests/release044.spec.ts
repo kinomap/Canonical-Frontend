@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import contract from '../../../contracts/audio-track-labels.json'
+import contract from '../../../desktop-player/contracts/audio-track-labels.json'
 import { cleanTrackTitle } from '@/lib/audioTrackLabel'
 import { cleanTrackTitle as reExported } from '@/composables/useTorrentWatch'
 import { HOLD_WARM_CHUNK, holdWarm, warmBytes } from '@/lib/cinemaIntro'
