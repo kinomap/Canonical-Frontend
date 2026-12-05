@@ -55,6 +55,7 @@ function makeComponent(responses) {
     if (name === '../lib/mediaNodeView') return libExports
     if (name.endsWith('AddMediaNodeWizard.vue')) return stub('AddMediaNodeWizard')
     if (name.endsWith('RemoveMediaNodeModal.vue')) return stub('RemoveMediaNodeModal')
+    if (name.endsWith('RedeployMediaNodeModal.vue')) return stub('RedeployMediaNodeModal')
     return require(name)
   }
   const storage = new Map()
