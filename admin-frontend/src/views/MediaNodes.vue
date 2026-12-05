@@ -5,6 +5,7 @@ import axios from 'axios'
 import { addToast } from '../toast'
 import AddMediaNodeWizard from '../components/AddMediaNodeWizard.vue'
 import RemoveMediaNodeModal from '../components/RemoveMediaNodeModal.vue'
+import RedeployMediaNodeModal from '../components/RedeployMediaNodeModal.vue'
 import {
   type MediaNodeRow, viewState, routingSummary, reasonText, stateClass,
   formatAge, endpointOf, versionOf,
@@ -18,6 +19,8 @@ const loading = ref(true)
 const loadError = ref<string | null>(null)
 const showDeployWizard = ref(false)
 const removeTarget = ref<MediaNodeRow | null>(null)
+// 0.4.5 final: in-place Redeploy of an existing node (no Remove -> Add, cache kept).
+const redeployTarget = ref<MediaNodeRow | null>(null)
 const confirmAction = ref<{ type: 'enable' | 'disable' | 'drain', node: MediaNodeRow } | null>(null)
 const actionBusy = ref(false)
 
@@ -199,6 +202,8 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
               <button v-if="!node.enabled" class="mn-btn mn-btn-sm mn-btn-secondary" @click="confirmAction = { type: 'enable', node }">Enable</button>
               <button v-if="node.enabled && node.status !== 'DRAINING'" class="mn-btn mn-btn-sm mn-btn-secondary" @click="confirmAction = { type: 'drain', node }">Drain</button>
               <button v-if="node.enabled" class="mn-btn mn-btn-sm mn-btn-secondary" @click="confirmAction = { type: 'disable', node }">Disable</button>
+              <button v-if="node.provisioned" class="mn-btn mn-btn-sm mn-btn-secondary" data-test="redeploy-node"
+                :disabled="node.deployment_status === 'DEPLOYING'" @click="redeployTarget = node">Redeploy</button>
               <button class="mn-btn mn-btn-sm mn-btn-danger" @click="removeTarget = node">Remove</button>
             </div>
           </div>
@@ -224,6 +229,12 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
       </div>
     </div>
 
+    <RedeployMediaNodeModal
+      v-if="redeployTarget"
+      :node="redeployTarget"
+      @close="redeployTarget = null; fetchNodes()"
+      @redeployed="fetchNodes()"
+    />
     <RemoveMediaNodeModal
       v-if="removeTarget"
       :node="removeTarget"

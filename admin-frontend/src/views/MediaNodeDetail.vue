@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import axios from 'axios'
 import { addToast } from '../toast'
 import RemoveMediaNodeModal from '../components/RemoveMediaNodeModal.vue'
+import RedeployMediaNodeModal from '../components/RedeployMediaNodeModal.vue'
 import MediaVpsGuide from '../components/MediaVpsGuide.vue'
 import TorrentServices from '../components/TorrentServices.vue'
 
@@ -27,6 +28,8 @@ interface NodeDetail {
   worker_health: string | null; uptime_seconds: number | null
   last_heartbeat: string | null; last_health_check_at: string | null
   created_at: string; updated_at: string
+  node_version?: string | null; node_commit?: string | null; deployment_status?: string | null
+  provisioned?: boolean; ssh_username?: string | null; ssh_port?: number | null; ssh_host_key_fingerprint?: string | null
 }
 
 interface TelemetryNode {
@@ -53,6 +56,8 @@ const loading = ref(true)
 const cacheL1 = ref(512), cacheL2 = ref(10), cacheEditing = ref(false), cacheSaving = ref(false)
 const confirmAction = ref<string | null>(null)
 const showRemoveModal = ref(false)
+// 0.4.5 final: in-place Redeploy (no Remove -> Add, cache and signing secret kept).
+const showRedeployModal = ref(false)
 let refreshInterval: number | null = null
 
 const auth = () => ({ headers: { Authorization: `Bearer ${localStorage.getItem('admin_token')}` } })
@@ -285,6 +290,8 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
           <button v-if="!node.enabled" class="nd-act-btn nd-act-enable" @click="confirmAction = 'enable'">Enable</button>
           <button v-if="node.enabled && node.status !== 'DRAINING'" class="nd-act-btn nd-act-drain" @click="confirmAction = 'drain'">Drain</button>
           <button v-if="node.enabled" class="nd-act-btn nd-act-disable" @click="confirmAction = 'disable'">Disable</button>
+          <button v-if="node.provisioned" class="nd-act-btn nd-act-redeploy" data-test="redeploy-node"
+            :disabled="node.deployment_status === 'DEPLOYING'" @click="showRedeployModal = true">Redeploy</button>
           <button class="nd-act-btn nd-act-delete" @click="showRemoveModal = true">Remove</button>
         </div>
       </section>
@@ -301,6 +308,14 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
         </div>
       </div>
     </div>
+
+    <!-- ── Redeploy Node Modal (in place, keeps cache) ── -->
+    <RedeployMediaNodeModal
+      v-if="showRedeployModal && node"
+      :node="node"
+      @close="showRedeployModal = false; fetchAll()"
+      @redeployed="fetchAll()"
+    />
 
     <!-- ── Remove Node Modal ── -->
     <RemoveMediaNodeModal
@@ -374,6 +389,8 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
 .nd-act-drain:hover { background: var(--ui-warning-bg); }
 .nd-act-disable { color: var(--ui-link); border-color: var(--ui-border); }
 .nd-act-disable:hover { background: var(--ui-raised); }
+.nd-act-redeploy { color: var(--ui-accent, var(--ui-text)); }
+.nd-act-redeploy:disabled { opacity: 0.5; cursor: not-allowed; }
 .nd-act-delete { color: var(--ui-danger); border-color: var(--ui-danger-bg); }
 .nd-act-delete:hover { background: var(--ui-danger-bg); }
 

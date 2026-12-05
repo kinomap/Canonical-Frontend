@@ -30,6 +30,11 @@ export interface MediaNodeRow {
   node_commit?: string | null
   deployment_status?: string | null
   last_heartbeat?: string | null
+  // 0.4.5 final: in-place Redeploy facts (public, no credentials)
+  provisioned?: boolean
+  ssh_username?: string | null
+  ssh_port?: number | null
+  ssh_host_key_fingerprint?: string | null
 }
 
 export type ViewState = 'loading' | 'error' | 'empty' | 'populated'
