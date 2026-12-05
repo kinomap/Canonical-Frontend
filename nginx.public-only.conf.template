@@ -3,6 +3,34 @@ map $arg_genre $genre_snapshot {
     default /__no_genre_snapshot__;
     ~^[a-z0-9-]+$ /seo-genres/$arg_genre.html;
 }
+# 0.4.6 trusted viewer IP (geo targeting). With proxied=false the TCP peer is the viewer;
+# behind Cloudflare the viewer comes from CF-Connecting-IP, accepted ONLY when the TCP peer is
+# a published Cloudflare range. Client-supplied X-Forwarded-For/X-Real-IP are never trusted.
+set_real_ip_from 173.245.48.0/20;
+set_real_ip_from 103.21.244.0/22;
+set_real_ip_from 103.22.200.0/22;
+set_real_ip_from 103.31.4.0/22;
+set_real_ip_from 141.101.64.0/18;
+set_real_ip_from 108.162.192.0/18;
+set_real_ip_from 190.93.240.0/20;
+set_real_ip_from 188.114.96.0/20;
+set_real_ip_from 197.234.240.0/22;
+set_real_ip_from 198.41.128.0/17;
+set_real_ip_from 162.158.0.0/15;
+set_real_ip_from 104.16.0.0/13;
+set_real_ip_from 104.24.0.0/14;
+set_real_ip_from 172.64.0.0/13;
+set_real_ip_from 131.0.72.0/22;
+set_real_ip_from 2400:cb00::/32;
+set_real_ip_from 2606:4700::/32;
+set_real_ip_from 2803:f800::/32;
+set_real_ip_from 2405:b500::/32;
+set_real_ip_from 2405:8100::/32;
+set_real_ip_from 2a06:98c0::/29;
+set_real_ip_from 2c0f:f248::/32;
+real_ip_header CF-Connecting-IP;
+real_ip_recursive off;
+
 upstream control_pool {
     server __BACKEND_WG_ADDRESS__:8888;
     keepalive 32;
@@ -21,6 +49,8 @@ server {
         proxy_set_header Connection "";
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $remote_addr;
+        # Always overwritten: a viewer can never inject its own value (VPS1 gateway trusts it only from this peer).
+        proxy_set_header X-Kinosota-Viewer-IP $remote_addr;
     }
     # ZERO MEDIA ON VPS1/VPS2: media bytes go client -> https://<node>/ only; this edge never relays or caches them.
     location ^~ /media/cinema-intro/ { return 404; }
@@ -32,6 +62,8 @@ server {
         proxy_set_header Host $host;
         proxy_set_header Range $http_range;
         proxy_set_header X-Forwarded-For $remote_addr;
+        # Always overwritten: a viewer can never inject its own value (VPS1 gateway trusts it only from this peer).
+        proxy_set_header X-Kinosota-Viewer-IP $remote_addr;
         # v15: posters/backdrops (100-600 KB) fit the buffers instead of spilling to proxy_temp files.
         proxy_buffer_size 128k;
         proxy_buffers 16 128k;
@@ -76,6 +108,8 @@ server {
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-Proto https;
     proxy_set_header X-Forwarded-For $remote_addr;
+    # Always overwritten: a viewer can never inject its own value (VPS1 gateway trusts it only from this peer).
+    proxy_set_header X-Kinosota-Viewer-IP $remote_addr;
     # SEO pre-rendered content pages: try SEO volume first, then built SPA, then SPA fallback.
     location = /movies { root /usr/share/nginx/html; try_files /seo/movies/index.html /public/movies/index.html /public/index.html; add_header Cache-Control "no-cache" always; add_header X-Content-Type-Options nosniff always; add_header Referrer-Policy strict-origin-when-cross-origin always; }
     location = /series { root /usr/share/nginx/html; try_files /seo/series/index.html /public/series/index.html /public/index.html; add_header Cache-Control "no-cache" always; add_header X-Content-Type-Options nosniff always; add_header Referrer-Policy strict-origin-when-cross-origin always; }
@@ -112,6 +146,8 @@ server {
         proxy_set_header Connection "";
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $remote_addr;
+        # Always overwritten: a viewer can never inject its own value (VPS1 gateway trusts it only from this peer).
+        proxy_set_header X-Kinosota-Viewer-IP $remote_addr;
     }
     # ZERO MEDIA ON VPS1/VPS2: media bytes go client -> https://<node>/ only; this edge never relays or caches them.
     location ^~ /media/cinema-intro/ { return 404; }
@@ -123,6 +159,8 @@ server {
         proxy_set_header Host $host;
         proxy_set_header Range $http_range;
         proxy_set_header X-Forwarded-For $remote_addr;
+        # Always overwritten: a viewer can never inject its own value (VPS1 gateway trusts it only from this peer).
+        proxy_set_header X-Kinosota-Viewer-IP $remote_addr;
         # v15: posters/backdrops (100-600 KB) fit the buffers instead of spilling to proxy_temp files.
         proxy_buffer_size 128k;
         proxy_buffers 16 128k;

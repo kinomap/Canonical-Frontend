@@ -19,7 +19,7 @@
   "admin-frontend/src/views/Dashboard.vue": "5e183c34b107c47c2b24aec6d911c15a879e302266bf38804ad2bf032dd76e51",
   "admin-frontend/src/views/MediaNodes.vue": "de8dcd2caf170e9c21dc5e917ce3edb427779ac42b0c219181b78a763ce8ca5b",
   "admin-frontend/src/views/MediaInfrastructure.vue": "e4f5c75b9c5a515336ed10af1a55e7867d7e2a0a20aa0a1fd5c634dbb833474c",
-  "admin-frontend/src/views/AdStudio.vue": "898ed18ef2148883ea7b5f19cddbaf16e660227196437956b6dbff0bc9ca4c95",
+  "admin-frontend/src/views/AdStudio.vue": "bfbf0e866eed95fc872ca33c6bddbf0b1579e561c945e749d974f37be12f3e34",
   "admin-frontend/src/views/AccountSecurity.vue": "cff964e76821a9df66b7e5e23f15fa5367fca4587e9704434529559582b279d4",
   "admin-frontend/src/views/Audience.vue": "9280528278a789737d13102777f6591a65f7fa099b49a0ca1160ad2a39c9131c",
   "admin-frontend/src/views/WithoutPoster.vue": "d54f628bbf481968229d4addb4b9760554a48e34ad436591d6126a63c3762c5f",
