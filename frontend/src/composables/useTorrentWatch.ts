@@ -8,6 +8,7 @@ import { cleanTrackTitle } from '@/lib/audioTrackLabel'
 import { ApiError } from '@/api/client'
 import {
   torrentPlaybackApi,
+  type DesktopLaunch,
   type StreamChoice,
   type TorrentEpisode,
   type TorrentItem,
@@ -18,7 +19,7 @@ import {
 } from '@/api/torrents'
 import { ACTIVE_STAGES, PREP_POLL_MS, PREP_PROGRESS, stageLabel, stageOf, type PrepStage, type PrepStatus } from '@/api/preparation'
 import { useLibrary } from '@/stores/library'
-import { openDeepLink, waitForPlayer } from '@/lib/desktopLaunch'
+import { LAUNCH_PHASE_TEXT, driveLaunch, openDeepLink, reusableLaunch } from '@/lib/desktopLaunch'
 import { hideCinemaPrestart, isCinemaPrestartCompact, showCinemaPrestart } from '@/composables/useCinemaPrestart'
 import { audioCodecLabel, audioCodecPlayable, codecList, containerRisk, markCodecSilent, unsupportedCodecs } from '@/lib/browserCodecs'
 
@@ -354,6 +355,10 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
   const message = ref('')
   const error = ref('')
   const installPrompt = ref(false)
+  /** KINOSOTA Player answered on this PC before but not now: retry / reinstall instead of the install modal. */
+  const playerSilent = ref(false)
+  /** The last launch and its request: «Смотреть» again re-opens the same unused link (cold retry). */
+  let lastLaunch: { signature: string; launch: DesktopLaunch } | null = null
   const selectedVoice = ref<string | null>(null)
   /** The viewer picked a studio in «Аудио» (not only a language pill): the browser must play exactly it. */
   const voicePicked = ref(false)
@@ -981,6 +986,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     error.value = ''
     message.value = 'Открываем KINOSOTA Player…'
     installPrompt.value = false
+    playerSilent.value = false
     try {
       let chosenTrackIndex: number | null = null
       let chosenTrackLang: TorrentLanguage | null = audioLanguage.value
@@ -993,29 +999,48 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
           }
         }
       }
-      const res = await torrentPlaybackApi.desktopLaunch({
+      const request = {
         kind: target.kind, tmdb_id: target.tmdb_id, source_id: source.source_id,
         season: currentEpisode.value?.season ?? null, episode: currentEpisode.value?.episode ?? null,
         audio_lang: chosenTrackLang, audio_track: chosenTrackIndex,
-      })
+      }
+      const signature = JSON.stringify(request)
+      let res: DesktopLaunch | null = null
+      let since = 0
+      if (lastLaunch?.signature === signature) {
+        const base = await reusableLaunch(lastLaunch.launch.launch_id, lastLaunch.launch.expires_at, ctl.signal)
+        if (ctl.signal.aborted) return
+        if (base !== null) { res = lastLaunch.launch; since = base }
+      }
+      if (!res) res = await torrentPlaybackApi.desktopLaunch(request)
       if (ctl.signal.aborted) return
+      lastLaunch = { signature, launch: res }
       let link = res.deep_link
       if (isCinemaPrestartCompact()) {
         link += (link.includes('?') ? '&' : '?') + 'mode=compact'
       }
       openDeepLink(link)
-      message.value = 'Открываем KINOSOTA Player…'
-      const opened = await waitForPlayer(res.launch_id, { signal: ctl.signal, quietMs: 3500 })
-      if (ctl.signal.aborted) return
-      hideCinemaPrestart()
-      if (opened) {
-        message.value = 'Открыто в KINOSOTA Player'
-      } else {
-        message.value = ''
-        installPrompt.value = true
-        void waitForPlayer(res.launch_id, { signal: ctl.signal, quietMs: 60000, focusLostMs: 60000, intervalMs: 3000 })
-          .then((late) => { if (late && !ctl.signal.aborted) { installPrompt.value = false; message.value = 'Открыто в KINOSOTA Player' } })
-      }
+      const opened = res
+      await driveLaunch(res.launch_id, {
+        phase: (phase) => { if (!ctl.signal.aborted) message.value = LAUNCH_PHASE_TEXT[phase] },
+        opened: () => {
+          hideCinemaPrestart()
+          installPrompt.value = false
+          playerSilent.value = false
+          error.value = ''
+          message.value = 'Открыто в KINOSOTA Player'
+          if (lastLaunch?.launch === opened) lastLaunch = null
+        },
+        failed: (code, text) => {
+          hideCinemaPrestart()
+          message.value = ''
+          if (code === 'paid_required') proRequired.value = true
+          error.value = text
+        },
+        missing: () => { hideCinemaPrestart(); message.value = ''; installPrompt.value = true },
+        silent: () => { hideCinemaPrestart(); message.value = ''; playerSilent.value = true },
+        dismiss: () => { installPrompt.value = false; playerSilent.value = false },
+      }, { signal: ctl.signal, sinceAttempts: since })
     } catch (e) {
       hideCinemaPrestart()
       if (!ctl.signal.aborted && e instanceof ApiError && e.status === 403) proRequired.value = true
@@ -1026,6 +1051,12 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
   }
   function closeInstall() {
     installPrompt.value = false
+    playerSilent.value = false
+  }
+  /** «Повторить» in the "не ответил" dialog: the same unused link when possible. */
+  function retryLaunch() {
+    closeInstall()
+    return launch()
   }
   function cancelLaunch() {
     const ctl = launchController
@@ -1033,6 +1064,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     ctl?.abort()
     busy.value = ''
     installPrompt.value = false
+    playerSilent.value = false
     error.value = ''
     message.value = ''
     hideCinemaPrestart()
@@ -1059,6 +1091,8 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     error.value = ''
     message.value = ''
     installPrompt.value = false
+    playerSilent.value = false
+    lastLaunch = null
     selectedVoice.value = null
     voicePicked.value = false
     proRequired.value = false
@@ -1082,8 +1116,8 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
   return reactive({
     view, loadError, selected, sources, stage, audioLanguage, activeLanguage, language, season, episode,
     qualityOptions, languageOptions, voiceOptions, seasonOptions, episodeOptions, showEpisodes, currentEpisode, progress, action, choice, browserPlan, browserChoice,
-    busy, message, error, installPrompt, selectedVoice, audioButtonLabel, proRequired, rebuildPending, toast, clearToast,
-    refresh, pickQuality, pickLanguage, pickVoice, pickSeason, pickEpisode, prepare, discover, restart, rebuild, addToLibrary, launch, closeInstall, cancelLaunch,
+    busy, message, error, installPrompt, playerSilent, selectedVoice, audioButtonLabel, proRequired, rebuildPending, toast, clearToast,
+    refresh, pickQuality, pickLanguage, pickVoice, pickSeason, pickEpisode, prepare, discover, restart, rebuild, addToLibrary, launch, retryLaunch, closeInstall, cancelLaunch,
   })
 }
 

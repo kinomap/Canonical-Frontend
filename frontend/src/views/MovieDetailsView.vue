@@ -411,7 +411,7 @@ onMounted(() => {
       <PlaybackUnavailable v-if="unavailableWarning" />
       <PlaybackCompatibility v-else-if="compatibilityWarning" :poster="movie.backdrop || movie.poster || undefined" :issue="compatIssue || 'codec'" :busy="handoff.busy" :status="handoff.status" :error="handoff.error" :pro="handoff.pro" @desktop="openInPlayer" @close="dismissCompatibility" />
       <p v-else-if="handoff.status && !codecIssue" class="handoff-status" role="status">{{ handoff.status }}</p>
-      <DesktopPlayerModal :show="handoff.installPrompt" :can-browse="!!codecIssue" @close="handoff.closeInstall()" @browser="continueInBrowser" />
+      <DesktopPlayerModal :show="handoff.installPrompt || handoff.playerSilent" :variant="handoff.playerSilent ? 'silent' : 'missing'" :can-browse="!!codecIssue" @close="handoff.closeInstall()" @browser="continueInBrowser" @retry="handoff.retry()" />
       <!-- Inline player error (non-auth failures only) -->
       <div v-if="playError && !compatibilityWarning && !unavailableWarning" class="inline-error" role="alert">
         <span>{{ playError }}</span>

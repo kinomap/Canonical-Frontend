@@ -8,6 +8,7 @@ import RedeployMediaNodeModal from '../components/RedeployMediaNodeModal.vue'
 import TorrentNodeCache from '../components/TorrentNodeCache.vue'
 import MediaVpsGuide from '../components/MediaVpsGuide.vue'
 import TorrentServices from '../components/TorrentServices.vue'
+import NodeReleaseUpdates from '../components/NodeReleaseUpdates.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -219,6 +220,8 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
       <!-- 0.4.9: resources + elastic NVMe/RAM cache (Min/Mid/Max/Custom, purge) of a torrent node -->
       <TorrentNodeCache v-if="node.profile==='torrent'" :node-id="node.id" :node-version="node.node_version" @redeploy="showRedeployModal = true" />
       <TorrentServices v-if="node.profile==='torrent'" :node-id="node.node_id" :node-version="node.node_version" :redeployable="!!node.provisioned" :observation="node.torrent_services" @redeploy="showRedeployModal = true" />
+      <!-- 0.5.0: verified releases on VPS 1 and whether THIS node still needs a Redeploy (SC-015) -->
+      <NodeReleaseUpdates :node-id="node.node_id" :redeployable="!!node.provisioned" @redeploy="showRedeployModal = true" />
       <p v-if="node.profile==='torrent'" role="status">Telegram-сессии и расчёт их ёмкости к этой ноде не применяются: производительность торрент-ноды определяют RAM, NVMe-кэш и пиры (панель выше).</p>
       <!-- ── Worker ── -->
       <section class="nd-section">

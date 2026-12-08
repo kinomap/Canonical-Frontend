@@ -85,6 +85,8 @@ export type TorrentSourcesView = {
 export type StreamChoice = { source_id?: string | null; season?: number | null; episode?: number | null; file_index?: number | null }
 export type PlaybackTicket = { stream_url: string; expires_at: string; title: string; source_id?: string | null; season?: number | null; episode?: number | null }
 export type DesktopLaunch = { launch_id: string; deep_link: string; expires_at: string }
+/** GET /torrents/desktop-launch/{id}: 0.5.0 adds contacted / attempts / error / terminal. */
+export type LaunchState = { opened: boolean; expired: boolean; contacted?: boolean; attempts?: number; error?: string | null; terminal?: boolean }
 export type DesktopLaunchRequest = StreamChoice & { kind: TorrentKind; tmdb_id: number; audio_lang?: TorrentLanguage | null; audio_track?: number | null }
 
 function choiceBody(choice: StreamChoice = {}) {
@@ -123,7 +125,7 @@ export const torrentPlaybackApi = {
     const body = {kind: 'movie' as const, movie_id}
     return signal ? apiClient.postTorrentAction<DesktopLaunch>('desktop-launch', body, signal) : apiClient.postTorrentAction<DesktopLaunch>('desktop-launch', body)
   },
-  launchStatus(launch_id: string, signal?: AbortSignal): Promise<{opened: boolean; expired: boolean}> {
+  launchStatus(launch_id: string, signal?: AbortSignal): Promise<LaunchState> {
     return adRequest(`/torrents/desktop-launch/${encodeURIComponent(launch_id)}`, {signal, cache: 'no-store'})
   },
 }

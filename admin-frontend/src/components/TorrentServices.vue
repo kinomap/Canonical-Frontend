@@ -61,7 +61,8 @@ watch(libtorrent, value => { if (value) loadEngine() })
       </article><article>
         <h3>Обновление движка</h3>
         <span>libtorrent входит в релиз kinomap-node (закреплённая по хэшу сборка) — отдельного сервиса и образа TorrServer больше нет.</span>
-        <span>Обновление — только через <strong>Redeploy</strong> ноды на новый релиз: кэш на NVMe, fast-resume и профиль сохраняются.</span>
+        <span>Новые версии libtorrent CI проверяет сам (unit + тест целостности движка) и выпускает подписанный релиз ноды; в карточке «Обновления kinomap-node и libtorrent» его можно проверить и скачать на VPS 1.</span>
+        <span>На ноду релиз попадает только через <strong>Redeploy</strong>: кэш на NVMe, fast-resume и профиль сохраняются.</span>
         <button v-if="redeployable" type="button" class="ts-btn" data-test="engine-redeploy" @click="emit('redeploy')">Redeploy ноды</button>
       </article></div>
       <p>Движок закрыт от браузера: плеер получает только проверенные по SHA-1 байты через nginx ноды. Jackett — общий сервис поиска вне пакета ноды; его состояние здесь не измеряется. Работа движка не подтверждает готовность конкретного фильма.</p>
