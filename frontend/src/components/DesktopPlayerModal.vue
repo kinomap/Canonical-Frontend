@@ -1,9 +1,13 @@
 <script setup lang="ts">
-/** Shown when the kinosota:// link was not picked up by an installed KINOSOTA Player. */
+/**
+ * "missing": the kinosota:// link was not picked up and KINOSOTA Player never
+ * answered on this PC (install dialog). "silent": the player is known on this
+ * PC but did not answer this time (retry / reinstall, never the install text).
+ */
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { DESKTOP_PLAYER_TEXT } from '@/lib/desktopLaunch'
-const props = defineProps<{ show: boolean; canBrowse?: boolean }>()
-const emit = defineEmits<{ close: []; browser: [] }>()
+import { DESKTOP_PLAYER_TEXT, DESKTOP_PLAYER_SILENT_TEXT } from '@/lib/desktopLaunch'
+const props = withDefaults(defineProps<{ show: boolean; canBrowse?: boolean; variant?: 'missing' | 'silent' }>(), { variant: 'missing' })
+const emit = defineEmits<{ close: []; browser: []; retry: [] }>()
 const dialog = ref<HTMLElement | null>(null)
 let previous: Element | null = null
 watch(() => props.show, async (open) => {
@@ -36,8 +40,14 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
         <button type="button" class="desktop-modal-close" aria-label="Закрыть" @click="emit('close')">×</button>
         <div class="desktop-modal-icon" aria-hidden="true">▶</div>
         <h2 id="desktop-modal-title">KINOSOTA Player</h2>
-        <p id="desktop-modal-text">{{ DESKTOP_PLAYER_TEXT }}</p>
-        <div class="desktop-modal-actions">
+        <p v-if="variant === 'silent'" id="desktop-modal-text" data-testid="desktop-player-silent">{{ DESKTOP_PLAYER_SILENT_TEXT }}</p>
+        <p v-else id="desktop-modal-text">{{ DESKTOP_PLAYER_TEXT }}</p>
+        <div v-if="variant === 'silent'" class="desktop-modal-actions">
+          <button type="button" class="desktop-modal-primary" data-testid="desktop-player-retry" @click="emit('retry')">Повторить</button>
+          <router-link class="desktop-modal-secondary" to="/profile?tab=player" @click="emit('close')">Переустановить плеер</router-link>
+          <button v-if="canBrowse" type="button" class="desktop-modal-secondary" @click="emit('browser')">Смотреть в браузере</button>
+        </div>
+        <div v-else class="desktop-modal-actions">
           <router-link class="desktop-modal-primary" to="/profile?tab=player" @click="emit('close')">Перейти в Профиль</router-link>
           <button v-if="canBrowse" type="button" class="desktop-modal-secondary" @click="emit('browser')">Смотреть в браузере</button>
         </div>

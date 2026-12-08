@@ -4,11 +4,12 @@ import MovieDetailsView from '@/views/MovieDetailsView.vue'
 import { apiClient, ApiError } from '@/api/client'
 import { createRouter, createMemoryHistory } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
-import { openDeepLink, waitForPlayer } from '@/lib/desktopLaunch'
+import { openDeepLink, driveLaunch } from '@/lib/desktopLaunch'
 import { resetIntroConfigForTests } from '@/lib/cinemaIntro'
 import { useNodeIntro } from './nodeIntro'
 
-vi.mock('@/lib/desktopLaunch', async (orig) => ({ ...(await orig<typeof import('@/lib/desktopLaunch')>()), openDeepLink: vi.fn(), waitForPlayer: vi.fn() }))
+vi.mock('@/lib/desktopLaunch', async (orig) => ({ ...(await orig<typeof import('@/lib/desktopLaunch')>()), openDeepLink: vi.fn(), driveLaunch: vi.fn() }))
+const playerAnswers=(opened:boolean)=>vi.mocked(driveLaunch).mockImplementation(async(_id:string,ui:any)=>{if(opened){ui.opened();return true}ui.missing();return false})
 
 vi.mock('@/api/client', () => ({
   adRequest: vi.fn().mockResolvedValue({cue_points:[],plan_token:null}),
@@ -413,7 +414,7 @@ describe('MovieDetailsView.vue', () => {
     vi.mocked(apiClient.getTorrentPlaybackAccess).mockResolvedValue({allowed:true} as any)
     vi.mocked(apiClient.startPlayback).mockRejectedValueOnce(unsupported('unsupported_pixel_format'))
     vi.mocked(apiClient.postTorrentAction).mockResolvedValue(launch('launch-1') as any)
-    vi.mocked(waitForPlayer).mockResolvedValue(true)
+    playerAnswers(true)
     await w.find('.player-container').trigger('click');await flushPromises()
     const notice=w.find('[data-testid="codec-notice"]')
     expect(notice.text()).toContain('Фильм несовместим с вашим браузером')
@@ -423,7 +424,7 @@ describe('MovieDetailsView.vue', () => {
     await notice.find('[data-testid="codec-notice-desktop"]').trigger('click');await flushPromises()
     expect(apiClient.postTorrentAction).toHaveBeenCalledWith('desktop-launch',{kind:'movie',movie_id:'movie-123'})
     expect(openDeepLink).toHaveBeenCalledWith('kinosota://watch?launch=launch-1')
-    expect(vi.mocked(waitForPlayer).mock.calls[0][0]).toBe('launch-1')
+    expect(vi.mocked(driveLaunch).mock.calls[0][0]).toBe('launch-1')
     expect(w.find('.compatibility-status').text()).toBe('Фильм открыт в KINOSOTA Player')
     w.unmount()
   })
@@ -461,7 +462,7 @@ describe('MovieDetailsView.vue', () => {
     vi.mocked(apiClient.getTorrentPlaybackAccess).mockResolvedValue({allowed:true} as any)
     vi.mocked(apiClient.startPlayback).mockResolvedValueOnce({session_id:'silent-session',media_url:'https://media.invalid/fixture.mkv',heartbeat_interval_seconds:30} as any)
     vi.mocked(apiClient.postTorrentAction).mockResolvedValue(launch('launch-2') as any)
-    vi.mocked(waitForPlayer).mockResolvedValue(false)
+    playerAnswers(false)
     await w.find('.player-container').trigger('click');await flushPromises()
     vi.mocked(HTMLMediaElement.prototype.pause).mockClear()
     const player=w.findComponent({name:'VideoPlayer'})
@@ -487,7 +488,7 @@ describe('MovieDetailsView.vue', () => {
     vi.mocked(apiClient.getTorrentPlaybackAccess).mockResolvedValue({allowed:true} as any)
     vi.mocked(apiClient.startPlayback).mockResolvedValueOnce({session_id:'handoff-session',media_url:'https://media.invalid/fixture.mkv',heartbeat_interval_seconds:30} as any)
     vi.mocked(apiClient.postTorrentAction).mockResolvedValue(launch('launch-3') as any)
-    vi.mocked(waitForPlayer).mockResolvedValue(true)
+    playerAnswers(true)
     await w.find('.player-container').trigger('click');await flushPromises()
     w.findComponent({name:'VideoPlayer'}).vm.$emit('codec-issue','video');await flushPromises()
     expect(w.find('[data-testid="codec-notice"]').text()).toContain('не может показать изображение')

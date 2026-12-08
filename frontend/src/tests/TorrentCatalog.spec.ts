@@ -3,9 +3,10 @@ import {mount,flushPromises} from '@vue/test-utils'
 import {createMemoryHistory,createRouter} from 'vue-router'
 import View from '@/views/TorrentCatalogView.vue'
 import {torrentsApi,torrentPlaybackApi,torrentPath} from '@/api/torrents'
-import {openDeepLink,waitForPlayer,DESKTOP_PLAYER_TEXT} from '@/lib/desktopLaunch'
+import {openDeepLink,driveLaunch,DESKTOP_PLAYER_TEXT,DESKTOP_PLAYER_SILENT_TEXT,LAUNCH_ERROR_TEXT} from '@/lib/desktopLaunch'
 vi.mock('@/api/torrents',async original=>({...await original<any>(),torrentsApi:{access:vi.fn(),list:vi.fn(),genres:vi.fn(),detail:vi.fn()},torrentPlaybackApi:{sources:vi.fn(),prepareSource:vi.fn(),discover:vi.fn(),desktopLaunch:vi.fn(),launchStatus:vi.fn(),playbackTicket:vi.fn(),preparationStatus:vi.fn()}}))
-vi.mock('@/lib/desktopLaunch',async original=>({...await original<any>(),openDeepLink:vi.fn(),waitForPlayer:vi.fn()}))
+vi.mock('@/lib/desktopLaunch',async original=>({...await original<any>(),openDeepLink:vi.fn(),driveLaunch:vi.fn()}))
+const playerAnswers=(opened:boolean)=>vi.mocked(driveLaunch).mockImplementation(async(_id:string,ui:any)=>{if(opened){ui.opened();return true}ui.missing();return false})
 const entry={tmdb_id:1,kind:'movie',title:'Название фильма',year:2026,original_title:'Original',rating:8,overview:'Описание',poster:null,backdrop:null,playback_available:false} as const
 const response={provider:'tmdb',mode:'metadata_only',items:[entry],total:65,total_pages:4,page:1} as const
 const view=(over:any={})=>({allowed:true,status:{status:'not_queued',playable:false,progress:0,start_ms:null},discovering:false,in_library:false,selected_source_id:null,sources:[],qualities:['2160p','1080p','720p','480p'].map(value=>({value,available:false})),languages:['ru','uk','en'].map(value=>({value,available:false})),episodes:[],...over})
@@ -101,11 +102,11 @@ describe('torrent watch panel and live preparation',()=>{
   vi.mocked(torrentPlaybackApi.sources).mockResolvedValue(ready() as any)
   vi.mocked(torrentPlaybackApi.desktopLaunch).mockResolvedValue({launch_id:launch,deep_link:'kinosota://watch?launch='+launch,expires_at:'2026-11-03T12:00:00Z'} as any)
   vi.mocked(torrentPlaybackApi.playbackTicket).mockResolvedValue({stream_url:'https://media.example/s.mp4',expires_at:'2026-11-03T12:00:00Z'} as any)
-  vi.mocked(waitForPlayer).mockResolvedValue(false)
+  playerAnswers(false)
   const{w}=await at('/torrents/movie/1')
   await w.find('[data-testid="watch-button"]').trigger('click');await flushPromises()
   expect(torrentPlaybackApi.desktopLaunch).toHaveBeenCalledWith({kind:'movie',tmdb_id:1,source_id:'s1080',season:null,episode:null,audio_lang:'ru',audio_track:null})
-  expect(openDeepLink).toHaveBeenCalledWith('kinosota://watch?launch='+launch);expect(vi.mocked(waitForPlayer).mock.calls[0][0]).toBe(launch)
+  expect(openDeepLink).toHaveBeenCalledWith('kinosota://watch?launch='+launch);expect(vi.mocked(driveLaunch).mock.calls[0][0]).toBe(launch)
   const modal=document.body.querySelector('[data-testid="desktop-player-modal"]')!
   expect(modal.querySelector('#desktop-modal-text')!.textContent).toBe(DESKTOP_PLAYER_TEXT)
   expect(modal.querySelector('a.desktop-modal-primary')!.getAttribute('href')).toBe('/profile?tab=player')
@@ -114,11 +115,38 @@ describe('torrent watch panel and live preparation',()=>{
   expect(torrentPlaybackApi.playbackTicket).toHaveBeenCalledWith('movie',1,{source_id:'s1080',season:null,episode:null})
   expect(w.find('video').attributes('src')).toBe('https://media.example/s.mp4')
  })
+ it('known PC: no install text, «Повторить» re-opens the same unused launch link',async()=>{
+  const launch='0f6c1e8e-1b2c-4d3e-8f00-000000000156'
+  vi.mocked(torrentPlaybackApi.sources).mockResolvedValue(ready() as any)
+  vi.mocked(torrentPlaybackApi.desktopLaunch).mockResolvedValue({launch_id:launch,deep_link:'kinosota://watch?launch='+launch,expires_at:new Date(Date.now()+600000).toISOString()} as any)
+  vi.mocked(torrentPlaybackApi.launchStatus).mockResolvedValue({opened:false,expired:false,contacted:false,attempts:0,error:null,terminal:false} as any)
+  vi.mocked(driveLaunch).mockImplementationOnce(async(_id:string,ui:any)=>{ui.silent();return false}).mockImplementationOnce(async(_id:string,ui:any)=>{ui.opened();return true})
+  const{w}=await at('/torrents/movie/1')
+  await w.find('[data-testid="watch-button"]').trigger('click');await flushPromises()
+  const modal=document.body.querySelector('[data-testid="desktop-player-modal"]')!
+  expect(modal.querySelector('[data-testid="desktop-player-silent"]')!.textContent).toBe(DESKTOP_PLAYER_SILENT_TEXT)
+  expect(modal.textContent).not.toContain(DESKTOP_PLAYER_TEXT)
+  ;(modal.querySelector('[data-testid="desktop-player-retry"]') as HTMLButtonElement).click();await flushPromises()
+  expect(torrentPlaybackApi.desktopLaunch).toHaveBeenCalledTimes(1)
+  expect(openDeepLink).toHaveBeenCalledTimes(2);expect(vi.mocked(openDeepLink).mock.calls[1][0]).toBe('kinosota://watch?launch='+launch)
+  expect(vi.mocked(driveLaunch).mock.calls[1][0]).toBe(launch);expect(vi.mocked(driveLaunch).mock.calls[1][2]).toMatchObject({sinceAttempts:0})
+  expect(document.body.querySelector('[data-testid="desktop-player-modal"]')).toBeNull()
+  expect(w.text()).toContain('Открыто в KINOSOTA Player')
+ })
+ it('a terminal player failure is shown at once, without any install dialog',async()=>{
+  vi.mocked(torrentPlaybackApi.sources).mockResolvedValue(ready() as any)
+  vi.mocked(torrentPlaybackApi.desktopLaunch).mockResolvedValue({launch_id:'id-busy',deep_link:'kinosota://watch?launch=id-busy',expires_at:'x'} as any)
+  vi.mocked(driveLaunch).mockImplementationOnce(async(_id:string,ui:any)=>{ui.failed('slot_busy',LAUNCH_ERROR_TEXT.slot_busy,true);return false})
+  const{w}=await at('/torrents/movie/1')
+  await w.find('[data-testid="watch-button"]').trigger('click');await flushPromises()
+  expect(w.find('[role="alert"]').text()).toBe(LAUNCH_ERROR_TEXT.slot_busy)
+  expect(document.body.querySelector('[data-testid="desktop-player-modal"]')).toBeNull()
+ })
  it('sends the selected MKV container track index to the desktop launch',async()=>{
   const tracks=[{index:2,language:'ru',title:'Русский дубляж'},{index:11,language:'ru',title:'Дмитрий Пучков aka Гоблин (2001)'}]
   vi.mocked(torrentPlaybackApi.sources).mockResolvedValue(ready({sources:[src({audio_tracks:tracks})]}) as any)
   vi.mocked(torrentPlaybackApi.desktopLaunch).mockResolvedValue({launch_id:'id-track',deep_link:'kinosota://watch?launch=id-track',expires_at:'x'} as any)
-  vi.mocked(waitForPlayer).mockResolvedValue(true)
+  playerAnswers(true)
   const{w}=await at('/torrents/movie/1')
   await w.find('[data-testid="audio-track-button"]').trigger('click');await flushPromises()
   const modal=document.body.querySelector('.audio-modal')!
@@ -130,7 +158,7 @@ describe('torrent watch panel and live preparation',()=>{
  it('sends the selected index when an MKV track has no title',async()=>{
   vi.mocked(torrentPlaybackApi.sources).mockResolvedValue(ready({sources:[src({audio_tracks:[{index:7,language:'ru',title:''}]})]}) as any)
   vi.mocked(torrentPlaybackApi.desktopLaunch).mockResolvedValue({launch_id:'id-untitled-track',deep_link:'kinosota://watch?launch=id-untitled-track',expires_at:'x'} as any)
-  vi.mocked(waitForPlayer).mockResolvedValue(true)
+  playerAnswers(true)
   const{w}=await at('/torrents/movie/1')
   await w.find('[data-testid="watch-button"]').trigger('click');await flushPromises()
   expect(torrentPlaybackApi.desktopLaunch).toHaveBeenCalledWith({kind:'movie',tmdb_id:1,source_id:'s1080',season:null,episode:null,audio_lang:'ru',audio_track:7})
@@ -138,7 +166,7 @@ describe('torrent watch panel and live preparation',()=>{
  it('confirms the hand-off when the installed player picked the launch up',async()=>{
   vi.mocked(torrentPlaybackApi.sources).mockResolvedValue(ready() as any)
   vi.mocked(torrentPlaybackApi.desktopLaunch).mockResolvedValue({launch_id:'id-1',deep_link:'kinosota://watch?launch=id-1',expires_at:'2026-11-03T12:00:00Z'} as any)
-  vi.mocked(waitForPlayer).mockResolvedValue(true)
+  playerAnswers(true)
   const{w}=await at('/torrents/movie/1')
   await w.find('[data-testid="watch-button"]').trigger('click');await flushPromises()
   expect(w.find('.watch-message').text()).toBe('Открыто в KINOSOTA Player');expect(document.body.querySelector('[data-testid="desktop-player-modal"]')).toBeNull()
@@ -146,7 +174,7 @@ describe('torrent watch panel and live preparation',()=>{
  it('warns in the player window about a release the browser cannot decode and continues it in KINOSOTA Player',async()=>{
   vi.mocked(torrentPlaybackApi.sources).mockResolvedValue(ready({sources:[src({title:'Film (2021) BDRip 2160p | HEVC | DTS'})]}) as any)
   vi.mocked(torrentPlaybackApi.desktopLaunch).mockResolvedValue({launch_id:'id-9',deep_link:'kinosota://watch?launch=id-9',expires_at:'2026-11-05T12:00:00Z'} as any)
-  vi.mocked(waitForPlayer).mockResolvedValue(true)
+  playerAnswers(true)
   const{w}=await at('/torrents/movie/1')
   const notice=w.find('[data-testid="torrent-player"] [data-testid="codec-notice"]')
   expect(notice.text()).toContain('Фильм несовместим с вашим браузером');expect(notice.text()).toContain('HEVC (H.265) и DTS')
@@ -163,7 +191,7 @@ describe('torrent watch panel and live preparation',()=>{
   const seasons=[{season:1,episodes:[{episode:1,source_id:'s1080',size_bytes:1468006400},{episode:2,source_id:'s1080',size_bytes:1572864000}]}]
   vi.mocked(torrentPlaybackApi.sources).mockResolvedValue(ready({status:{status:'partial',playable:true,progress:100,start_ms:640},sources:[src({episodes:eps,file_count:2})],episodes:eps,seasons}) as any)
   vi.mocked(torrentPlaybackApi.desktopLaunch).mockResolvedValue({launch_id:'id-2',deep_link:'kinosota://watch?launch=id-2',expires_at:'2026-11-03T12:00:00Z'} as any)
-  vi.mocked(waitForPlayer).mockResolvedValue(true)
+  playerAnswers(true)
   const{w}=await at('/torrents/tv/7');const series=w.find('[data-testid="watch-series"]')
   expect(w.find('select').exists()).toBe(false);expect(w.findAll('.watch-label').map(l=>l.text())).toContain('Серия')
   const season=series.find('[data-testid="season-select"] [role="combobox"]'),episode=series.find('[data-testid="episode-select"] [role="combobox"]')

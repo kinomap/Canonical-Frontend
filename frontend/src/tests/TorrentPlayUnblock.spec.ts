@@ -5,7 +5,7 @@ import View from '@/views/TorrentCatalogView.vue'
 import {ACCESS_TIMEOUT_MS,WAIT_STALL_MS} from '@/composables/useTorrentWatch'
 import {torrentsApi,torrentPlaybackApi} from '@/api/torrents'
 vi.mock('@/api/torrents',async original=>({...await original<any>(),torrentsApi:{access:vi.fn(),list:vi.fn(),genres:vi.fn(),detail:vi.fn()},torrentPlaybackApi:{sources:vi.fn(),prepareSource:vi.fn(),discover:vi.fn(),desktopLaunch:vi.fn(),launchStatus:vi.fn(),playbackTicket:vi.fn(),preparationStatus:vi.fn()}}))
-vi.mock('@/lib/desktopLaunch',async original=>({...await original<any>(),openDeepLink:vi.fn(),waitForPlayer:vi.fn()}))
+vi.mock('@/lib/desktopLaunch',async original=>({...await original<any>(),openDeepLink:vi.fn(),driveLaunch:vi.fn()}))
 
 const movie={tmdb_id:1,kind:'movie',title:'Дюна',year:2021,original_title:'Dune',rating:8,overview:'',poster:null,backdrop:null,playback_available:false} as const
 const show={...movie,tmdb_id:2,kind:'tv',title:'Сериал',season_list:[{season:1,episodes:3},{season:2,episodes:2}]} as const

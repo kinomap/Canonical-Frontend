@@ -8,7 +8,7 @@
 import { onBeforeUnmount, reactive, ref } from 'vue'
 import { apiClient } from '@/api/client'
 import type { DesktopLaunch } from '@/api/torrents'
-import { openDeepLink, waitForPlayer } from '@/lib/desktopLaunch'
+import { LAUNCH_PHASE_TEXT, driveLaunch, openDeepLink, reusableLaunch } from '@/lib/desktopLaunch'
 import { hideCinemaPrestart, isCinemaPrestartCompact, showCinemaPrestart } from '@/composables/useCinemaPrestart'
 
 export const HANDOFF_OPENED = 'Фильм открыт в KINOSOTA Player'
@@ -19,9 +19,13 @@ export function useDesktopHandoff(create: (signal?: AbortSignal) => Promise<Desk
   const status = ref('')
   const error = ref('')
   const installPrompt = ref(false)
+  /** KINOSOTA Player answered on this PC before but not now: retry / reinstall dialog. */
+  const playerSilent = ref(false)
   /** null: not checked yet; false: KINOSOTA Player needs PRO for this account. */
   const pro = ref<boolean | null>(null)
   let controller: AbortController | null = null
+  /** The last launch: «Повторить» re-opens this same unused link (cold retry). */
+  let lastLaunch: DesktopLaunch | null = null
 
   async function checkAccess() {
     if (pro.value !== null) return
@@ -31,7 +35,7 @@ export function useDesktopHandoff(create: (signal?: AbortSignal) => Promise<Desk
     } catch { /* unknown: the launch itself answers 403 */ }
   }
 
-  async function launch(): Promise<boolean> {
+  async function launch(reuse = false): Promise<boolean> {
     if (busy.value) return false
     controller?.abort()
     const ctl = new AbortController()
@@ -40,34 +44,46 @@ export function useDesktopHandoff(create: (signal?: AbortSignal) => Promise<Desk
     error.value = ''
     status.value = HANDOFF_OPENING
     installPrompt.value = false
+    playerSilent.value = false
     try {
-      const res = await create(ctl.signal)
+      let res: DesktopLaunch | null = null
+      let since = 0
+      if (reuse && lastLaunch) {
+        const base = await reusableLaunch(lastLaunch.launch_id, lastLaunch.expires_at, ctl.signal)
+        if (ctl.signal.aborted) return false
+        if (base !== null) { res = lastLaunch; since = base }
+      }
+      if (!res) res = await create(ctl.signal)
       if (ctl.signal.aborted) return false
+      lastLaunch = res
       let link = res.deep_link
       if (isCinemaPrestartCompact()) {
         link += (link.includes('?') ? '&' : '?') + 'mode=compact'
       }
       openDeepLink(link)
-      status.value = HANDOFF_OPENING
-      const opened = await waitForPlayer(res.launch_id, { signal: ctl.signal })
-      if (ctl.signal.aborted) return false
-      hideCinemaPrestart()
-      if (opened) {
+      const current = res
+      const done = () => {
+        hideCinemaPrestart()
+        installPrompt.value = false
+        playerSilent.value = false
+        error.value = ''
         status.value = HANDOFF_OPENED
+        if (lastLaunch === current) lastLaunch = null
         onOpened?.()
-        return true
       }
-      status.value = ''
-      installPrompt.value = true
-      // The viewer may install / allow the app late: still recognise the hand-off.
-      void waitForPlayer(res.launch_id, { signal: ctl.signal, quietMs: 60000, focusLostMs: 60000, intervalMs: 3000 })
-        .then((late) => {
-          if (!late || ctl.signal.aborted) return
-          installPrompt.value = false
-          status.value = HANDOFF_OPENED
-          onOpened?.()
-        })
-      return false
+      return await driveLaunch(res.launch_id, {
+        phase: (phase) => { if (!ctl.signal.aborted) status.value = LAUNCH_PHASE_TEXT[phase] },
+        opened: done,
+        failed: (code, text) => {
+          hideCinemaPrestart()
+          status.value = ''
+          if (code === 'paid_required') pro.value = false
+          else error.value = text
+        },
+        missing: () => { hideCinemaPrestart(); status.value = ''; installPrompt.value = true },
+        silent: () => { hideCinemaPrestart(); status.value = ''; playerSilent.value = true },
+        dismiss: () => { installPrompt.value = false; playerSilent.value = false },
+      }, { signal: ctl.signal, sinceAttempts: since })
     } catch (e) {
       hideCinemaPrestart()
       if (ctl.signal.aborted) return false
@@ -85,8 +101,16 @@ export function useDesktopHandoff(create: (signal?: AbortSignal) => Promise<Desk
     }
   }
 
+  /** «Повторить» in the "не ответил" dialog. */
+  function retry() {
+    installPrompt.value = false
+    playerSilent.value = false
+    return launch(true)
+  }
+
   function closeInstall() {
     installPrompt.value = false
+    playerSilent.value = false
   }
 
   function reset() {
@@ -96,11 +120,13 @@ export function useDesktopHandoff(create: (signal?: AbortSignal) => Promise<Desk
     status.value = ''
     error.value = ''
     installPrompt.value = false
+    playerSilent.value = false
+    lastLaunch = null
     hideCinemaPrestart()
   }
 
   onBeforeUnmount(reset)
-  return reactive({ busy, status, error, installPrompt, pro, checkAccess, launch, closeInstall, reset, cancelLaunch: reset })
+  return reactive({ busy, status, error, installPrompt, playerSilent, pro, checkAccess, launch: () => launch(), retry, closeInstall, reset, cancelLaunch: reset })
 }
 
 export type DesktopHandoff = ReturnType<typeof useDesktopHandoff>

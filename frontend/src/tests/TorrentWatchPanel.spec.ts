@@ -4,11 +4,12 @@ import {createMemoryHistory,createRouter} from 'vue-router'
 import View from '@/views/TorrentCatalogView.vue'
 import {markBrowserSilent,releaseBrowserCompatible,releaseName,resetBrowserSilence} from '@/composables/useTorrentWatch'
 import {torrentsApi,torrentPlaybackApi} from '@/api/torrents'
-import {waitForPlayer} from '@/lib/desktopLaunch'
+import {driveLaunch} from '@/lib/desktopLaunch'
 import {resetAudioCodecKnowledge} from '@/lib/browserCodecs'
 import {ApiError} from '@/api/client'
 vi.mock('@/api/torrents',async original=>({...await original<any>(),torrentsApi:{access:vi.fn(),list:vi.fn(),genres:vi.fn(),detail:vi.fn()},torrentPlaybackApi:{sources:vi.fn(),prepareSource:vi.fn(),discover:vi.fn(),rebuild:vi.fn(),desktopLaunch:vi.fn(),launchStatus:vi.fn(),playbackTicket:vi.fn(),preparationStatus:vi.fn()}}))
-vi.mock('@/lib/desktopLaunch',async original=>({...await original<any>(),openDeepLink:vi.fn(),waitForPlayer:vi.fn()}))
+vi.mock('@/lib/desktopLaunch',async original=>({...await original<any>(),openDeepLink:vi.fn(),driveLaunch:vi.fn()}))
+const playerAnswers=(opened:boolean)=>vi.mocked(driveLaunch).mockImplementation(async(_id:string,ui:any)=>{if(opened){ui.opened();return true}ui.missing();return false})
 
 const entry={tmdb_id:1,kind:'movie',title:'Дюна',year:2021,original_title:'Dune',rating:8,overview:'Описание',poster:null,backdrop:null,playback_available:false} as const
 const view=(over:any={})=>({allowed:true,in_library:true,discovering:false,selected_source_id:null,status:{status:'playable',playable:true,progress:100,start_ms:850},sources:[],qualities:[{value:'1080p',available:true}],languages:[{value:'ru',available:true},{value:'en',available:true}],episodes:[],...over})
@@ -96,7 +97,7 @@ describe('audio modal: only the tracks of the chosen release, badged when the br
  it('warns in the player for a voice the browser cannot decode and hands the release to KINOSOTA Player',async()=>{
   vi.mocked(torrentPlaybackApi.sources).mockResolvedValue(view({selected_source_id:'s-dts',sources:releases}) as any)
   vi.mocked(torrentPlaybackApi.desktopLaunch).mockResolvedValue({launch_id:'id-dts',deep_link:'kinosota://watch?launch=id-dts',expires_at:'x'} as any)
-  vi.mocked(waitForPlayer).mockResolvedValue(true)
+  playerAnswers(true)
   const w=await at()
   const items=await openAudio(w)
   expect(items.map(name)).toEqual(['MVO, Jaskier'])
@@ -299,7 +300,7 @@ describe('the 🌐 badge and the ✓ only where the browser really sounds the tr
  it('the banner hands a voice no release leads with to KINOSOTA Player with its own track',async()=>{
   vi.mocked(torrentPlaybackApi.sources).mockResolvedValue(view({sources:[beastAc3],languages:[{value:'ru',available:true},{value:'uk',available:true}]}) as any)
   vi.mocked(torrentPlaybackApi.desktopLaunch).mockResolvedValue({launch_id:'id-ua',deep_link:'kinosota://watch?launch=id-ua',expires_at:'x'} as any)
-  vi.mocked(waitForPlayer).mockResolvedValue(true)
+  playerAnswers(true)
   const w=await at()
   await langPill(w,'Украинская озвучка').trigger('click');await flushPromises()
   const banner=w.get('[data-testid="voice-banner"]')
@@ -404,7 +405,7 @@ describe('smart voice switch: the browser plays exactly the chosen voice when so
   dolbyBrowser()
   vi.mocked(torrentPlaybackApi.sources).mockResolvedValue(view({sources:[beastAc3]}) as any)
   vi.mocked(torrentPlaybackApi.desktopLaunch).mockResolvedValue({launch_id:'id-hd',deep_link:'kinosota://watch?launch=id-hd',expires_at:'x'} as any)
-  vi.mocked(waitForPlayer).mockResolvedValue(true)
+  playerAnswers(true)
   const w=await at()
   await pick((await openAudio(w)).find((el)=>name(el)==='HDrezka (DUB)')!)
   const items=[...document.body.querySelectorAll('.audio-modal-item')] as HTMLElement[]
@@ -645,7 +646,7 @@ describe('honest prestart sound check for MKV: the first track of a codec this b
  it('«Сердце зверя»: picking the AC-3 «Продубляж» says honestly what the browser sounds and hands the pick to KINOSOTA Player',async()=>{
   vi.mocked(torrentPlaybackApi.sources).mockResolvedValue(view({sources:[beastWinMedia]}) as any)
   vi.mocked(torrentPlaybackApi.desktopLaunch).mockResolvedValue({launch_id:'id-wm',deep_link:'kinosota://watch?launch=id-wm',expires_at:'x'} as any)
-  vi.mocked(waitForPlayer).mockResolvedValue(true)
+  playerAnswers(true)
   const w=await at()
   await pick((await openAudio(w)).find((el)=>name(el)==='Продубляж')!)
   const items=[...document.body.querySelectorAll('.audio-modal-item')] as HTMLElement[]

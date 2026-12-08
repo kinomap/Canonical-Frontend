@@ -219,7 +219,7 @@ function browser() {
     <Transition name="watch-toast">
       <div v-if="state.toast" class="watch-toast" data-testid="rebuild-toast" role="status" aria-live="polite"><Check :size="18" aria-hidden="true" /><span>{{ state.toast }}</span><button type="button" class="watch-toast-close" aria-label="Закрыть уведомление" @click="state.clearToast()">✕</button></div>
     </Transition>
-    <DesktopPlayerModal :show="state.installPrompt" :can-browse="state.action === 'launch'" @close="state.closeInstall()" @browser="browser" />
+    <DesktopPlayerModal :show="state.installPrompt || state.playerSilent" :variant="state.playerSilent ? 'silent' : 'missing'" :can-browse="state.action === 'launch'" @close="state.closeInstall()" @browser="browser" @retry="state.retryLaunch()" />
   </div>
 
   <Teleport to="body">
