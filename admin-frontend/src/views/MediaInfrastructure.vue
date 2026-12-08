@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import TorrentServices from '../components/TorrentServices.vue'
+import NodeReleaseUpdates from '../components/NodeReleaseUpdates.vue'
 import JackettSettings from '../components/JackettSettings.vue'
 import JackettCapacity from '../components/JackettCapacity.vue'
 import { ref, onMounted, onUnmounted, computed } from 'vue'
@@ -200,6 +201,8 @@ onUnmounted(() => {
         <p v-else-if="!torrentNodes.length">Torrent-ноды ещё не подключены. Добавьте VPS в Media Nodes с профилем «Торренты».</p>
         <div v-for="node in torrentNodes" :key="node.id"><router-link :to="`/media-nodes/${node.id}`">{{ node.name }} · Торренты</router-link><TorrentServices :node-id="node.node_id" :node-version="node.node_version" :observation="node.torrent_services" /></div>
       </section>
+      <!-- 0.5.0: verified kinomap-node / libtorrent releases for the whole fleet -->
+      <NodeReleaseUpdates />
       <!-- ── Capacity Overview ───────────────────────── -->
       <section class="obs-section">
         <h2 class="obs-section-title">Capacity Overview</h2>
