@@ -51,6 +51,10 @@ ALLOWED_API = ('movies', 'series', 'torrents', 'search', 'genres', 'playback', '
 # Without a signed-in player session these answer 401 right here and nothing is sent to the server.
 PROTECTED_API = ('playback', 'series_playback', 'account', 'ads', 'torrents/playback-ticket', 'torrents/sources', 'desktop/tv-bridge/local-pair', 'desktop/tv-bridge/confirm-claim', 'desktop/tv-bridge/resume')
 TV_POST_PATHS = ('playback/start', 'series_playback/start', 'torrents/playback-ticket')
+# 0.4.6: Telegram-catalogue lists the TV reads. The TV reaches the API with the PC player's User-Agent, so the server
+# can only tell an Orsay TV apart by an explicit frame ceiling: the bridge always adds max_width/max_height here and
+# the lists then skip titles without a <= 1920x1080 Telegram source. Torrent lists (torrents/...) are not touched.
+TV_CATALOG_GET_RE = re.compile(r'^(?:movies|movies/home|genres/[^/]+|search|series|series/[^/]+|account/library)$')
 # Watching needs a TV slot of the account (max 2 TVs): the TV's token (X-TV-Token) is required here and handed to the
 # server as X-TV-Device-Token; without it the bridge answers 403 itself and nothing is started.
 TV_TOKEN_RE = re.compile(r'^[A-Za-z0-9_.\-]{20,2048}$')
@@ -736,6 +740,17 @@ def _protected(path):
     return any(path == area or path.startswith(area + '/') for area in PROTECTED_API)
 
 
+def _frame_capped_query(query):
+    """``query`` with the TV frame ceiling: a smaller valid value from the TV is kept, anything else becomes 1920x1080."""
+    items = parse_qsl(query, keep_blank_values=True)
+    capped = []
+    for name, floor, ceiling in (('max_width', 320, TV_MAX_WIDTH), ('max_height', 240, TV_MAX_HEIGHT)):
+        sent = [v for k, v in items if k == name]
+        value = int(sent[-1]) if sent and sent[-1].isdigit() and len(sent[-1]) <= 5 else 0
+        capped.append((name, str(value if floor <= value <= ceiling else ceiling)))
+    return urlencode([(k, v) for k, v in items if k not in ('max_width', 'max_height')] + capped)
+
+
 class _CountingWriter:
     """``wfile`` of one /tv/media request: counts what was written (``body_from`` = the count after the headers)."""
 
@@ -1065,6 +1080,8 @@ def _make_handler(bridge):
                 items['max_width'] = str(TV_MAX_WIDTH)
                 items['max_height'] = str(TV_MAX_HEIGHT)
                 query = urlencode(items)
+            elif self.command == 'GET' and TV_CATALOG_GET_RE.fullmatch(path):
+                query = _frame_capped_query(query)
             headers = {'Accept': 'application/json'}
             if body is not None and body != b'':
                 headers['Content-Type'] = 'application/json'
