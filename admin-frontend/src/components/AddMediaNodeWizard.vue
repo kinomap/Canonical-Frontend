@@ -3,6 +3,7 @@ import { ref, computed, onUnmounted, watch } from 'vue'
 import axios from 'axios'
 import { addToast } from '../toast'
 import MediaVpsGuide from './MediaVpsGuide.vue'
+import TorrentVpsGuide from './TorrentVpsGuide.vue'
 
 const emit = defineEmits<{
   (e: 'close'): void
@@ -329,7 +330,8 @@ function stageClass(stage: string): string {
         <label>Назначение VPS
           <select v-model="nodeProfile" aria-label="Назначение VPS"><option value="telegram">Telegram — действующий профиль</option><option value="torrent">Торренты — PRO и администратор</option></select>
         </label>
-        <p v-if="nodeProfile==='torrent'" class="form-hint">Отдельный VPS: Media Nginx, torrent-worker, один TorrServer. Общий закрытый Jackett устанавливается отдельно и не копируется на каждую ноду. Telegram-сессии и доступ к БД не передаются. Индексаторы настраиваются отдельно; установка сервисов не означает готовность воспроизведения.</p>
+        <p v-if="nodeProfile==='torrent'" class="form-hint">Отдельный VPS: Media Nginx и torrent-worker со встроенным libtorrent и NVMe-кэшем (kinomap-node ≥ 2.0.0; релизы 1.x ставят TorrServer). Сразу после установки нода включает безопасный режим Min, а на её странице появятся подсказки Min / Mid / Max под реальное железо. Общий закрытый Jackett устанавливается отдельно и не копируется на каждую ноду. Telegram-сессии и доступ к БД не передаются. Индексаторы настраиваются отдельно; установка сервисов не означает готовность воспроизведения.</p>
+        <TorrentVpsGuide v-if="nodeProfile==='torrent'" />
         <label>Node Name
           <input v-model="nodeName" placeholder="media-02" />
         </label>

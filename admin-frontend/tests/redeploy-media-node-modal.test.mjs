@@ -35,6 +35,10 @@ test('redeploy is offered only for installed nodes and only once at a time', () 
 
 test('redeploy explains that cache, TLS and signing secret are kept', () => {
   assert.match(modal, /кэш и настройки TorrServer/)
+  // 0.4.9: switching a torrent node from 1.x to 2.0.0+ explains the TorrServer removal
+  assert.match(modal, /data-test="redeploy-libtorrent-switch"/)
+  assert.match(modal, /versionAtLeast\(selectedVersion\.value, '2\.0\.0'\) && !versionAtLeast\(props\.node\.node_version, '2\.0\.0'\)/)
+  assert.match(modal, /Контейнер, образ и тома TorrServer удаляются/)
   assert.match(modal, /ключ подписи сохраняются/)
   assert.match(modal, /Нода не удалена и не выведена из работы/)
 })

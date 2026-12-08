@@ -5,6 +5,7 @@ import axios from 'axios'
 import { addToast } from '../toast'
 import RemoveMediaNodeModal from '../components/RemoveMediaNodeModal.vue'
 import RedeployMediaNodeModal from '../components/RedeployMediaNodeModal.vue'
+import TorrentNodeCache from '../components/TorrentNodeCache.vue'
 import MediaVpsGuide from '../components/MediaVpsGuide.vue'
 import TorrentServices from '../components/TorrentServices.vue'
 
@@ -215,8 +216,10 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
         </div>
       </section>
 
-      <TorrentServices v-if="node.profile==='torrent'" :node-id="node.node_id" :observation="node.torrent_services" />
-      <p v-if="node.profile==='torrent'" role="status">Ёмкость торрент-стриминга ещё не измерена. Telegram-сессии и расчёт их ёмкости к этой ноде не применяются.</p>
+      <!-- 0.4.9: resources + elastic NVMe/RAM cache (Min/Mid/Max/Custom, purge) of a torrent node -->
+      <TorrentNodeCache v-if="node.profile==='torrent'" :node-id="node.id" :node-version="node.node_version" @redeploy="showRedeployModal = true" />
+      <TorrentServices v-if="node.profile==='torrent'" :node-id="node.node_id" :node-version="node.node_version" :redeployable="!!node.provisioned" :observation="node.torrent_services" @redeploy="showRedeployModal = true" />
+      <p v-if="node.profile==='torrent'" role="status">Telegram-сессии и расчёт их ёмкости к этой ноде не применяются: производительность торрент-ноды определяют RAM, NVMe-кэш и пиры (панель выше).</p>
       <!-- ── Worker ── -->
       <section class="nd-section">
         <h2 class="nd-section-title">Worker</h2>
