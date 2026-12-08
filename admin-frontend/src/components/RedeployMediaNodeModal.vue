@@ -9,6 +9,7 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import axios from 'axios'
 import { addToast } from '../toast'
+import { versionAtLeast } from '../lib/torrentTuning'
 
 const props = defineProps<{
   node: {
@@ -42,6 +43,9 @@ const phase = ref<Phase>('form')
 const releases = ref<Array<{ version: string; commit: string; profiles?: string[] }>>([])
 const loadingReleases = ref(true)
 const selectedVersion = ref('')
+// 0.4.9: 1.x (TorrServer) -> 2.0.0+ (built-in libtorrent) on a torrent node.
+const engineSwitch = computed(() => (props.node.profile || 'telegram') === 'torrent'
+  && versionAtLeast(selectedVersion.value, '2.0.0') && !versionAtLeast(props.node.node_version, '2.0.0'))
 const sshPrivateKey = ref('')
 const hostFingerprint = ref('')
 const starting = ref(false)
@@ -168,6 +172,11 @@ defineExpose({ phase, blockers, startRedeploy, pollDeployment, selectedVersion, 
           Обновление на месте: контейнеры ноды перезапускаются из выбранного релиза.
           Нода не удаляется и не добавляется заново, тома (кэш и настройки TorrServer, TLS)
           и ключ подписи сохраняются, подготовленные тайтлы продолжают работать.
+        </p>
+        <p v-if="engineSwitch" class="rd-text" data-test="redeploy-libtorrent-switch">
+          Переход на kinomap-node {{ selectedVersion }}: TorrServer заменяется встроенным движком libtorrent с NVMe-кэшем.
+          Контейнер, образ и тома TorrServer удаляются, его кэш не переносится — новый кэш наполняется при просмотрах.
+          После деплоя на странице ноды появятся ресурсы и подсказки Min / Mid / Max; нода стартует в безопасном режиме Min.
         </p>
         <dl class="rd-facts">
           <dt>SSH</dt><dd data-test="redeploy-ssh">{{ sshTarget }}</dd>
