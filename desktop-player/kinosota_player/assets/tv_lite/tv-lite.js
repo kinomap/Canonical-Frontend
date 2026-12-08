@@ -153,7 +153,10 @@
     /* The node intro route: https://<node>/intro/<default|custom>/<file>?token=<intro-view JWT>. */
     var NODE_INTRO_URL = /^https:\/\/([A-Za-z0-9.-]+)(?::\d{1,5})?\/intro\/(?:default|custom)\/[0-9A-Za-z]{1,64}(?:\.mp4|\.webm|\.jpg|-still\.jpg|-poster\.jpg)\?token=[A-Za-z0-9._-]{1,4096}$/;
     /* /tv/lite (Samsung Orsay and other legacy TVs) decodes at most 1920x1080: the only client that sends a
-       frame ceiling (4K Smart TVs on /tv never do). A fitting file is preferred, a bigger one never refused. */
+       frame ceiling (4K Smart TVs on /tv never do). A fitting file is preferred, a bigger one never refused.
+       0.4.6: the same ceiling goes on every Telegram-catalogue list (home, movies, genres, search, series,
+       Кинотека source=catalog), so titles without a <= 1920x1080 Telegram source are not offered at all.
+       The PC bridge enforces it as well (the TV shares the PC player's User-Agent). Torrent lists stay as is. */
     var LITE_MAX_WIDTH = 1920;
     var LITE_MAX_HEIGHT = 1080;
     var LITE_FRAME_QUERY = 'max_width=' + LITE_MAX_WIDTH + '&max_height=' + LITE_MAX_HEIGHT;
@@ -544,14 +547,14 @@
 
     var api = {
         spotlight: function () { return request('GET', '/torrents/catalog?kind=movie&page=1&collection=spotlight'); },
-        home: function () { return request('GET', '/movies/home'); },
-        movies: function (page, filters) { return request('GET', '/movies?page=' + (page || 1) + '&page_size=24' + filterQuery('movies', filters)); },
-        series: function (page, filters) { return request('GET', '/series?sort=' + filterSort('series', filters) + (page ? '&page=' + page : '') + '&page_size=' + SHELF_LIMIT + filterQuery('series', filters)); },
+        home: function () { return request('GET', '/movies/home?' + LITE_FRAME_QUERY); },
+        movies: function (page, filters) { return request('GET', '/movies?page=' + (page || 1) + '&page_size=24' + filterQuery('movies', filters) + '&' + LITE_FRAME_QUERY); },
+        series: function (page, filters) { return request('GET', '/series?sort=' + filterSort('series', filters) + (page ? '&page=' + page : '') + '&page_size=' + SHELF_LIMIT + filterQuery('series', filters) + '&' + LITE_FRAME_QUERY); },
         torrents: function (page, filters) { return request('GET', '/torrents/catalog?kind=movie&page=' + (page || 1) + filterQuery('torrents', filters)); },
         torrentsTv: function (page, filters) { return request('GET', '/torrents/catalog?kind=tv&page=' + (page || 1) + filterQuery('torrents', filters)); },
         /* 0.4.0 Кинотека (GET /account/library: items + counts {movie, tv}; size <= 48) */
         library: function (kind, sort, source) {
-            return request('GET', '/account/library?page=1&size=48' + (kind && kind !== 'all' ? '&kind=' + kind : '') + (sort && sort !== 'added' ? '&sort=' + sort : '') + (source === 'catalog' ? '&source=catalog' : ''));
+            return request('GET', '/account/library?page=1&size=48' + (kind && kind !== 'all' ? '&kind=' + kind : '') + (sort && sort !== 'added' ? '&sort=' + sort : '') + (source === 'catalog' ? '&source=catalog&' + LITE_FRAME_QUERY : ''));
         },
         /* 0.4.0 automatic preparation on «Смотреть» (as useTorrentWatch: library → discover → prepare) */
         torrentDiscover: function (kind, id) { return request('POST', '/torrents/sources/' + kind + '/' + encodeURIComponent(id) + '/discover', {}); },
@@ -569,11 +572,12 @@
         torrentsGenre: function (kind, genreId, page) { return request('GET', '/torrents/catalog?kind=' + (kind === 'tv' ? 'tv' : 'movie') + '&page=' + (page || 1) + '&genre=' + encodeURIComponent(genreId)); },
         torrentGenreList: function (kind) { return request('GET', '/torrents/genres?kind=' + (kind === 'tv' ? 'tv' : 'movie')); },
         genres: function () { return request('GET', '/genres'); },
-        genreContent: function (slug, page) { return request('GET', '/movies?genre=' + encodeURIComponent(slug) + '&page=' + (page || 1)); },
-        search: function (q) { return request('GET', '/search?q=' + encodeURIComponent(q) + '&page=1&page_size=30'); },
+        genreContent: function (slug, page) { return request('GET', '/movies?genre=' + encodeURIComponent(slug) + '&page=' + (page || 1) + '&' + LITE_FRAME_QUERY); },
+        search: function (q) { return request('GET', '/search?q=' + encodeURIComponent(q) + '&page=1&page_size=30&' + LITE_FRAME_QUERY); },
         /* ?tv=1: the backend describes the source TV playback picks (<= 1920x1080 when one exists). */
         movieDetail: function (id) { return request('GET', '/movies/' + encodeURIComponent(id) + '?tv=1&' + LITE_FRAME_QUERY); },
-        seriesDetail: function (id) { return request('GET', '/series/' + encodeURIComponent(id)); },
+        /* Capped view: only episodes with a <= 1920x1080 Telegram source are listed. */
+        seriesDetail: function (id) { return request('GET', '/series/' + encodeURIComponent(id) + '?' + LITE_FRAME_QUERY); },
         torrentDetail: function (kind, id) { return request('GET', '/torrents/detail/' + kind + '/' + encodeURIComponent(id)); },
         torrentSources: function (kind, id) { return request('GET', '/torrents/sources/' + kind + '/' + encodeURIComponent(id)); },
         startPlayback: function (movieId) { return request('POST', '/playback/start', { movie_id: movieId, tv: true, max_width: LITE_MAX_WIDTH, max_height: LITE_MAX_HEIGHT }); },

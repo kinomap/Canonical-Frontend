@@ -332,19 +332,60 @@ def test_tv_flag_and_full_hd_ceiling_are_forced_on_playback_requests(rig, path):
     assert json.loads(up.requests[-1].content) == {'tv': True, 'max_width': 1920, 'max_height': 1080}
 
 
-def test_movies_home_and_lists_never_get_the_frame_query_but_details_do(rig):
+def test_catalogue_lists_get_the_frame_ceiling_and_details_also_the_tv_flag(rig):
     bridge, up = rig('tok')
     up.routes.append((lambda r: True, httpx.Response(200, json={'ok': True})))
     bridge.start()
     k = bridge.key
     call(bridge, 'GET', '/tv/%s/api/v1/movies/home' % k)
-    assert up.requests[-1].url.query == b''
+    assert dict(up.requests[-1].url.params) == {'max_width': '1920', 'max_height': '1080'}
     call(bridge, 'GET', '/tv/%s/api/v1/movies/home?x=1' % k)
-    assert dict(up.requests[-1].url.params) == {'x': '1'}
+    assert dict(up.requests[-1].url.params) == {'x': '1', 'max_width': '1920', 'max_height': '1080'}
     call(bridge, 'GET', '/tv/%s/api/v1/movies/homes' % k)  # only the exact /movies/home is a shelf, not a title id
     assert dict(up.requests[-1].url.params) == {'tv': '1', 'max_width': '1920', 'max_height': '1080'}
     call(bridge, 'GET', '/tv/%s/api/v1/movies/3f2a' % k)
     assert dict(up.requests[-1].url.params) == {'tv': '1', 'max_width': '1920', 'max_height': '1080'}
+
+
+CEILING = [('max_width', '1920'), ('max_height', '1080')]
+
+
+@pytest.mark.parametrize('path, kept', [
+    ('movies?page=2&genre=a&genre=b', [('page', '2'), ('genre', 'a'), ('genre', 'b')]),
+    ('movies/home', []),
+    ('genres/uzhasy?page=3', [('page', '3')]),
+    ('search?q=%D0%9C%D0%BE%D0%BD%D1%81%D1%82%D1%80&page=1', [('q', 'Монстр'), ('page', '1')]),
+    ('series?sort=new&page=2', [('sort', 'new'), ('page', '2')]),
+    ('series/home', []),
+    ('series/search?q=ab', [('q', 'ab')]),
+    ('series/7d1c', []),
+    ('account/library?page=1&size=48&source=catalog', [('page', '1'), ('size', '48'), ('source', 'catalog')]),
+])
+def test_046_telegram_catalogue_lists_always_carry_the_full_hd_ceiling(rig, path, kept):
+    """The TV shares the PC player's User-Agent: only this explicit ceiling makes the server drop titles above 1080p."""
+    bridge, up = rig('tok')
+    up.routes.append((lambda r: True, httpx.Response(200, json={'ok': True})))
+    bridge.start()
+    k = bridge.key
+    sep = '&' if '?' in path else '?'
+    for suffix, ceiling in [('', CEILING),
+                            (sep + 'max_width=3840&max_height=2160', CEILING),           # never above Full HD
+                            (sep + 'max_width=1280&max_height=720', [('max_width', '1280'), ('max_height', '720')]),
+                            (sep + 'max_width=abc&max_height=-1&max_width=99', CEILING)]:
+        assert call(bridge, 'GET', '/tv/%s/api/v1/%s%s' % (k, path, suffix))[0] == 200
+        assert up.requests[-1].url.params.multi_items() == kept + ceiling
+        assert up.requests[-1].headers['user-agent'] == bridge._http.headers['user-agent']
+
+
+@pytest.mark.parametrize('path', ['torrents/catalog?kind=movie&page=1', 'account/library/membership?keys=a',
+                                  'series/7d1c/comments', 'genres', 'movies/m1/audio', 'cinema/intro'])
+def test_046_torrent_and_non_list_paths_get_no_frame_ceiling(rig, path):
+    bridge, up = rig('tok')
+    up.routes.append((lambda r: True, httpx.Response(200, json={'ok': True})))
+    bridge.start()
+    call(bridge, 'GET', '/tv/%s/api/v1/%s' % (bridge.key, path))
+    params = dict(up.requests[-1].url.params)
+    assert 'max_width' not in params and 'max_height' not in params
 
 
 def test_movie_detail_gets_tv_and_frame_query(rig):
@@ -355,7 +396,8 @@ def test_movie_detail_gets_tv_and_frame_query(rig):
     query = dict(up.requests[-1].url.params)
     assert query == {'lang': 'ru', 'tv': '1', 'max_width': '1920', 'max_height': '1080'}
     call(bridge, 'GET', '/tv/%s/api/v1/movies?page=2' % bridge.key)
-    assert dict(up.requests[-1].url.params) == {'page': '2'}  # only the detail call is touched
+    # 0.4.6: lists carry the frame ceiling too, but never the tv flag of the detail call.
+    assert dict(up.requests[-1].url.params) == {'page': '2', 'max_width': '1920', 'max_height': '1080'}
 
 
 @pytest.mark.parametrize('path', ['auth/login', 'auth/logout', 'desktop/pairing/start', 'desktop/pairing/exchange', 'billing/qr', 'admin/users', 'desktop/playback/start',
@@ -2349,7 +2391,7 @@ def test_copy_tv_log_button_puts_a_clean_timeline_on_the_clipboard_and_in_the_lo
         w.tv.diag_button.click()
     text = QApplication.clipboard().text()
     lines = text.splitlines()
-    assert lines[0].startswith('KINOSOTA Player 0.4.5') and 'intro_open' in lines[1] and lines[2].split()[0] == '1480'
+    assert lines[0].startswith('KINOSOTA Player 0.4.6') and 'intro_open' in lines[1] and lines[2].split()[0] == '1480'
     assert 'veil_fade' in lines[3] and lines[3].split()[0] == '6600' and 'ms=650' in lines[3]
     assert 'SECRET' not in text and 'tg-node' not in text and 'abc' not in text
     assert '3' in w.tv.message.text() and 'SECRET' not in caplog.text and 'intro_ev7_frame' in caplog.text
@@ -2934,8 +2976,8 @@ def test_pre_roll_ends_at_duration_minus_quarter_second_and_pre_eos_is_scheduled
 def test_version_is_040_and_the_tv_lite_cache_busters_move():
     from kinosota_player import __version__
     html = (ASSETS / 'index.html').read_text(encoding='utf-8')
-    assert __version__ == '0.4.5'
-    assert 'tv-lite.js?v=40' in html and 'tv-lite.css?v=40' in html and 'v=16' not in html
+    assert __version__ == '0.4.6'
+    assert 'tv-lite.js?v=41' in html and 'tv-lite.css?v=41' in html and 'v=40' not in html and 'v=16' not in html
 
 
 def test_diag_timeline_is_split_per_play_and_pc_events_land_on_the_tv_clock():
@@ -3368,7 +3410,9 @@ def test_catalogue_kinoteka_is_proxied_with_exact_method_path_query_and_the_pc_t
         assert results[-1][0] == 200, path
     sent = {(r.method, r.url.path): r for r in up.requests}
     listing = sent[('GET', '/api/v1/account/library')]
-    assert dict(listing.url.params) == {'source': 'catalog', 'page': '1', 'size': '24', 'kind': 'series'}
+    # 0.4.6: the Telegram-catalogue Kinoteka also carries the Full HD frame ceiling.
+    assert dict(listing.url.params) == {'source': 'catalog', 'page': '1', 'size': '24', 'kind': 'series',
+                                        'max_width': '1920', 'max_height': '1080'}
     assert sent[('GET', '/api/v1/account/library/membership')].url.params['source'] == 'catalog'
     assert ('PUT', '/api/v1/account/library/catalog/movie/' + CATALOG_ID) in sent
     assert ('DELETE', '/api/v1/account/library/catalog/series/' + CATALOG_ID) in sent

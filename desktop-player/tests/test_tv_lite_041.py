@@ -295,7 +295,8 @@ def test_api_urls_of_the_two_kinotekas():
     js = _read('tv-lite.js')
     assert "'/account/library/' + (source === 'catalog' ? 'catalog/' : '') + kind + '/' + encodeURIComponent(id)" in js
     assert "'/account/library/membership?' + (source === 'catalog' ? 'source=catalog&' : '') + 'keys='" in js
-    assert "(source === 'catalog' ? '&source=catalog' : '')" in js
+    # 0.4.6: the Telegram-catalogue Kinoteka also carries the Full HD frame ceiling; the torrent one does not.
+    assert "(source === 'catalog' ? '&source=catalog&' + LITE_FRAME_QUERY : '')" in js
     assert "'/torrents/catalog?kind=' + (kind === 'tv' ? 'tv' : 'movie') + '&page=1&q=' + encodeURIComponent(String(q || '').slice(0, 120))" in js
 
 
