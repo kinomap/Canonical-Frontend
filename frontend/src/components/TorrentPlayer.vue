@@ -228,6 +228,11 @@ async function startPlayback(force = false) {
       void router?.push('/profile?tab=billing')
       return
     }
+    if (e instanceof ApiError && e.status === 409 && e.detail?.code === 'CONCURRENT_STREAM_LIMIT') {
+      // Other devices of the account already use every stream: say so instead of a generic failure.
+      streamError.value = e.detail.message || 'Превышен лимит одновременных просмотров на аккаунте. Остановите просмотр на другом устройстве.'
+      return
+    }
     streamError.value = 'Не удалось получить ссылку для воспроизведения. Повторите попытку.'
   } finally {
     if (id === launchId) streamLoading.value = false

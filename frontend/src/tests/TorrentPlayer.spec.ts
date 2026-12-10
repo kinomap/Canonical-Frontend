@@ -59,6 +59,17 @@ describe('actual torrent player viewport',()=>{
   expect(w.find('[role="alert"]').text()).toContain('Не удалось получить ссылку')
   expect(w.find('video.torrent-video').exists()).toBe(false);w.unmount()
  })
+ it('names the account stream limit instead of a generic failure (409 CONCURRENT_STREAM_LIMIT)',async()=>{
+  const {ApiError}=await import('@/api/client')
+  const message='Превышен лимит одновременных просмотров на аккаунте. Остановите просмотр на другом устройстве.'
+  api.playbackTicket.mockRejectedValue(new ApiError(409,message,{code:'CONCURRENT_STREAM_LIMIT',message}))
+  const w=mount(Player,{...options,props:{access:true,accessError:false,kind:'tv',tmdbId:115004,torrentStatus:'playable'}})
+  await w.find('.browser-play').trigger('click');await flushPromises()
+  const alert=w.find('[role="alert"]').text()
+  expect(alert).toContain('Превышен лимит одновременных просмотров')
+  expect(alert).not.toContain('Не удалось получить ссылку')
+  expect(w.find('video.torrent-video').exists()).toBe(false);w.unmount()
+ })
 })
 
 describe('browser codec incompatibility notice in the player window',()=>{
