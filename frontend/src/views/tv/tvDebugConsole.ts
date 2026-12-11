@@ -2,8 +2,11 @@
  * On-screen diagnostics console for the /tv portal (the ES5 twin lives in desktop-player/kinosota_player/assets/tv_lite/tv-lite.js).
  * TVs give no way to read console output, so the overlay mirrors console.*, window.onerror and the
  * player factory steps. It opens with ?debug=1, the Info key (457) or 3x Red (403) / 3x Blue (406)
- * within 1.5 s, and by itself when playback fails fatally on a TV.
+ * within 1.5 s, and by itself when playback fails fatally on a TV. Below the live lines it shows the persistent
+ * player breadcrumbs (tvCrashLog, 054) that survive a Media Station X / WebView restart.
  */
+
+import { formatTvCrumbs } from './tvCrashLog'
 
 type Level = 'log' | 'info' | 'warn' | 'error'
 
@@ -11,6 +14,7 @@ interface DebugLine { level: Level; text: string }
 
 const KEEP = 200
 const SHOW = 30
+const CRUMBS_SHOWN = 14
 const COLOR_WINDOW_MS = 1500
 const INFO_KEY = 457
 const RED_KEY = 403
@@ -68,6 +72,20 @@ function render(): void {
     if (line.level === 'error') row.style.color = '#ff8a80'
     else if (line.level === 'warn') row.style.color = '#ffd180'
     target.appendChild(row)
+  }
+  // 054: the persistent breadcrumbs survive an MSX / WebView restart — the last ones show how the previous run ended.
+  const crumbs = opened ? formatTvCrumbs(CRUMBS_SHOWN) : []
+  if (crumbs.length) {
+    const title = document.createElement('div')
+    title.style.color = '#80d8ff'
+    title.textContent = '— журнал плеера (сохраняется между перезапусками) —'
+    target.appendChild(title)
+    for (const text of crumbs) {
+      const row = document.createElement('div')
+      row.style.color = '#b3e5fc'
+      row.textContent = text
+      target.appendChild(row)
+    }
   }
   target.style.display = opened ? 'block' : 'none'
 }

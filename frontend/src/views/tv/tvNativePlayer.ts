@@ -15,6 +15,8 @@ export const TIZEN_DISPLAY_GRID = { width: 1920, height: 1080 } as const
 export const DECODER_RELEASE_MS = 150
 /** Stage hand-over (intro -> pre-roll -> film): the outgoing picture fades to black over this long, the next clip opens under it. */
 export const VEIL_MS = 500
+/** Longest wait for an AVPlay seekTo() callback before the next queued seek may go (firmware without callbacks). */
+export const AVPLAY_SEEK_CONFIRM_MS = 4000
 
 /** Remote keys the /tv portal handles itself on Tizen (registerKeyBatch, registerKey on Tizen 2.x–3.x). */
 export const TIZEN_MEDIA_KEYS = ['MediaPlay', 'MediaPause', 'MediaPlayPause', 'MediaStop', 'MediaFastForward', 'MediaRewind', 'Return', 'Exit'] as const
@@ -40,7 +42,8 @@ export interface NativePlayerCallbacks {
   onTimeUpdate: (currentSec: number, durationSec: number) => void
   onTracksChanged: (audioTracks: NativeTrackOption[], subtitleTracks: NativeTrackOption[]) => void
   onEnded: () => void
-  onError: () => void
+  /** detail: AVPlay error name / MediaError code — for the persistent crash breadcrumbs (054). */
+  onError: (detail?: string) => void
   /** Optional: the picture was started / paused (by the remote or by the engine itself). */
   onPlay?: () => void
   onPause?: () => void
@@ -111,6 +114,10 @@ export interface PlayerAdapter {
   getCurrentTime: () => number
   getDuration: () => number
   isPaused: () => boolean
+  /** 054: the engine itself can switch between ≥ 2 audio tracks (AVPlay, or <video>.audioTracks). */
+  canSwitchAudio?: () => boolean
+  /** 054: seconds buffered ahead of the playhead (-1 unknown) — breadcrumbs / stall diagnostics. */
+  bufferedAhead?: () => number
 }
 
 export function normalizeTvMediaUrl(url: string): string {
@@ -234,6 +241,9 @@ export function createTizenAvplayController(
   let prepared = false
   let activeAudioIndex = 0
   let activeSubIndex = 0
+  let seekInFlight = false
+  let queuedSeekMs: number | null = null
+  let seekGuard: ReturnType<typeof setTimeout> | undefined
 
   function refreshActiveIndices() {
     try {
@@ -302,10 +312,9 @@ export function createTizenAvplayController(
     },
     seekTo(seconds: number) {
       if (destroyed || !prepared) return
-      try {
-        avplay.seekTo(Math.max(0, Math.round(seconds * 1000)))
-        callbacks.onTimeUpdate(safeTimeSec(), safeDurationSec())
-      } catch { /* ignored */ }
+      const ms = Math.max(0, Math.round(seconds * 1000))
+      if (seekInFlight) { queuedSeekMs = ms; return }
+      issueSeek(ms)
     },
     getCurrentTime: safeTimeSec,
     getDuration: safeDurationSec,
@@ -345,9 +354,37 @@ export function createTizenAvplayController(
       if (destroyed) return
       destroyed = true
       prepared = false
+      clearTimeout(seekGuard)
+      queuedSeekMs = null
       try { avplay.stop() } catch { /* ignored */ }
       try { avplay.close() } catch { /* ignored */ }
     },
+  }
+
+  // AVPlay seekTo() is asynchronous and many firmwares refuse a second seek while one is running (InvalidStateError,
+  // TZ § 2.2): one seek in flight, the newest target waits and replaces any older waiting one. The position is
+  // reported once the engine confirms the seek (success or error callback); a firmware that never calls back is
+  // released by AVPLAY_SEEK_CONFIRM_MS so a later seek is never stuck behind it.
+  function issueSeek(ms: number) {
+    seekInFlight = true
+    let settled = false
+    const settle = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(seekGuard)
+      seekInFlight = false
+      if (destroyed) return
+      const next = queuedSeekMs
+      queuedSeekMs = null
+      if (next !== null && next !== ms) { issueSeek(next); return }
+      callbacks.onTimeUpdate(safeTimeSec(), safeDurationSec())
+    }
+    seekGuard = setTimeout(settle, AVPLAY_SEEK_CONFIRM_MS)
+    try {
+      avplay.seekTo(ms, settle, settle)
+    } catch {
+      settle()
+    }
   }
 
   try {
@@ -372,8 +409,8 @@ export function createTizenAvplayController(
         try { avplay.stop() } catch { /* ignored */ }
         callbacks.onEnded()
       },
-      onerror() {
-        if (!destroyed) callbacks.onError()
+      onerror(eventType?: unknown) {
+        if (!destroyed) callbacks.onError(typeof eventType === 'string' ? eventType : 'AVPLAY_ERROR')
       },
     })
     avplay.prepareAsync(() => {
@@ -386,10 +423,10 @@ export function createTizenAvplayController(
         avplay.play()
         callbacks.onPlaying()
       } catch {
-        callbacks.onError()
+        callbacks.onError('PLAY_THROW')
       }
-    }, () => {
-      if (!destroyed) callbacks.onError()
+    }, (error?: unknown) => {
+      if (!destroyed) callbacks.onError(`PREPARE:${(error as { name?: string } | undefined)?.name ?? 'failed'}`)
     })
     return controller
   } catch {
@@ -428,6 +465,8 @@ export function createTizenAvplayAdapter(callbacks: NativePlayerCallbacks): Play
     getCurrentTime: () => current?.getCurrentTime() ?? 0,
     getDuration: () => current?.getDuration() ?? 0,
     isPaused: () => current?.isPaused() ?? true,
+    canSwitchAudio: () => (current?.getAudioTracks().length ?? 0) >= 2,
+    bufferedAhead: () => -1,
   }
 }
 
@@ -488,7 +527,7 @@ export function createHtml5TvAdapter(
       ['durationchange', () => callbacks.onTimeUpdate(time(), duration())],
       ['loadedmetadata', () => { const found = tracks(); callbacks.onTracksChanged(found.audio, found.text) }],
       ['ended', () => callbacks.onEnded()],
-      ['error', () => { if (opened && video.getAttribute('src')) callbacks.onError() }],
+      ['error', () => { if (opened && video.getAttribute('src')) callbacks.onError(`MEDIA_ERR_${video.error?.code ?? 0}`) }],
     ]
     hooks.forEach(([name, fn]) => video.addEventListener(name, fn))
     return () => hooks.forEach(([name, fn]) => video.removeEventListener(name, fn))
@@ -571,5 +610,19 @@ export function createHtml5TvAdapter(
     getCurrentTime: time,
     getDuration: duration,
     isPaused: () => element?.paused ?? true,
+    canSwitchAudio: () => ((element as unknown as { audioTracks?: { length: number } } | null)?.audioTracks?.length ?? 0) >= 2,
+    bufferedAhead: () => {
+      const video = element
+      if (!video) return -1
+      try {
+        const now = video.currentTime
+        for (let i = 0; i < video.buffered.length; i++) {
+          if (video.buffered.start(i) <= now + 0.5 && video.buffered.end(i) >= now) return Math.max(0, video.buffered.end(i) - now)
+        }
+        return 0
+      } catch {
+        return -1
+      }
+    },
   }
 }
