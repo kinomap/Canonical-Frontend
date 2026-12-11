@@ -8,6 +8,7 @@ import App from './App.vue'
 import router, { getPendingNavigation } from './router'
 import { handleChunkLoadError } from './router/chunkReload'
 import { installTvDebugConsole } from './views/tv/tvDebugConsole'
+import { installScrollbarGutterVar } from './lib/scrollbarGutter'
 import './style.css'
 import './styles/pageFrame.css'
 import './styles/showcase.css'
@@ -23,6 +24,9 @@ window.addEventListener('vite:preloadError', (event) => {
     event.preventDefault()
   }
 })
+
+// Rail posters size from 100vw minus a classic scrollbar, exactly like the catalog grids (showcase.css).
+installScrollbarGutterVar()
 
 // /tv portal: on-screen diagnostics console (?debug=1, Info, 3x Red/Blue, auto-open on fatal playback errors).
 if (window.location.pathname === '/tv' || window.location.pathname.startsWith('/tv/')) installTvDebugConsole()

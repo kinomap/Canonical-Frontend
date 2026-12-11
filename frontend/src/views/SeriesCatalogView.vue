@@ -240,8 +240,10 @@ onMounted(() => {
 
 .catalog-title-bar {
   display: flex;
+  flex-wrap: wrap; /* 320 px: title + "Доступно сериалов: N" do not fit one line */
   justify-content: space-between;
   align-items: flex-end;
+  gap: 4px 16px;
   margin-bottom: 20px;
 }
 
