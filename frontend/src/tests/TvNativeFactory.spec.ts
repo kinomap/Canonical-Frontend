@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  AVPLAY_SEEK_CONFIRM_MS,
   TIZEN_DISPLAY_GRID,
   createTizenAvplayAdapter,
   normalizeTvMediaUrl,
@@ -110,6 +111,63 @@ describe('TV player factory helpers', () => {
     expect(adapter!.getTracks()).toEqual({ audio: [], text: [{ index: -1, label: 'Выкл', active: true }] })
     adapter!.stop()
     expect(calls).toContain('close')
+  })
+
+  it('AVPlay seeks one at a time: the newest target waits for the engine callback, the position comes after it', () => {
+    vi.useFakeTimers()
+    try {
+      const seeks: Array<{ ms: number, ok: () => void, fail: () => void }> = []
+      let engineMs = 0
+      ;(window as Win).webapis = {
+        avplay: {
+          open: () => {}, close: () => {}, stop: () => {}, play: () => {}, pause: () => {},
+          seekTo: (ms: number, ok: () => void, fail: () => void) => { seeks.push({ ms, ok, fail }) },
+          getState: () => 'PLAYING',
+          getCurrentTime: () => engineMs,
+          getDuration: () => 7_200_000,
+          setDisplayRect: () => {}, setDisplayMethod: () => {}, setListener: () => {},
+          prepareAsync: (ok: () => void) => ok(),
+          getTotalTrackInfo: () => [],
+          setSelectTrack: () => {},
+        },
+      }
+      const times: number[] = []
+      const adapter = createTizenAvplayAdapter({
+        onCanPlay: () => {}, onPlaying: () => {}, onWaiting: () => {}, onTimeUpdate: (t: number) => { times.push(t) },
+        onTracksChanged: () => {}, onEnded: () => {}, onError: () => {},
+      })!
+      adapter.open('https://torrent-node-1.scenrix.com/stream/film?token=f1')
+      times.length = 0
+
+      adapter.seek(600)
+      adapter.seek(700)
+      adapter.seek(1800)
+      expect(seeks.map(s => s.ms)).toEqual([600_000]) // never a second seekTo while one runs
+      expect(times).toEqual([]) // getCurrentTime() still answers the old second: nothing reported yet
+
+      engineMs = 600_000
+      seeks[0]!.ok()
+      expect(seeks.map(s => s.ms)).toEqual([600_000, 1_800_000]) // 700 was superseded by 1800
+      expect(times).toEqual([])
+      engineMs = 1_800_000
+      seeks[1]!.fail() // a refused seek also releases the queue and reports where the engine really is
+      expect(times).toEqual([1800])
+
+      // A firmware that never calls back does not block the next seek forever.
+      adapter.seek(30)
+      adapter.seek(40)
+      expect(seeks.length).toBe(3)
+      vi.advanceTimersByTime(AVPLAY_SEEK_CONFIRM_MS + 1)
+      expect(seeks.map(s => s.ms).slice(-1)).toEqual([40_000])
+      seeks[2]!.ok() // a late callback of the released seek changes nothing
+      expect(seeks.length).toBe(4)
+
+      adapter.stop()
+      seeks[3]!.ok() // after stop: no callbacks into a torn-down view
+      expect(times).toEqual([1800])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

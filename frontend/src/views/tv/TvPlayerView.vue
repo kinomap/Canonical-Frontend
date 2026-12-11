@@ -45,9 +45,19 @@ import {
 import { AD_PREPARE_WAIT_MS, AD_WATCHDOG_MS, adPlanPath, createTvAdPlan, type TvAd, type TvAdPlan, type TvAdSurface, type TvAdTarget } from './tvAds'
 import type { Cue } from '@/utils/adTimeline'
 import { installTvDebugConsole, tvDebugFatal, tvDebugLog } from './tvDebugConsole'
+import { endTvSession, formatUncleanSession, installTvCrashHandlers, startTvSession, tvCrumb, tvSessionAlive } from './tvCrashLog'
+import { StreamRecovery, isEarlyEnd, type RecoveryAttempt } from './tvRecovery'
+import { SeekHold, formatHudClock, fractionAt, timeAtFraction } from './tvSeekBar'
+import {
+  audioMetaFromCatalog, audioMetaFromTorrent, audioParamOf, buildAudioOptions, supportsNodeAudio, switchableSources, withAudioParam,
+  type AudioAction, type AudioMeta,
+} from './tvAudioChoice'
+import { keepTvScreenAwake, refreshTvScreenAwake } from './tvScreenAwake'
+import type { TorrentSource } from '@/api/torrents'
+import type { NativeTrackOption } from './tvNativePlayer'
 
 interface TvEpisode { key: string; label: string; season: number; episode: number; episodeId?: string }
-interface TrackOption { label: string; active: boolean }
+interface TrackOption { label: string; active: boolean; hint?: string; action?: AudioAction }
 type PanelTab = 'audio' | 'subtitles' | 'episodes'
 type Mode = 'playback' | 'panel' | 'info'
 /** What the adapter plays right now. */
@@ -471,8 +481,105 @@ async function openFilm() {
   buffering.value = true
   paused.value = false // the film is on its way: the spinner, never the pause glyph
   const opened = await openClip(url)
-  if (!opened && !released) onMediaError()
+  if (!opened && !released) onMediaError('OPEN_FAILED')
 }
+
+// ── Reopen at a position (054): dub switch, another release, auto-recovery ─────────────────────────────
+const recoveryNote = ref('')
+const seekHold = new SeekHold()
+
+/** The film again from `url` at `position`: the timeline stays on the position the whole time. */
+async function reopenFilm(url: string, position: number, reason: string): Promise<boolean> {
+  if (released || !url) return false
+  const id = loadId
+  tvCrumb('reopen', { reason, pos: position, host: hostOf(url), a: audioParamOf(url) })
+  filmOpened = false
+  if (released || id !== loadId) return false
+  streamUrl.value = url
+  resumeAt = Math.max(0, position)
+  recovery.notePosition(resumeAt)
+  seekHold.hold(resumeAt)
+  currentTime.value = resumeAt
+  status.value = 'ready'
+  errorText.value = ''
+  stage = 'film'
+  phase.value = 'content'
+  await openFilm()
+  return !released && id === loadId
+}
+
+/** A fresh stream URL for the same title / episode / release (new ticket or session): an expired token is renewed. */
+async function freshStreamUrl(): Promise<string> {
+  const current = target.value
+  if (!current) throw new Error('NO_TARGET')
+  const keepAudio = audioParamOf(streamUrl.value)
+  let url: string
+  if (current.src === 'torrent') {
+    const episode = currentTorrentEpisode()
+    const choice = { ...(episode ?? {}), ...(activeSourceId.value ? { source_id: activeSourceId.value } : {}) }
+    const ticket = await torrentPlaybackApi.playbackTicket(current.kind, Number(current.id), choice)
+    if (ticket.source_id) activeSourceId.value = ticket.source_id
+    url = ticket.stream_url
+  } else if (current.kind === 'movie') {
+    endLease()
+    const res = await apiClient.startPlayback(current.id)
+    if (!res.media_url) throw new Error('NO_MEDIA_URL')
+    beginLease(res.session_id, res.heartbeat_interval_seconds)
+    url = res.media_url
+  } else {
+    const episodeId = currentEpisode.value?.episodeId ?? current.episodeId
+    if (!episodeId) throw new ApiError(409, 'NO_EPISODES')
+    const res = await apiClient.startSeriesPlayback(episodeId)
+    if (!res.media_url) throw new Error('NO_MEDIA_URL')
+    url = res.media_url
+  }
+  return keepAudio > 1 ? withAudioParam(url, keepAudio) : url
+}
+
+/** Another torrent release (voice-over) of the same title / episode, from the same second. */
+async function switchSource(sourceId: string, position: number) {
+  const current = target.value
+  if (!current || current.src !== 'torrent') return
+  const id = loadId
+  recoveryNote.value = 'Переключаем озвучку…'
+  tvCrumb('audio_source', { pos: position })
+  try {
+    const episode = currentTorrentEpisode()
+    const ticket = await torrentPlaybackApi.playbackTicket(current.kind, Number(current.id), { ...(episode ?? {}), source_id: sourceId })
+    if (id !== loadId || released) return
+    activeSourceId.value = ticket.source_id || sourceId
+    const source = torrentSources.value.find(item => item.source_id === activeSourceId.value)
+    audioMeta.value = audioMetaFromTorrent(source?.audio_tracks)
+    engineAudio = []
+    audioPreselected = true
+    await reopenFilm(ticket.stream_url, position, 'source')
+  } catch (error) {
+    tvCrumb('audio_source_failed', { msg: error instanceof Error ? error.message : String(error) })
+    tvDebugLog('error', `source switch failed: ${failText(error)}`)
+    recoveryNote.value = 'Эта озвучка сейчас недоступна'
+    setTimeout(() => { if (recoveryNote.value === 'Эта озвучка сейчас недоступна') recoveryNote.value = '' }, 4000)
+    return
+  }
+  recoveryNote.value = ''
+}
+
+async function runRecovery(attempt: RecoveryAttempt): Promise<boolean> {
+  if (released || stage !== 'film') return true
+  tvCrumb('recovery', { n: attempt.attempt, why: attempt.reason, pos: attempt.position, fresh: attempt.refresh, engine: activeEngine.value })
+  tvDebugLog('warn', `recovery #${attempt.attempt} (${attempt.reason}) at ${Math.round(attempt.position)} s${attempt.refresh ? ' · fresh URL' : ''}`)
+  recoveryNote.value = 'Восстанавливаем поток…'
+  try {
+    const url = attempt.refresh ? await freshStreamUrl() : streamUrl.value
+    const ok = await reopenFilm(url, attempt.position, `recovery:${attempt.reason}`)
+    return ok
+  } catch (error) {
+    tvCrumb('recovery_failed', { n: attempt.attempt, msg: error instanceof Error ? error.message : String(error) })
+    return false
+  }
+}
+
+const recovery = new StreamRecovery(runRecovery)
+recovery.onGiveUp = () => showPlaybackError('GAVE_UP')
 
 // ── Bottom sheet (audio / subtitles / episodes), its own D-pad model ─────────
 const tabs = computed<{ id: PanelTab; label: string }[]>(() => [
@@ -526,53 +633,161 @@ function onPanelSelect(selected: TvSelectTarget) {
 }
 
 // ── Media tracks (the adapter knows its engine: AVPlay streams or <video> tracks) ────────
+// ── Audio / dub (054): engine tracks, the Media Node's `a=N`, other torrent releases ─────────────────
+// AVPlay (and a <video> with audioTracks) switches by itself; a TV browser without audioTracks gets the same file
+// with the chosen track first from the Media Node; a torrent title can also move to another release (voice-over).
+// Every switch keeps the second the viewer was at. Media bytes: Client → Media Node only.
+const audioMeta = ref<AudioMeta[]>([])
+const torrentSources = ref<TorrentSource[]>([])
+const activeSourceId = ref<string | null>(null)
+let engineAudio: NativeTrackOption[] = []
+
+/** A real AudioTrackList on a fresh <video> (TV Chromium without the experimental flag has none). */
+function html5HasAudioTracksApi(): boolean {
+  try {
+    const list = (document.createElement('video') as unknown as { audioTracks?: { length?: unknown } }).audioTracks
+    return !!list && typeof list.length === 'number'
+  } catch {
+    return false
+  }
+}
+
+function nodeAudioCapable(): boolean {
+  if (useNativeAvplay.value || activeEngine.value === 'Tizen AVPlay') return false
+  if (adapter?.canSwitchAudio?.()) return false
+  return supportsNodeAudio(streamUrl.value)
+}
+
+function currentTorrentEpisode(): { season: number; episode: number } | null {
+  const current = target.value
+  if (!current || current.src !== 'torrent' || current.kind !== 'tv') return null
+  const season = currentEpisode.value?.season ?? current.season
+  const episode = currentEpisode.value?.episode ?? current.episode
+  return season != null && episode != null ? { season, episode } : null
+}
+
+function rebuildAudioOptions() {
+  audioOptions.value = buildAudioOptions({
+    engineTracks: engineAudio,
+    engineCanSwitch: adapter?.canSwitchAudio?.() ?? false,
+    meta: audioMeta.value,
+    nodeCapable: nodeAudioCapable(),
+    nodeOrdinal: audioParamOf(streamUrl.value),
+    sources: switchableSources(torrentSources.value, currentTorrentEpisode()),
+    activeSourceId: activeSourceId.value,
+  })
+}
+
 function readTracks() {
   if (!adapter || stage !== 'film') return
   const found = adapter.getTracks()
-  audioOptions.value = found.audio.map(({ label, active }) => ({ label, active }))
+  engineAudio = found.audio
   subtitleOptions.value = found.text.map(({ label, active }) => ({ label, active }))
-  applyPreferredAudio(found.audio)
+  rebuildAudioOptions()
+  applyPreferredAudio()
 }
 
 // The soundtrack picked on the title card (audio_track / audio_lang in the query) is applied ONCE, the first
 // time the film reports its tracks; after that (or after a manual switch) the viewer's choice is never overridden.
 let audioPreselected = false
 
-function preferredAudioIndex(tracks: { index: number; label: string }[]): number {
+/** 1-based position of the title card's soundtrack among the file's audio tracks, or -1. */
+function preferredAudioOrdinal(labels: string[]): number {
   const current = target.value
   if (!current) return -1
-  if (current.audioTrack !== undefined && current.src === 'torrent') {
-    const byIndex = tracks.find(track => track.index === current.audioTrack)
-    if (byIndex) return byIndex.index
+  // torrent: ContainerAudioTrack.index (1-based); Telegram catalogue: track_index (0-based).
+  if (current.audioTrack !== undefined && current.audioTrack !== null) {
+    const ordinal = current.src === 'torrent' ? current.audioTrack : current.audioTrack + 1
+    if (ordinal >= 1) return ordinal
   }
-  if (current.audioLang) {
+  if (current.audioLang && labels.length) {
     const code = current.audioLang.toLowerCase()
     const names: Record<string, string[]> = { ru: ['ru', 'rus', 'рус'], uk: ['uk', 'ukr', 'ua', 'укр'], en: ['en', 'eng', 'англ'] }
     const words = names[code] ?? [code]
-    const byLang = tracks.find(track => words.some(word => new RegExp(`(^|[^a-zа-я])${word}`, 'i').test(track.label)))
-    if (byLang) return byLang.index
-  }
-  // Telegram catalogue (0.4.2): the file's own track number, used when the language did not name the track.
-  if (current.src === 'catalog' && current.audioTrack !== undefined) {
-    const byPosition = tracks.find(track => track.index === current.audioTrack) ?? tracks[current.audioTrack]
-    if (byPosition) return byPosition.index
+    const position = labels.findIndex(label => words.some(word => new RegExp(`(^|[^a-zа-я])${word}`, 'i').test(label)))
+    if (position >= 0) return position + 1
   }
   return -1
 }
 
-function applyPreferredAudio(tracks: { index: number; label: string; active: boolean }[]) {
-  if (audioPreselected || stage !== 'film' || !tracks.length) return
+function applyPreferredAudio() {
+  if (audioPreselected || stage !== 'film' || !engineAudio.length) return
   audioPreselected = true
-  const wanted = preferredAudioIndex(tracks)
-  if (wanted < 0 || tracks.find(track => track.index === wanted)?.active) return
-  adapter?.setAudio(wanted)
+  // Without an engine switch the choice was already put into the URL (`a=N`, initialAudioUrl); with `a=N` the
+  // chosen track is the file's first one already, so the engine must not switch again.
+  if (audioParamOf(streamUrl.value) > 1) return
+  if (!adapter?.canSwitchAudio?.()) {
+    // audioTracks exists but lists < 2 tracks (common for MKV on TV browsers): the node switches instead, once, now.
+    const ordinal = preferredAudioOrdinal(audioMeta.value.map(meta => meta.label))
+    if (ordinal >= 2 && nodeAudioCapable() && audioMeta.value.length >= ordinal) {
+      tvCrumb('audio_node', { a: ordinal, preselected: true })
+      void reopenFilm(withAudioParam(streamUrl.value, ordinal), playbackPosition(), 'audio')
+    }
+    return
+  }
+  const position = preferredAudioOrdinal(engineAudio.map((track, i) => audioMeta.value[i]?.label ?? track.label)) - 1
+  if (position < 0 || position >= engineAudio.length || engineAudio[position].active) return
+  adapter.setAudio(position)
+  tvCrumb('audio_engine', { pos: position, preselected: true })
   readTracks()
 }
 
-function selectAudio(index: number) {
+/** A browser without audioTracks starts the film with the chosen soundtrack straight away (no reopen). */
+function initialAudioUrl(url: string): string {
+  if (useNativeAvplay.value || html5HasAudioTracksApi() || !supportsNodeAudio(url)) return url
+  const ordinal = preferredAudioOrdinal([])
+  return ordinal >= 2 ? withAudioParam(url, ordinal) : url
+}
+
+/** Container track names (torrent release / catalogue file) and the other releases of the title. */
+async function loadAudioMeta(id: number) {
+  const current = target.value
+  if (!current) return
+  try {
+    if (current.src === 'torrent') {
+      const view = await torrentPlaybackApi.sources(current.kind, Number(current.id))
+      if (id !== loadId) return
+      torrentSources.value = view?.sources ?? []
+      const active = torrentSources.value.find(source => source.source_id === activeSourceId.value)
+        ?? torrentSources.value.find(source => source.source_id === view?.selected_source_id)
+      if (!activeSourceId.value && active?.source_id) activeSourceId.value = active.source_id
+      audioMeta.value = audioMetaFromTorrent(active?.audio_tracks)
+    } else if (current.kind === 'movie') {
+      const tracks = await apiClient.getAudioTracks(current.id)
+      if (id !== loadId) return
+      audioMeta.value = audioMetaFromCatalog(tracks)
+    }
+  } catch (error) {
+    tvCrumb('audio_meta_failed', { msg: error instanceof Error ? error.message : String(error) })
+  }
+  rebuildAudioOptions()
+}
+
+function playbackPosition(): number {
+  if (seekHold.active) return seekHold.value ?? currentTime.value
+  const engine = adapter?.getCurrentTime() ?? 0
+  return engine > 0 ? engine : currentTime.value
+}
+
+async function selectAudio(index: number) {
+  const option = audioOptions.value[index]
+  const action = option?.action
+  if (!option || option.active || !action || action.kind === 'none') return
   audioPreselected = true
-  adapter?.setAudio(index)
-  readTracks()
+  if (action.kind === 'engine') {
+    adapter?.setAudio(action.listIndex)
+    tvCrumb('audio_engine', { pos: action.listIndex })
+    readTracks()
+    return
+  }
+  const position = playbackPosition()
+  closePanel()
+  if (action.kind === 'node') {
+    tvCrumb('audio_node', { a: action.ordinal, pos: position })
+    await reopenFilm(withAudioParam(streamUrl.value, action.ordinal), position, 'audio')
+    return
+  }
+  await switchSource(action.sourceId, position)
 }
 
 // ── Series progress (localStorage): the episode that starts becomes «continue here», a finished one turns grey ──
@@ -693,11 +908,155 @@ function seekBy(dir: 1 | -1) {
   seekCommitTimer = setTimeout(commitSeek, SEEK_COMMIT_MS)
 }
 
-function commitSeek() {
-  if (seekPending && adapter) {
-    adapter.seek(seekTarget.value)
-    currentTime.value = seekTarget.value
+/**
+ * One committed seek — remote (D-pad series), timeline click / drag, HUD buttons. The timeline holds the target
+ * until the engine reports it (SeekHold), so it never jumps back to the old second while the stream rebuffers.
+ */
+function seekTo(seconds: number, via: string) {
+  if (!adapter || stage !== 'film' || adBusy.value) return
+  const total = mediaDuration()
+  const max = Number.isFinite(total) && total > 0 ? Math.max(0, total - 1) : Math.max(0, seconds)
+  const to = Math.max(0, Math.min(max, seconds))
+  adapter.seek(to)
+  seekHold.hold(to)
+  recovery.notePosition(to)
+  currentTime.value = to
+  tvCrumb('seek', { to, via })
+}
+
+// ── Pointer HUD (054): LG Magic Remote / mouse / touch over the same D-pad player ───────────────────────────────
+// The timeline seeks on click and on drag with a time preview; the HUD buttons are pointer-only (no D-pad focus
+// stop), so the remote keeps working exactly as before.
+const timelineEl = ref<HTMLElement | null>(null)
+const scrubbing = ref(false)
+const hoverFraction = ref<number | null>(null)
+let pointerDown = false
+
+const shownProgress = computed(() => {
+  if (scrubbing.value && hoverFraction.value !== null) return hoverFraction.value * 100
+  return progress.value
+})
+const targetPercent = computed(() => {
+  if (!duration.value) return 0
+  if (scrubbing.value && hoverFraction.value !== null) return hoverFraction.value * 100
+  return Math.min(100, (seekTarget.value / duration.value) * 100)
+})
+const hoverClock = computed(() => (hoverFraction.value === null ? '' : formatHudClock(timeAtFraction(hoverFraction.value, duration.value))))
+
+function pointerFraction(event: { clientX: number }): number {
+  const el = timelineEl.value
+  return el ? fractionAt(event.clientX, el.getBoundingClientRect()) : 0
+}
+
+function touchPoint(event: TouchEvent): { clientX: number } | null {
+  const touch = event.changedTouches?.[0] ?? event.touches?.[0]
+  return touch ? { clientX: touch.clientX } : null
+}
+
+function timelineStart(point: { clientX: number }, event: Event) {
+  if (adBusy.value || stage !== 'film' || !duration.value || status.value !== 'ready') return
+  event.preventDefault()
+  pointerDown = true
+  scrubbing.value = true
+  hoverFraction.value = pointerFraction(point)
+  controlsVisible.value = true
+  clearTimeout(hideTimer)
+}
+
+function timelineMove(point: { clientX: number }) {
+  if (!duration.value) return
+  hoverFraction.value = pointerFraction(point)
+  if (pointerDown) { controlsVisible.value = true; clearTimeout(hideTimer) }
+}
+
+function timelineEnd(point: { clientX: number } | null) {
+  if (!pointerDown) return
+  pointerDown = false
+  timelineReleasedAt = Date.now()
+  scrubbing.value = false
+  const fraction = point ? pointerFraction(point) : hoverFraction.value ?? 0
+  hoverFraction.value = null
+  seekTo(timeAtFraction(fraction, duration.value), 'pointer')
+  showControls()
+}
+
+function timelineCancel() {
+  pointerDown = false
+  scrubbing.value = false
+  hoverFraction.value = null
+}
+
+const hasPointerEvents = typeof window !== 'undefined' && 'PointerEvent' in window
+const timelineHandlers = hasPointerEvents
+  ? {
+      pointerdown: (event: PointerEvent) => {
+        timelineStart(event, event)
+        try { (event.currentTarget as Element | null)?.setPointerCapture?.(event.pointerId) } catch { /* old WebView */ }
+      },
+      pointermove: (event: PointerEvent) => timelineMove(event),
+      pointerup: (event: PointerEvent) => timelineEnd(event),
+      pointercancel: () => timelineCancel(),
+      pointerleave: () => { if (!pointerDown) hoverFraction.value = null },
+    }
+  : {
+      mousedown: (event: MouseEvent) => timelineStart(event, event),
+      mousemove: (event: MouseEvent) => timelineMove(event),
+      mouseup: (event: MouseEvent) => timelineEnd(event),
+      mouseleave: () => { if (pointerDown) timelineCancel(); else hoverFraction.value = null },
+      touchstart: (event: TouchEvent) => { const point = touchPoint(event); if (point) timelineStart(point, event) },
+      touchmove: (event: TouchEvent) => { const point = touchPoint(event); if (point) timelineMove(point) },
+      touchend: (event: TouchEvent) => timelineEnd(touchPoint(event)),
+      touchcancel: () => timelineCancel(),
+    }
+
+/** Magic Remote / mouse moving over the picture shows the HUD like a key press does. */
+function onPointerActivity() {
+  if (phase.value !== 'content' || mode.value !== 'playback') return
+  if (!controlsVisible.value) pointerWokeAt = Date.now()
+  showControls()
+}
+
+/** Elements with their own pointer handling: a click on them is never a click "on the picture". */
+const SURFACE_OWN_TARGETS = '.tv-hud, .tv-timeline, .tv-player-top, .tv-panel, .tv-player-error, .tv-ad-hud, button, a, [role="slider"]'
+/** A click this soon after the pointer woke the HUD (a touch tap: touchstart then click) only shows the controls. */
+const SURFACE_WAKE_GRACE_MS = 400
+let pointerWokeAt = 0
+let timelineReleasedAt = 0
+
+/**
+ * Magic Remote / mouse / touch click on the picture itself (TZ § 2.2), outside the HUD, the timeline and the panel:
+ * hidden controls come back first; with the controls on screen the click is OK (play / pause). The D-pad never
+ * produces this event, and a drag released off the timeline (the click lands on the root) is not a click.
+ */
+function onSurfaceClick(event: MouseEvent) {
+  if (phase.value !== 'content' || mode.value !== 'playback' || status.value !== 'ready' || adBusy.value) return
+  const target = event.target as Element | null
+  if (target && typeof target.closest === 'function' && target.closest(SURFACE_OWN_TARGETS)) return
+  const now = Date.now()
+  if (pointerDown || now - timelineReleasedAt < SURFACE_WAKE_GRACE_MS) return
+  if (!controlsVisible.value || now - pointerWokeAt < SURFACE_WAKE_GRACE_MS) {
+    showControls()
+    return
   }
+  togglePlay()
+  showControls()
+}
+
+function hudSkip(seconds: number) {
+  if (status.value !== 'ready') return
+  seekTo(playbackPosition() + seconds, 'hud')
+  showControls()
+}
+
+function hudPanel(tab: PanelTab) {
+  if (status.value !== 'ready' || adBusy.value) return
+  openPanel()
+  const index = tabs.value.findIndex(item => item.id === tab)
+  if (index >= 0) { panelTab.value = index; void nextTick(() => panelNav.focusRow('options', 0)) }
+}
+
+function commitSeek() {
+  if (seekPending && adapter) seekTo(seekTarget.value, 'remote')
   seekPending = false
   seekSeries.dir = 0
   clearTimeout(seekPlaqueTimer)
@@ -764,8 +1123,20 @@ function onKeydown(event: KeyboardEvent) {
 }
 
 // ── Engine events (the adapter reports them, the current stage decides what they mean) ──────────
-function onPlay() { paused.value = false; showControls() }
-function onPause() { paused.value = true; showControls(); void saveHistory(false, true) }
+function onPlay() {
+  paused.value = false
+  recoveryNote.value = ''
+  recovery.setExpectPlaying(true)
+  keepTvScreenAwake(true)
+  showControls()
+}
+function onPause() {
+  paused.value = true
+  recovery.setExpectPlaying(false)
+  keepTvScreenAwake(false)
+  showControls()
+  void saveHistory(false, true)
+}
 
 function onEnded() {
   recordEpisodeWatched()
@@ -775,11 +1146,26 @@ function onEnded() {
   void startPostRolls()
 }
 
-function onMediaError() {
-  if (!streamUrl.value) return
-  tvDebugFatal(`playback error · engine ${activeEngine.value} · ${hostOf(streamUrl.value)}`)
+function showPlaybackError(detail: string) {
+  recoveryNote.value = ''
+  keepTvScreenAwake(false)
+  recovery.setExpectPlaying(false)
+  tvCrumb('error_screen', { detail, pos: recovery.position, engine: activeEngine.value })
+  tvDebugFatal(`playback error · engine ${activeEngine.value} · ${hostOf(streamUrl.value)} · ${detail}`)
   status.value = 'error'
   errorText.value = 'Видео не удалось воспроизвести на этом устройстве. Нажмите OK, чтобы повторить.'
+}
+
+/** An engine error on the film: reopen at the last good second first (054); the error screen only when that fails. */
+function onMediaError(detail = 'ERROR') {
+  if (!streamUrl.value) return
+  tvCrumb('media_error', { detail, pos: recovery.position, buf: adapter?.bufferedAhead?.() ?? -1, engine: activeEngine.value })
+  if (stage === 'film' && filmOpened && recovery.trigger('error')) {
+    buffering.value = true
+    recoveryNote.value = 'Восстанавливаем поток…'
+    return
+  }
+  showPlaybackError(detail)
 }
 
 const engineCallbacks: NativePlayerCallbacks = {
@@ -791,6 +1177,7 @@ const engineCallbacks: NativePlayerCallbacks = {
     if (resumeAt > 0) {
       adapter?.seek(resumeAt)
       currentTime.value = resumeAt
+      seekHold.hold(resumeAt)
       resumeAt = 0
     }
     readTracks()
@@ -818,7 +1205,10 @@ const engineCallbacks: NativePlayerCallbacks = {
       return
     }
     if (stage === 'film') {
-      if (!seekPending) currentTime.value = cur
+      // A committed seek holds the timeline on its target until the engine is there (no jump back while rebuffering).
+      const shown = seekHold.display(cur)
+      if (!seekPending) currentTime.value = shown
+      if (!seekHold.active) recovery.noteProgress(cur)
       if (dur > 0) duration.value = dur
       if (dur > 120 && cur / dur >= 0.9) recordEpisodeWatched()
       void runMidRoll()
@@ -830,18 +1220,27 @@ const engineCallbacks: NativePlayerCallbacks = {
   },
   onTracksChanged(audioTracks, subtitleTracks) {
     if (stage !== 'film') return
-    audioOptions.value = audioTracks.map(({ label, active }) => ({ label, active }))
+    engineAudio = audioTracks
     subtitleOptions.value = subtitleTracks.map(({ label, active }) => ({ label, active }))
-    applyPreferredAudio(audioTracks)
+    rebuildAudioOptions()
+    applyPreferredAudio()
   },
   onEnded() {
     if (stage === 'intro') onIntroClipDone()
-    else if (stage === 'film') onEnded()
+    else if (stage === 'film') {
+      // A cut progressive stream «ends» long before the film does: reopen at that second instead of the credits.
+      const position = recovery.position
+      if (isEarlyEnd(position, duration.value)) {
+        tvCrumb('ended_early', { pos: position, dur: duration.value })
+        if (recovery.trigger('ended_early')) { buffering.value = true; recoveryNote.value = 'Восстанавливаем поток…'; return }
+      }
+      onEnded()
+    }
     else finishAd('completion')
   },
-  onError() {
+  onError(detail) {
     if (stage === 'intro') { onIntroClipDone(); return }
-    if (stage === 'film') { tvDebugLog('error', `${activeEngine.value} error`); onMediaError(); return }
+    if (stage === 'film') { tvDebugLog('error', `${activeEngine.value} error ${detail ?? ''}`); onMediaError(detail); return }
     finishAd('error')
   },
   onPlay() { if (stage === 'film') onPlay() },
@@ -885,6 +1284,10 @@ function release() {
   clearTimeout(seekCommitTimer)
   clearTimeout(seekPlaqueTimer)
   adPlan?.cancel()
+  recovery.dispose()
+  clearInterval(watchdogTimer)
+  keepTvScreenAwake(false)
+  endTvSession('exit')
   adapter?.stop()
   adapter = null
   document.documentElement.classList.remove('tv-native-plane')
@@ -961,6 +1364,12 @@ async function loadStream() {
   const current = target.value
   if (!current) return
   const id = ++loadId
+  // A new title / episode / manual retry: fresh recovery budget, no held seek, the title card's soundtrack again.
+  recovery.reset(0)
+  seekHold.clear()
+  recoveryNote.value = ''
+  engineAudio = []
+  audioPreselected = false
   endLease()
   if (stage === 'film') { void closeClip(); filmOpened = false }  // a retry / another episode: the film restarts
   status.value = 'loading'
@@ -989,6 +1398,7 @@ async function loadStream() {
       })
       if (id !== loadId) return
       url = ticket.stream_url
+      activeSourceId.value = ticket.source_id || current.sourceId || null
       if (!title.value) title.value = ticket.title
     } else if (current.kind === 'movie') {
       const res = await apiClient.startPlayback(current.id)
@@ -1004,7 +1414,8 @@ async function loadStream() {
       if (!res.media_url) throw new Error('NO_MEDIA_URL')
       url = res.media_url
     }
-    streamUrl.value = url
+    streamUrl.value = initialAudioUrl(url)
+    void loadAudioMeta(id)
     status.value = 'ready'
     showControls()
     if (phase.value === 'intro') void probeFilm(url)
@@ -1101,12 +1512,18 @@ async function start() {
 }
 
 function onPageHide() {
+  tvCrumb('pagehide', { pos: recovery.position, stage })
+  endTvSession('pagehide')
   void saveHistory(false, true)
   endLease()
 }
 
 // Tizen suspend / Smart Hub: a hidden app gives the hardware decoder back and reopens at the same position.
 function onVisibilityChange() {
+  tvCrumb(document.hidden ? 'hidden' : 'visible', { pos: recovery.position, paused: paused.value })
+  // Hidden: no timeupdate is not a stall. Visible: the wake lock the browser dropped is taken again.
+  recovery.setExpectPlaying(!document.hidden && !paused.value && stage === 'film')
+  if (!document.hidden) refreshTvScreenAwake()
   if (document.hidden) {
     if (!adapter || phase.value !== 'content' || !useNativeAvplay.value) return
     suspendedAt = mediaCurrentTime()
@@ -1125,9 +1542,44 @@ function onVisibilityChange() {
   }
 }
 
+// ── Persistent breadcrumbs + stall watchdog (054) ─────────────────────────────────────────────────────────
+const WATCHDOG_MS = 5_000
+const ALIVE_EVERY = 3 // × WATCHDOG_MS = a heartbeat every 15 s
+let watchdogTimer: ReturnType<typeof setInterval> | undefined
+let watchdogTicks = 0
+
+function heapMb(): number | null {
+  const memory = (performance as unknown as { memory?: { usedJSHeapSize?: number } }).memory
+  return memory?.usedJSHeapSize ? Math.round(memory.usedJSHeapSize / 1048576) : null
+}
+
+function watchdogTick() {
+  if (released) return
+  if (stage === 'film' && !document.hidden && recovery.check()) {
+    tvCrumb('stall', { pos: recovery.position, buf: adapter?.bufferedAhead?.() ?? -1, engine: activeEngine.value })
+    recoveryNote.value = 'Восстанавливаем поток…'
+  }
+  if (++watchdogTicks % ALIVE_EVERY === 0) {
+    tvSessionAlive({
+      pos: Math.round(recovery.position),
+      dur: Math.round(duration.value),
+      stage,
+      paused: paused.value,
+      buf: adapter?.bufferedAhead?.() ?? -1,
+      engine: activeEngine.value,
+      heap: heapMb(),
+      a: audioParamOf(streamUrl.value),
+    })
+  }
+}
+
 onMounted(() => {
   document.documentElement.classList.add('tv-mode')
   installTvDebugConsole()
+  installTvCrashHandlers()
+  const unclean = startTvSession({ src: target.value?.src ?? '-', kind: target.value?.kind ?? '-', engine: useNativeAvplay.value ? 'avplay' : 'html5' })
+  if (unclean) for (const line of formatUncleanSession(unclean)) tvDebugLog('warn', line)
+  watchdogTimer = setInterval(watchdogTick, WATCHDOG_MS)
   registerTizenMediaKeys()
   void loadTizenWebApis()
   window.addEventListener('keydown', onKeydown)
@@ -1153,6 +1605,9 @@ defineExpose({ handle, phase, startFilm })
     class="tv-player"
     :class="{ 'controls-hidden': !controlsVisible && mode === 'playback' && ((phase === 'content' && !paused) || phase === 'intro' || phase === 'ads'), 'tv-native-plane': useNativeAvplay }"
     data-testid="tv-player"
+    @mousemove="onPointerActivity"
+    @touchstart.passive="onPointerActivity"
+    @click="onSurfaceClick"
   >
     <div class="tv-veil" :class="{ on: veilOn }" aria-hidden="true" data-testid="tv-veil" />
     <object
@@ -1168,7 +1623,7 @@ defineExpose({ handle, phase, startFilm })
       ref="video"
       class="tv-video"
       playsinline
-      preload="auto"
+      preload="metadata"
       data-testid="tv-video"
     />
 
@@ -1220,17 +1675,44 @@ defineExpose({ handle, phase, startFilm })
     </header>
 
     <footer v-show="phase === 'content'" class="tv-player-bottom">
-      <div class="tv-timeline" role="progressbar" :aria-valuenow="Math.round(progress)" aria-valuemin="0" aria-valuemax="100" aria-label="Прогресс просмотра">
-        <span class="tv-timeline-fill" :style="{ width: `${progress}%` }" />
-        <span v-if="seekDelta !== null && duration" class="tv-timeline-target" :style="{ left: `${Math.min(100, (seekTarget / duration) * 100)}%` }" />
+      <div
+        ref="timelineEl"
+        class="tv-timeline"
+        :class="{ 'tv-timeline--hover': hoverFraction !== null, 'tv-timeline--scrub': scrubbing }"
+        role="slider"
+        :aria-valuenow="Math.round(progress)"
+        aria-valuemin="0"
+        aria-valuemax="100"
+        aria-label="Прогресс просмотра"
+        data-testid="tv-timeline"
+        v-on="timelineHandlers"
+      >
+        <span class="tv-timeline-hit" aria-hidden="true" />
+        <span class="tv-timeline-fill" :style="{ width: `${shownProgress}%` }" />
+        <span v-if="(seekDelta !== null || scrubbing) && duration" class="tv-timeline-target" :style="{ left: `${targetPercent}%` }" />
+        <span v-if="hoverFraction !== null && duration" class="tv-timeline-preview" :style="{ left: `${hoverFraction * 100}%` }" data-testid="tv-timeline-preview">{{ hoverClock }}</span>
       </div>
       <div class="tv-time">
         <span data-testid="tv-time-current">{{ formatClock(currentTime) }}</span>
         <span class="tv-engine-badge" data-testid="tv-player-engine">{{ activeEngine }}</span>
         <span>{{ duration ? formatClock(duration) : '--:--' }}</span>
       </div>
-      <p class="tv-hint">OK — {{ paused ? 'смотреть' : 'пауза' }} · ←/→ — перемотка · ↓ — дорожки и субтитры · ↑ — о фильме</p>
+      <div v-if="status === 'ready' && !adBusy" class="tv-hud" data-testid="tv-hud">
+        <button type="button" tabindex="-1" class="tv-hud-btn" data-testid="tv-hud-back" aria-label="Назад" @click="exit">←</button>
+        <button type="button" tabindex="-1" class="tv-hud-btn" data-testid="tv-hud-rew" aria-label="Назад на 10 секунд" @click="hudSkip(-10)">−10</button>
+        <button type="button" tabindex="-1" class="tv-hud-btn tv-hud-btn--main" data-testid="tv-hud-play" :aria-label="paused ? 'Смотреть' : 'Пауза'" @click="togglePlay">{{ paused ? '▶' : '❚❚' }}</button>
+        <button type="button" tabindex="-1" class="tv-hud-btn" data-testid="tv-hud-fwd" aria-label="Вперёд на 30 секунд" @click="hudSkip(30)">+30</button>
+        <button type="button" tabindex="-1" class="tv-hud-btn tv-hud-btn--text" data-testid="tv-hud-audio" @click="hudPanel('audio')">Озвучка</button>
+        <button type="button" tabindex="-1" class="tv-hud-btn tv-hud-btn--text" data-testid="tv-hud-subs" @click="hudPanel('subtitles')">Субтитры</button>
+        <button v-if="isSeries && episodes.length > 1" type="button" tabindex="-1" class="tv-hud-btn tv-hud-btn--text" data-testid="tv-hud-episodes" @click="hudPanel('episodes')">Серии</button>
+      </div>
+      <p class="tv-hint">OK — {{ paused ? 'смотреть' : 'пауза' }} · ←/→ — перемотка · ↓ — озвучка и субтитры · ↑ — о фильме</p>
     </footer>
+
+    <div v-if="recoveryNote" class="tv-recovery" role="status" aria-live="polite" data-testid="tv-recovery">
+      <span class="tv-spinner-ring" aria-hidden="true" />
+      <span>{{ recoveryNote }}</span>
+    </div>
 
     <section v-if="mode === 'info'" class="tv-info" data-testid="tv-info" aria-label="О фильме">
       <h2>{{ title }}</h2>
@@ -1271,6 +1753,7 @@ defineExpose({ handle, phase, startFilm })
           @click="onPanelSelect({ area: 'content', rowId: 'options', index })"
         >
           {{ option.label }}
+          <small v-if="option.hint" class="tv-panel-option-hint">{{ option.hint }}</small>
         </button>
       </div>
     </section>
@@ -1456,6 +1939,87 @@ defineExpose({ handle, phase, startFilm })
   inset: 0 auto 0 0;
   border-radius: inherit;
   background: #f4d45e;
+}
+
+.tv-timeline-hit {
+  /* A finger / Magic Remote target much taller than the 10px bar. */
+  position: absolute;
+  inset: -18px 0;
+}
+
+.tv-timeline--hover,
+.tv-timeline--scrub {
+  height: 14px;
+  cursor: pointer;
+}
+
+.tv-timeline-preview {
+  position: absolute;
+  bottom: 26px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.82);
+  color: #fff;
+  font-size: clamp(16px, 1.1vw, 26px);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.tv-hud {
+  display: flex;
+  gap: 1vw;
+  align-items: center;
+  margin-top: 1.2vh;
+}
+
+.tv-hud-btn {
+  min-width: 3.4vw;
+  min-height: 3.4vw;
+  padding: 0 1vw;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  font: inherit;
+  font-size: clamp(16px, 1.1vw, 26px);
+  cursor: pointer;
+}
+
+.tv-hud-btn:hover,
+.tv-hud-btn:focus-visible {
+  background: #f4d45e;
+  color: #111;
+  outline: none;
+}
+
+.tv-hud-btn--main {
+  min-width: 4.4vw;
+  min-height: 4.4vw;
+}
+
+.tv-panel-option-hint {
+  display: block;
+  margin-top: 0.3vh;
+  font-size: 0.7em;
+  opacity: 0.7;
+}
+
+.tv-recovery {
+  position: absolute;
+  top: 12vh;
+  left: 50%;
+  z-index: 6;
+  display: flex;
+  gap: 1vw;
+  align-items: center;
+  padding: 1.2vh 2vw;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.78);
+  color: #fff;
+  font-size: clamp(18px, 1.3vw, 30px);
+  transform: translateX(-50%);
 }
 
 .tv-timeline-target {

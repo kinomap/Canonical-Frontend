@@ -208,7 +208,8 @@ describe('TvPlayerView.vue', () => {
     afterEach(() => localStorage.clear())
 
     it('audio_track from the card is applied once, when the film reports its tracks; a later manual switch is never overridden', async () => {
-      await mountPlayer({ src: 'torrent', kind: 'movie', id: '550', audio_track: '1', audio_lang: 'en' })
+      // audio_track of a torrent is ContainerAudioTrack.index: 1-based (054 fixed the off-by-one on HTML5 / AVPlay).
+      await mountPlayer({ src: 'torrent', kind: 'movie', id: '550', audio_track: '2', audio_lang: 'en' })
       const tracks = fakeTracks()
       const video = attach(tracks)
       video.dispatchEvent(new Event('loadedmetadata'))
