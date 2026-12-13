@@ -17,7 +17,7 @@
   "admin-frontend/src/views/Garbage.vue": "8435f04bd1f9c8a40398366d664fe9802d272bfd6ef3d0d33e284e3975eae671",
   "admin-frontend/src/views/Metadata.vue": "4dd11e128e86cbffea16922e74ba52f8707f3686d599009add97889da66ae1e3",
   "admin-frontend/src/views/Dashboard.vue": "5e183c34b107c47c2b24aec6d911c15a879e302266bf38804ad2bf032dd76e51",
-  "admin-frontend/src/views/MediaNodes.vue": "de8dcd2caf170e9c21dc5e917ce3edb427779ac42b0c219181b78a763ce8ca5b",
+  "admin-frontend/src/views/MediaNodes.vue": "8b07dc3b3234614bdc928e26e9eb2100322ac6c1679ef30565e827259609890f",
   "admin-frontend/src/views/MediaInfrastructure.vue": "15e37786947dc0e3485b32aca3fc0f3ce8b002513c7b64440f703f7aa9f35ebe",
   "admin-frontend/src/views/AdStudio.vue": "bfbf0e866eed95fc872ca33c6bddbf0b1579e561c945e749d974f37be12f3e34",
   "admin-frontend/src/views/AccountSecurity.vue": "cff964e76821a9df66b7e5e23f15fa5367fca4587e9704434529559582b279d4",

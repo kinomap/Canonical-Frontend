@@ -35,8 +35,9 @@ const templateJs = toCjs(template.code)
 
 const stub = (name) => ({ __esModule: true, default: { name, render: () => null } })
 
-function makeComponent(responses) {
+function makeComponent(responses, seed = {}) {
   const requests = []
+  const toasts = []
   let call = 0
   const axios = {
     get: async (url) => {
@@ -51,14 +52,14 @@ function makeComponent(responses) {
     if (name === 'vue') return vue
     if (name === 'axios') return { __esModule: true, default: axios }
     if (name === 'vue-router') return { useRouter: () => ({ push: () => {} }) }
-    if (name === '../toast') return { addToast: () => {} }
+    if (name === '../toast') return { addToast: (message, type) => toasts.push({ message, type }) }
     if (name === '../lib/mediaNodeView') return libExports
     if (name.endsWith('AddMediaNodeWizard.vue')) return stub('AddMediaNodeWizard')
     if (name.endsWith('RemoveMediaNodeModal.vue')) return stub('RemoveMediaNodeModal')
     if (name.endsWith('RedeployMediaNodeModal.vue')) return stub('RedeployMediaNodeModal')
     return require(name)
   }
-  const storage = new Map()
+  const storage = new Map(Object.entries(seed))
   const sandbox = {
     exports: {},
     require: sandboxRequire,
@@ -76,18 +77,21 @@ function makeComponent(responses) {
   const tpl = { exports: {} }
   vm.runInNewContext(templateJs, { exports: tpl.exports, require: sandboxRequire })
   const base = sandbox.exports.default
-  return { base, render: tpl.exports.render, requests }
+  return { base, render: tpl.exports.render, requests, storage, toasts }
 }
 
 /** Render after `fetches` calls to fetchNodes (onMounted does not run during SSR). */
-async function renderPage(responses, fetches = 1) {
-  const { base, render, requests } = makeComponent(responses)
+async function renderPage(responses, fetches = 1, seed = {}) {
+  const { base, render, requests, storage, toasts } = makeComponent(responses, seed)
   let bindings
   const component = {
     ...base,
     async setup(props, ctx) {
       bindings = base.setup(props, ctx)
-      for (let i = 0; i < fetches; i++) await bindings.fetchNodes()
+      for (let i = 0; i < fetches; i++) {
+        await bindings.fetchNodes()
+        await new Promise((resolve) => setImmediate(resolve)) // settle the async removal-resume check
+      }
       return bindings
     },
     render,
@@ -100,7 +104,7 @@ async function renderPage(responses, fetches = 1) {
   const unexpected = warnings.filter((w) => !benign.test(w))
   assert.deepEqual(unexpected, [], 'unexpected Vue warnings: ' + unexpected.join(' | '))
   const text = html.replace(/<!--[\s\S]*?-->/g, '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')
-  return { html, text, bindings, requests }
+  return { html, text, bindings, requests, storage, toasts }
 }
 
 const count = (html, needle) => html.split(needle).length - 1
@@ -233,4 +237,49 @@ test('global stylesheet no longer carries the Vite starter layout rules', () => 
   assert.ok(read('../src/main.ts').includes('../../design-system/tokens.css'))
   const main = read('../src/main.ts')
   assert.ok(main.indexOf("import './style.css'") < main.indexOf("import App from './App.vue'"))
+})
+
+// ── Pending removal resume (localStorage) ──────────────────────────────────────
+
+const pendingRemoval = (nodeId, operationId = 'op-1') => ({
+  [`node-removal:id-${nodeId}`]: operationId,
+  [`node-removal-target:id-${nodeId}`]: JSON.stringify(node({ node_id: nodeId, status: 'DRAINING' })),
+})
+
+test('a failed removal whose registration is gone is forgotten instead of reopening the modal', async () => {
+  // e.g. the old SSH removal failed, then the node was removed without SSH from another session.
+  const { bindings, requests, storage, toasts } = await renderPage(
+    [[node({ node_id: 'tg-node-1' })], { status: 'DECOMMISSION_FAILED' }, [node({ node_id: 'tg-node-1' })]],
+    2, pendingRemoval('torrent-node-1'),
+  )
+  assert.equal(bindings.removeTarget.value, null)
+  assert.equal(storage.size, 0)
+  assert.deepEqual(requests, ['/api/v1/admin/media/nodes', '/api/v1/admin/media/nodes/op-1/removal', '/api/v1/admin/media/nodes'])
+  assert.equal(toasts.length, 1)
+  assert.match(toasts[0].message, /torrent-node-1: регистрация уже удалена/)
+})
+
+test('a completed or unknown orphan removal is forgotten too', async () => {
+  for (const status of [{ status: 'COMPLETED' }, httpError(404, 'Removal operation not found')]) {
+    const { bindings, storage } = await renderPage([[], status], 1, pendingRemoval('torrent-node-1'))
+    assert.equal(bindings.removeTarget.value, null)
+    assert.equal(storage.size, 0)
+  }
+})
+
+test('a running orphan removal (or an unreadable status) is still resumed', async () => {
+  for (const status of [{ status: 'DECOMMISSIONING' }, httpError(502, 'Bad Gateway')]) {
+    const { bindings, storage } = await renderPage([[], status], 1, pendingRemoval('torrent-node-1'))
+    assert.equal(bindings.removeTarget.value?.node_id, 'torrent-node-1')
+    assert.equal(storage.size, 2)
+  }
+})
+
+test('a removal of a node that is still listed is left to the row actions', async () => {
+  const { bindings, requests, storage } = await renderPage(
+    [[node({ node_id: 'torrent-node-1' })]], 1, pendingRemoval('torrent-node-1'),
+  )
+  assert.equal(bindings.removeTarget.value, null)
+  assert.deepEqual(requests, ['/api/v1/admin/media/nodes'])
+  assert.equal(storage.size, 2)
 })
