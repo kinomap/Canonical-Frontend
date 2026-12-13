@@ -39,17 +39,54 @@ const errorText = (err: any): string => {
   return err?.message || 'Network error'
 }
 
-const resumePendingRemoval = () => {
-  if (removeTarget.value) return
-  for (let i = 0; i < localStorage.length; i++) {
-    const key = localStorage.key(i)
-    if (!key?.startsWith('node-removal-target:')) continue
-    const nodeId = key.slice('node-removal-target:'.length)
-    if (!localStorage.getItem(`node-removal:${nodeId}`) || nodes.value.some(n => n.id === nodeId)) continue
-    try {
-      const saved = JSON.parse(localStorage.getItem(key) || 'null') as MediaNodeRow | null
-      if (saved?.id === nodeId) { removeTarget.value = saved; break }
-    } catch { /* Invalid local state is not a reason to alter the backend operation. */ }
+const forgetRemoval = (nodeId: string) => {
+  localStorage.removeItem(`node-removal:${nodeId}`)
+  localStorage.removeItem(`node-removal-target:${nodeId}`)
+}
+
+// A removal whose registration is gone is resumed only while it still runs. The
+// registry row is deleted as the last step of a successful removal, so a failed
+// or unknown operation was superseded (e.g. the node was removed without SSH from
+// another session) and a finished one has nothing left to show: its local keys
+// are dropped instead of reopening the modal on every refresh.
+const SETTLED_ORPHAN_STATUSES = ['COMPLETED', 'DECOMMISSION_FAILED', 'NOT_FOUND']
+let resumeCheckRunning = false
+
+const resumePendingRemoval = async () => {
+  if (removeTarget.value || resumeCheckRunning) return
+  resumeCheckRunning = true
+  try {
+    const keys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i))
+    for (const key of keys) {
+      if (!key?.startsWith('node-removal-target:')) continue
+      const nodeId = key.slice('node-removal-target:'.length)
+      const operationId = localStorage.getItem(`node-removal:${nodeId}`)
+      if (!operationId || nodes.value.some(n => n.id === nodeId)) continue
+      let saved: MediaNodeRow | null = null
+      try {
+        saved = JSON.parse(localStorage.getItem(key) || 'null') as MediaNodeRow | null
+      } catch { /* Invalid local state is not a reason to alter the backend operation. */ }
+      if (saved?.id !== nodeId) continue
+      let status: string | null = null
+      try {
+        const resp = await axios.get(`/api/v1/admin/media/nodes/${operationId}/removal`, auth())
+        status = typeof resp.data?.status === 'string' ? resp.data.status : null
+      } catch (err: any) {
+        if (err?.response?.status === 404) status = 'NOT_FOUND'
+        // Any other error: unknown state, resume so the modal shows the progress / warning.
+      }
+      if (status && SETTLED_ORPHAN_STATUSES.includes(status)) {
+        forgetRemoval(nodeId)
+        if (status !== 'COMPLETED') {
+          addToast(`${saved.name || saved.node_id}: регистрация уже удалена, устаревшее состояние удаления очищено`, 'info')
+        }
+        continue
+      }
+      if (!removeTarget.value) removeTarget.value = saved
+      break
+    }
+  } finally {
+    resumeCheckRunning = false
   }
 }
 
@@ -60,7 +97,7 @@ const fetchNodes = async () => {
     nodes.value = Array.isArray(resp.data) ? resp.data : []
     loaded.value = true
     loadError.value = null
-    resumePendingRemoval()
+    void resumePendingRemoval()
   } catch (err: any) {
     // Never fall through to the empty state: a failed request is not "no nodes".
     loadError.value = errorText(err)
