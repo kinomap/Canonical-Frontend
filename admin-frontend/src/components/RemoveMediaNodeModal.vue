@@ -22,7 +22,9 @@ const emit = defineEmits<{
 const auth = () => ({ headers: { Authorization: `Bearer ${localStorage.getItem('admin_token')}` } })
 
 // ── State Machine ──
-type Phase = 'precheck' | 'confirm' | 'ssh_key' | 'progress' | 'completed' | 'failed' | 'not_found' | 'status_unavailable'
+// lost_vps: expendable node (1 node = 1 VPS) whose VPS was destroyed or
+// recreated — the Control Plane forgets it without any SSH to the old address.
+type Phase = 'precheck' | 'confirm' | 'ssh_key' | 'lost_vps' | 'progress' | 'completed' | 'failed' | 'not_found' | 'status_unavailable'
 const phase = ref<Phase>('precheck')
 
 // ── Precheck ──
@@ -32,6 +34,13 @@ interface PrecheckResult {
   active_streams: number; active_playback_sessions: number
   assigned_telegram_sessions: number; pending_deployments: number
   warnings: string[]; blockers: string[]
+  profile?: string; enabled?: boolean; classification?: string
+  recommended_mode?: 'standard' | 'control_plane'
+  control_plane_removal_available?: boolean
+  control_plane_removal_blockers?: string[]
+  control_plane_removal_warnings?: string[]
+  requires_live_traffic_ack?: boolean
+  heartbeat_age_seconds?: number | null
 }
 const precheck = ref<PrecheckResult | null>(null)
 const precheckLoading = ref(true)
@@ -43,6 +52,52 @@ const identityRecheck = ref<{ status: string; reason: string; lifecycle_state: s
 // The backend classification, not the provisioned flag, determines SSH access.
 const needsSsh = computed(() => precheck.value?.requires_ssh === true)
 
+// ── VPS lost (control-plane removal, never SSH) ──
+const removalMode = ref<'standard' | 'control_plane'>('standard')
+const vpsLostConfirmed = ref(false)
+const liveTrafficAck = ref(false)
+const confirmNodeId = ref('')
+const disabling = ref(false)
+const lostVpsAvailable = computed(() => precheck.value?.control_plane_removal_available === true)
+const lostVpsRecommended = computed(() => precheck.value?.recommended_mode === 'control_plane')
+const lostVpsBlockers = computed(() => precheck.value?.control_plane_removal_blockers || [])
+const needsLiveAck = computed(() => precheck.value?.requires_live_traffic_ack === true)
+const canForget = computed(() =>
+  lostVpsAvailable.value && vpsLostConfirmed.value &&
+  confirmNodeId.value.trim() === props.node.node_id &&
+  (!needsLiveAck.value || liveTrafficAck.value)
+)
+const silenceText = computed(() => {
+  const age = precheck.value?.heartbeat_age_seconds
+  if (age === null || age === undefined) return 'нода ни разу не присылала heartbeat'
+  if (age < 120) return `последний heartbeat ${Math.round(age)} с назад`
+  if (age < 7200) return `нода молчит ${Math.round(age / 60)} мин`
+  return `нода молчит ${Math.round(age / 3600)} ч`
+})
+
+const openLostVps = async () => {
+  vpsLostConfirmed.value = false
+  liveTrafficAck.value = false
+  confirmNodeId.value = ''
+  if (!precheck.value) await runPrecheck()
+  phase.value = 'lost_vps'
+}
+
+// The live-traffic guard asks to stop routing first; offer it in place.
+const disableNode = async () => {
+  disabling.value = true
+  try {
+    await axios.post(`/api/v1/admin/media/nodes/${props.node.id}/disable`, {}, auth())
+    addToast(`${props.node.name}: excluded from routing`, 'success')
+    await runPrecheck()
+    phase.value = 'lost_vps'
+  } catch (err: any) {
+    addToast(err.response?.data?.detail || 'Failed to disable the node', 'error')
+  } finally {
+    disabling.value = false
+  }
+}
+
 const runPrecheck = async () => {
   precheckLoading.value = true
   precheckError.value = null
@@ -51,7 +106,7 @@ const runPrecheck = async () => {
       `/api/v1/admin/media/nodes/${props.node.id}/remove/precheck`, {}, auth()
     )
     precheck.value = resp.data
-    if (resp.data.safe_to_remove) {
+    if (resp.data.safe_to_remove && phase.value === 'precheck') {
       phase.value = 'confirm'
     }
   } catch (err: any) {
@@ -134,11 +189,25 @@ const stageLabels: Record<string, string> = {
   control_plane_cleanup: '🧹 Control Plane Cleanup',
 }
 
+// A resumed operation does not know its mode: the journal tells it.
+const lostMode = computed(() =>
+  removalMode.value === 'control_plane' ||
+  (stages.value.verify_identity?.message || '').startsWith('VPS_LOST')
+)
+const LOST_VPS_STAGES = ['remove_wireguard', 'remove_dns', 'control_plane_cleanup']
+const stageLabel = (stage: string): string =>
+  lostMode.value && stage === 'remove_wireguard'
+    ? '🔒 Remove WireGuard peer on VPS 1 (wg0)'
+    : stageLabels[stage] || stage
+
 const orderedStages = [
   'connect', 'verify_identity', 'stop_services', 'remove_containers',
   'remove_volumes', 'remove_images', 'remove_wireguard', 'remove_config', 'remove_tls', 'remove_docker',
   'verify_clean', 'remove_dns', 'control_plane_cleanup',
 ]
+// Remote stages of a lost VPS are journaled as skipped (VPS_LOST); show only
+// what the Control Plane actually does.
+const visibleStages = computed(() => lostMode.value ? LOST_VPS_STAGES : orderedStages)
 
 const stageIcon = (stage: string): string => {
   const s = stages.value[stage]
@@ -158,12 +227,19 @@ const stageClass = (stage: string): string => {
   return ''
 }
 
-const startRemoval = async () => {
+const startRemoval = async (mode: 'standard' | 'control_plane' = 'standard') => {
   submitting.value = true
+  removalMode.value = mode
+  const body = mode === 'control_plane'
+    ? {
+        mode, confirm_node_id: confirmNodeId.value.trim(), vps_lost_confirmed: vpsLostConfirmed.value,
+        acknowledge_live_traffic: liveTrafficAck.value,
+      }
+    : { ssh_private_key: sshKey.value || '' }
   try {
     const resp = await axios.post(
       `/api/v1/admin/media/nodes/${props.node.id}/remove`,
-      { ssh_private_key: sshKey.value || '' },
+      body,
       auth()
     )
     operationId.value = resp.data.operation_id
@@ -178,6 +254,13 @@ const startRemoval = async () => {
     startPolling()
   } catch (err: any) {
     const detail = err.response?.data?.detail || 'Failed to start removal'
+    if (mode === 'control_plane') {
+      // Guards are re-evaluated server-side: show why and refresh the facts.
+      addToast(detail, 'error')
+      await runPrecheck()
+      phase.value = 'lost_vps'
+      return
+    }
     // Check if this is an UNCERTAIN error from the backend classification
     if (err.response?.status === 409 && detail.includes('identity could not be verified')) {
       addToast('Remote identity uncertain: ' + detail, 'error')
@@ -255,8 +338,26 @@ const retryRemoval = () => {
   localStorage.removeItem(`node-removal-target:${props.node.id}`)
   operationId.value = null
   precheck.value = null
+  const wasLost = lostMode.value
+  removalMode.value = 'standard'
+  stages.value = {}
   phase.value = 'precheck'
-  runPrecheck()
+  if (wasLost) {
+    // Same operator declaration, same path: re-confirm and retry without SSH.
+    runPrecheck().then(() => openLostVps())
+  } else {
+    runPrecheck()
+  }
+}
+
+const switchToLostVps = () => {
+  localStorage.removeItem(`node-removal:${props.node.id}`)
+  localStorage.removeItem(`node-removal-target:${props.node.id}`)
+  operationId.value = null
+  precheck.value = null
+  stages.value = {}
+  phase.value = 'precheck'
+  runPrecheck().then(() => openLostVps())
 }
 
 const goToConfirm = () => {
@@ -271,6 +372,7 @@ const goToConfirm = () => {
 const handleClose = () => {
   sshKey.value = ''
   recheckKey.value = ''
+  confirmNodeId.value = ''
   stopPolling()
   if (phase.value === 'completed') {
     localStorage.removeItem(`node-removal:${props.node.id}`)
@@ -354,6 +456,14 @@ onUnmounted(() => {
             {{ recheckingIdentity ? 'Checking remote identity…' : 'Re-check remote identity' }}
           </button>
         </div>
+        <div v-if="lostVpsAvailable" class="rm-lost-offer" data-test="lost-vps-offer">
+          <h3 class="rm-section-title">💀 VPS уничтожен или пересоздан?</h3>
+          <p>
+            Расходную ноду можно забыть без SSH на старый адрес ({{ silenceText }}): Control Plane сам снимет
+            WireGuard-peer на wg0, DNS, секрет и все ссылки на ноду.
+          </p>
+          <button class="rm-btn-danger" data-test="open-lost-vps" @click="openLostVps">VPS утерян — удалить без SSH</button>
+        </div>
         <div class="rm-actions">
           <button class="rm-btn-sec" @click="handleClose">Close</button>
           <button class="rm-btn-sec" @click="runPrecheck">Re-check</button>
@@ -394,10 +504,68 @@ onUnmounted(() => {
           <p>Telegram sessions, movies, sources, and user data will NOT be affected.</p>
         </div>
 
+        <div v-if="needsSsh && lostVpsAvailable" class="rm-lost-offer" :class="{ 'rm-lost-recommended': lostVpsRecommended }"
+          data-test="lost-vps-offer">
+          <strong v-if="lostVpsRecommended">💀 Похоже, VPS уже нет: {{ silenceText }}.</strong>
+          <strong v-else>VPS уничтожен или пересоздан с новым IP?</strong>
+          <p>SSH на старый адрес будет только ждать таймаутов. Удалите ноду без SSH — Control Plane очистит всё на своей стороне.</p>
+          <button class="rm-btn-sec" data-test="open-lost-vps" @click="openLostVps">VPS утерян — удалить без SSH</button>
+        </div>
+
         <div class="rm-actions">
           <button class="rm-btn-sec" @click="handleClose">Cancel</button>
           <button class="rm-btn-danger" @click="goToConfirm">
             {{ needsSsh ? 'Proceed to Decommission' : '⚡ Remove (DB-only)' }}
+          </button>
+        </div>
+      </div>
+
+      <!-- ── Phase: VPS lost (control-plane removal, no SSH) ── -->
+      <div v-if="phase === 'lost_vps' && precheck" class="rm-lost" data-test="lost-vps">
+        <h3 class="rm-section-title">💀 Удаление без SSH: VPS утерян</h3>
+        <p class="rm-ssh-info">
+          Старый адрес <strong>{{ node.hostname || '—' }}</strong> не будет затронут ни одним подключением.
+          Control Plane выполнит и проверит:
+        </p>
+        <ul class="rm-lost-list">
+          <li>снимет WireGuard-peer и маршрут ноды с <code>wg0</code> на VPS 1;</li>
+          <li>удалит DNS-записи ноды в Cloudflare и отзовёт её секрет;</li>
+          <li>вернёт Telegram-сессии в свободный пул, закроет playback-сессии ноды, очистит intro-кэш и торрент-верификации;</li>
+          <li>сохранит историю деплоев и аудит.</li>
+        </ul>
+        <p class="rm-muted-note">Если старый VPS всё-таки жив, его содержимое останется на нём — уничтожьте сервер у провайдера.</p>
+
+        <div class="rm-blockers" v-if="lostVpsBlockers.length" data-test="lost-vps-blockers">
+          <h3 class="rm-section-title rm-danger">⛔ Нельзя забыть ноду сейчас</h3>
+          <ul><li v-for="b in lostVpsBlockers" :key="b">{{ b }}</li></ul>
+          <button v-if="precheck.enabled" class="rm-btn-sec" data-test="disable-node" :disabled="disabling" @click="disableNode">
+            {{ disabling ? 'Отключаю…' : 'Отключить ноду (убрать из маршрутизации)' }}
+          </button>
+        </div>
+        <div class="rm-warnings" v-if="precheck.control_plane_removal_warnings?.length">
+          <ul><li v-for="w in precheck.control_plane_removal_warnings" :key="w">{{ w }}</li></ul>
+        </div>
+
+        <template v-if="lostVpsAvailable">
+          <label class="rm-check">
+            <input type="checkbox" v-model="vpsLostConfirmed" data-test="vps-lost-confirm" />
+            Подтверждаю: VPS этой ноды уничтожен или пересоздан, нода больше не нужна.
+          </label>
+          <label v-if="needsLiveAck" class="rm-check rm-danger">
+            <input type="checkbox" v-model="liveTrafficAck" data-test="live-traffic-ack" />
+            Нода ещё выглядит живой — принудительно оборвать её трафик.
+          </label>
+          <label class="rm-confirm-id">
+            Введите <code>{{ node.node_id }}</code> для подтверждения
+            <input v-model="confirmNodeId" class="rm-text-input" data-test="confirm-node-id" autocomplete="off" spellcheck="false" />
+          </label>
+        </template>
+
+        <div class="rm-actions">
+          <button class="rm-btn-sec" @click="phase = precheck.safe_to_remove ? 'confirm' : 'precheck'">Back</button>
+          <button class="rm-btn-danger" data-test="forget-node" :disabled="!canForget || submitting"
+            @click="startRemoval('control_plane')">
+            {{ submitting ? 'Starting…' : '💀 Удалить без SSH' }}
           </button>
         </div>
       </div>
@@ -421,20 +589,24 @@ onUnmounted(() => {
           <button
             class="rm-btn-danger"
             :disabled="!sshKey.trim() || submitting"
-            @click="startRemoval"
+            @click="startRemoval()"
           >
             {{ submitting ? 'Starting...' : '🗑 Remove Node' }}
           </button>
         </div>
+        <p v-if="lostVpsAvailable" class="rm-muted-note">
+          Нет доступа, VPS уже уничтожен или пересоздан?
+          <button class="rm-link" data-test="open-lost-vps" @click="openLostVps">Удалить без SSH</button>
+        </p>
       </div>
 
       <!-- ── Phase: Progress ── -->
       <div v-if="phase === 'progress'" class="rm-progress">
-        <h3 class="rm-section-title">Decommissioning in Progress</h3>
+        <h3 class="rm-section-title">{{ lostMode ? 'Control Plane cleanup (VPS lost, no SSH)' : 'Decommissioning in Progress' }}</h3>
         <p v-if="pollError" class="rm-danger">{{ pollError }}</p>
         <div class="rm-stages">
           <div
-            v-for="stage in orderedStages"
+            v-for="stage in visibleStages"
             :key="stage"
             class="rm-stage"
             :class="stageClass(stage)"
@@ -443,7 +615,7 @@ onUnmounted(() => {
               <span v-if="stageClass(stage) === 'rm-stage-active'" class="rm-spinner-sm"></span>
               <span v-else>{{ stageIcon(stage) }}</span>
             </span>
-            <span class="rm-stage-label">{{ stageLabels[stage] || stage }}</span>
+            <span class="rm-stage-label">{{ stageLabel(stage) }}</span>
             <span class="rm-stage-badge" v-if="stages[stage]?.status === 'skipped'">SKIPPED</span>
             <span class="rm-stage-msg" v-if="stages[stage]?.message && stages[stage]?.status !== 'skipped'">
               {{ stages[stage].message }}
@@ -502,36 +674,42 @@ onUnmounted(() => {
             <li>The SSH host key fingerprint doesn't match the registered node</li>
             <li>The node was partially provisioned without a verifiable identity anchor</li>
           </ul>
-          <p class="rm-uncertain-action">Manual investigation is required before removal.</p>
+          <p class="rm-uncertain-action">
+            Если VPS уничтожен или пересоздан, это ожидаемо: удалите ноду без SSH — Control Plane забудет её
+            и очистит свою сторону, старый адрес не будет затронут.
+          </p>
         </div>
 
         <!-- Normal failure details -->
         <div v-else class="rm-error-detail" v-if="errorStage || errorReason">
-          <p v-if="errorStage"><strong>Failed at:</strong> {{ stageLabels[errorStage] || errorStage }}</p>
+          <p v-if="errorStage"><strong>Failed at:</strong> {{ stageLabel(errorStage) }}</p>
           <p v-if="errorReason"><strong>Reason:</strong> {{ errorReason }}</p>
         </div>
 
         <div class="rm-stages" v-if="!isUncertain">
           <div
-            v-for="stage in orderedStages"
+            v-for="stage in visibleStages"
             :key="stage"
             class="rm-stage"
             :class="stageClass(stage)"
           >
             <span class="rm-stage-icon">{{ stageIcon(stage) }}</span>
-            <span class="rm-stage-label">{{ stageLabels[stage] || stage }}</span>
+            <span class="rm-stage-label">{{ stageLabel(stage) }}</span>
             <span class="rm-stage-badge" v-if="stages[stage]?.status === 'skipped'">SKIPPED</span>
           </div>
         </div>
 
         <p class="rm-fail-info" v-if="!isUncertain">
-          The node is in DECOMMISSION_FAILED state. You can retry the removal
-          or investigate the VPS manually.
+          The node is in DECOMMISSION_FAILED state and nothing was forgotten. You can retry the removal{{
+            lostMode ? ' without SSH' : '' }}.
         </p>
         <div class="rm-actions">
           <button class="rm-btn-sec" @click="handleClose">Close</button>
+          <button v-if="!lostMode" class="rm-btn-sec" data-test="switch-lost-vps" @click="switchToLostVps">
+            VPS утерян — удалить без SSH
+          </button>
           <button v-if="!isUncertain" class="rm-btn-danger" @click="retryRemoval">
-            Retry Removal
+            {{ lostMode ? 'Повторить без SSH' : 'Retry Removal' }}
           </button>
         </div>
       </div>
@@ -685,4 +863,31 @@ onUnmounted(() => {
 .rm-uncertain-box ul { color: var(--ui-link); font-size: 0.82rem; margin: 0.4rem 0; padding-left: 1.2rem; }
 .rm-uncertain-box li { margin-bottom: 0.25rem; }
 .rm-uncertain-action { color: var(--ui-warning) !important; font-weight: 600 !important; margin-top: 0.6rem !important; }
+
+/* VPS lost: control-plane removal without SSH */
+.rm-lost-offer {
+  margin-top: 1rem; padding: .85rem 1rem; border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius); font-size: .82rem; color: var(--ui-link);
+}
+.rm-lost-offer strong { display: block; margin-bottom: .35rem; color: var(--ui-text); }
+.rm-lost-offer p { margin: .2rem 0 .65rem; }
+.rm-lost-recommended { background: var(--ui-warning-bg); border-color: var(--ui-warning-bg); }
+.rm-lost-recommended strong { color: var(--ui-warning); }
+.rm-lost { margin-top: .5rem; font-size: .82rem; color: var(--ui-link); }
+.rm-lost-list { margin: .3rem 0 .7rem; padding-left: 1.2rem; }
+.rm-lost-list li { margin-bottom: .25rem; }
+.rm-muted-note { font-size: .78rem; color: var(--ui-secondary); margin: .6rem 0; }
+.rm-check { display: flex; gap: .5rem; align-items: flex-start; margin: .7rem 0; font-size: .82rem; color: var(--ui-text); cursor: pointer; }
+.rm-check input { margin-top: .15rem; }
+.rm-confirm-id { display: block; margin-top: .8rem; font-size: .82rem; color: var(--ui-text); }
+.rm-text-input {
+  display: block; width: 100%; margin-top: .35rem; padding: .55rem .7rem; border-radius: var(--ui-radius);
+  font-family: var(--ui-font); font-size: 13px; background: var(--ui-surface); color: var(--ui-text);
+  border: 1px solid var(--ui-control);
+}
+.rm-text-input:focus { outline: none; border-color: var(--ui-control); }
+.rm-link {
+  background: none; border: none; padding: 0; color: var(--ui-link); text-decoration: underline;
+  cursor: pointer; font-size: inherit;
+}
 </style>

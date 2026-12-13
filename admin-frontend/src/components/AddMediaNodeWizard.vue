@@ -154,6 +154,7 @@ async function goToStep2() {
 async function startDeploy() {
   if (!canStartDeploy.value || disposed) return
   deploymentError.value = ''
+  rebindOffer.value = null
   if (!identityVerified.value) await verifyIdentity()
   if (disposed || !canDeploy.value || deploying.value) return
   deploying.value = true
@@ -162,6 +163,7 @@ async function startDeploy() {
   try {
     // 1. Create or find node
     let nodeId = ''
+    let nodeSlug = ''
     try {
       const canonicalHost = canonicalizeHost(host.value)
       const createResp = await axios.post('/api/v1/admin/media/nodes', {
@@ -175,6 +177,7 @@ async function startDeploy() {
         // The backend derives the DNS name from the stable node slug + MEDIA_DOMAIN.
       }, auth())
       nodeId = createResp.data.id
+      nodeSlug = createResp.data.node_id || nodeId
 
       // Update SSH info
       await axios.patch(`/api/v1/admin/media/nodes/${nodeId}`, {
@@ -182,12 +185,28 @@ async function startDeploy() {
       }, auth())
     } catch (err: any) {
       if (err.response?.status === 409) {
+        // The 409 is about the node slug the backend derives from the name, so the
+        // owner is matched by slug (whatever its display name), then by profile.
+        const slug = nodeSlugFromName(nodeName.value)
         const nodes = await axios.get('/api/v1/admin/media/nodes', auth())
-        const existing = nodes.data.find((n: any) =>
-          n.name === nodeName.value && n.hostname === canonicalizeHost(host.value) && (n.profile || "telegram") === nodeProfile.value
-        )
+        const sameSlug = nodes.data.find((n: any) => n.node_id === slug)
+        const ownerProfile = sameSlug ? (sameSlug.profile || 'telegram') : ''
+        if (sameSlug && ownerProfile !== nodeProfile.value) {
+          // A rebind never changes the profile: the name belongs to another kind of node.
+          startFailed(`Имя «${nodeName.value}» уже занято нодой ${slug} профиля `
+            + `${ownerProfile === 'torrent' ? 'Торренты' : 'Telegram'} (${sameSlug.hostname || '—'}). `
+            + 'Выберите другое имя.')
+          return
+        }
+        const existing = sameSlug && sameSlug.hostname === canonicalizeHost(host.value) ? sameSlug : null
+        if (!existing && sameSlug) {
+          // VPS replaced with a new IP: offer an explicit rebind instead of a dead end.
+          offerRebind(sameSlug, 'host')
+          return
+        }
         if (existing) {
           nodeId = existing.id
+          nodeSlug = existing.node_id || existing.id
           await axios.patch(`/api/v1/admin/media/nodes/${nodeId}`, {
             cache_l1_max_mb: cacheL1.value,
             cache_l2_max_gb: cacheL2.value,
@@ -202,6 +221,7 @@ async function startDeploy() {
     }
 
     // 2. Start deployment
+    lastNodeRef.value = { id: nodeId, node_id: nodeSlug, hostname: canonicalizeHost(host.value) }
     const selected = releases.value.find((r: any) => r.version === selectedVersion.value)
     const resp = await axios.post(`/api/v1/admin/media/nodes/${nodeId}/deploy`, {
       ssh_private_key: sshPrivateKey.value,
@@ -221,12 +241,75 @@ async function startDeploy() {
     // Start polling
     pollInterval = window.setInterval(() => pollDeployment(nodeId), 3000)
   } catch (err: any) {
-    sshPrivateKey.value = ''
-    deploying.value = false
-    deploymentError.value = typeof err.response?.data?.detail === 'string' ? err.response.data.detail : 'Не удалось начать установку. Проверьте данные и повторите попытку.'
-    addToast(deploymentError.value, 'error')
-    step.value = 3
+    const detail = typeof err.response?.data?.detail === 'string' ? err.response.data.detail : ''
+    if (err.response?.status === 409 && /identity changed/i.test(detail) && lastNodeRef.value) {
+      // Same IP, recreated VPS: the old TOFU pin no longer matches. Offer a rebind.
+      offerRebind(lastNodeRef.value, 'pin')
+      return
+    }
+    startFailed(detail || 'Не удалось начать установку. Проверьте данные и повторите попытку.')
   }
+}
+
+function startFailed(message: string) {
+  sshPrivateKey.value = ''
+  deploying.value = false
+  deploymentError.value = message
+  addToast(message, 'error')
+  step.value = 3
+}
+
+// Mirrors the backend: node_id = name.lower().replace(" ", "-").
+function nodeSlugFromName(name: string): string {
+  return name.toLowerCase().split(' ').join('-')
+}
+
+// ── Replacement VPS (1 node = 1 expendable VPS) ──
+// A node that never went live can be pointed at its replacement VPS: the
+// backend resets the stale SSH pin and half-built tunnel, then the deploy runs.
+// A node that served traffic is refused by the backend with a clear message
+// (remove it as "VPS lost" first).
+interface RebindOffer { nodeId: string; confirmId: string; status: string; oldHost: string; newHost: string; reason: 'host' | 'pin' }
+const rebindOffer = ref<RebindOffer | null>(null)
+const rebinding = ref(false)
+const lastNodeRef = ref<any>(null)
+
+function offerRebind(node: any, reason: 'host' | 'pin') {
+  rebindOffer.value = {
+    nodeId: node.id, confirmId: node.node_id || node.id, status: node.status || '',
+    oldHost: node.hostname || '—', newHost: canonicalizeHost(host.value), reason,
+  }
+  // The key stays only in this open form, as before submission.
+  deploying.value = false
+  step.value = 3
+}
+
+async function confirmRebind() {
+  const offer = rebindOffer.value
+  if (!offer || rebinding.value) return
+  rebinding.value = true
+  try {
+    await axios.post(`/api/v1/admin/media/nodes/${offer.nodeId}/rebind`, {
+      hostname: offer.newHost, confirm_node_id: offer.confirmId,
+      ssh_port: sshPort.value, ssh_username: sshUsername.value,
+    }, auth())
+    addToast(`${nodeName.value}: перепривязана к ${offer.newHost}`, 'success')
+    rebindOffer.value = null
+    identityVerified.value = false
+    await startDeploy()
+  } catch (err: any) {
+    rebindOffer.value = null
+    deploymentError.value = typeof err.response?.data?.detail === 'string'
+      ? err.response.data.detail : 'Не удалось перепривязать ноду к новому VPS.'
+    addToast(deploymentError.value, 'error')
+  } finally {
+    rebinding.value = false
+  }
+}
+
+function cancelRebind() {
+  rebindOffer.value = null
+  sshPrivateKey.value = ''
 }
 
 async function pollDeployment(nodeId: string) {
@@ -330,7 +413,7 @@ function stageClass(stage: string): string {
         <label>Назначение VPS
           <select v-model="nodeProfile" aria-label="Назначение VPS"><option value="telegram">Telegram — действующий профиль</option><option value="torrent">Торренты — PRO и администратор</option></select>
         </label>
-        <p v-if="nodeProfile==='torrent'" class="form-hint">Отдельный VPS: Media Nginx и torrent-worker со встроенным libtorrent и NVMe-кэшем (kinomap-node ≥ 2.0.0; релизы 1.x ставят TorrServer). Сразу после установки нода включает безопасный режим Min, а на её странице появятся подсказки Min / Mid / Max под реальное железо. Общий закрытый Jackett устанавливается отдельно и не копируется на каждую ноду. Telegram-сессии и доступ к БД не передаются. Индексаторы настраиваются отдельно; установка сервисов не означает готовность воспроизведения.</p>
+        <p v-if="nodeProfile==='torrent'" class="form-hint">Отдельный VPS: Media Nginx и torrent-worker со встроенным libtorrent и NVMe-кэшем (kinomap-node ≥ 2.0.0; релизы 1.x ставят TorrServer). Префлайт: ≥ 2 vCPU, ≥ 3 ГиБ RAM (тариф «4 ГБ» проходит), ≥ 15 ГиБ свободного диска. Сразу после установки нода включает безопасный режим Min, а на её странице появятся подсказки Min / Mid / Max под реальное железо. Общий закрытый Jackett устанавливается отдельно и не копируется на каждую ноду. Telegram-сессии и доступ к БД не передаются. Индексаторы настраиваются отдельно; установка сервисов не означает готовность воспроизведения.</p>
         <TorrentVpsGuide v-if="nodeProfile==='torrent'" />
         <label>Node Name
           <input v-model="nodeName" placeholder="media-02" />
@@ -397,6 +480,24 @@ function stageClass(stage: string): string {
           <p v-if="identityError" class="field-error" role="alert">{{ identityError }}</p>
         </section>
         <h4>2. Укажите ключ для входа</h4>
+        <section v-if="rebindOffer" class="rebind-offer" role="alertdialog" aria-live="assertive" data-test="rebind-offer">
+          <strong v-if="rebindOffer.reason === 'host'">
+            Нода «{{ nodeName }}» уже зарегистрирована на старом адресе {{ rebindOffer.oldHost }}<span v-if="rebindOffer.status"> ({{ rebindOffer.status }})</span>.
+          </strong>
+          <strong v-else>VPS {{ rebindOffer.newHost }} пересоздан: его SSH-ключ не совпадает с запомненным.</strong>
+          <p>
+            Если это замена VPS для ноды, которая ещё не начинала работать, её можно перепривязать к
+            {{ rebindOffer.newHost }}: старый SSH-отпечаток и незавершённый WireGuard-туннель будут сброшены,
+            установка продолжится. Ноду, которая уже обслуживала трафик, сначала удалите на странице Media Nodes
+            («VPS утерян — удалить без SSH») или выберите другое имя.
+          </p>
+          <div class="wizard-actions">
+            <button :disabled="rebinding" @click="cancelRebind">Отмена</button>
+            <button class="btn-primary" data-test="confirm-rebind" :disabled="rebinding" @click="confirmRebind">
+              {{ rebinding ? 'Перепривязываем…' : 'Перепривязать и установить' }}
+            </button>
+          </div>
+        </section>
         <p v-if="deploymentError" class="field-error" role="alert">{{ deploymentError }}</p>
         <label>SSH Private Key (PEM)
           <textarea v-model="sshPrivateKey" rows="6" placeholder="-----BEGIN RSA PRIVATE KEY-----
@@ -548,4 +649,6 @@ function stageClass(stage: string): string {
 .success-status { color: var(--ui-success); font-weight: bold; font-size: 1rem; }
 .success-wg { color: var(--ui-link); font-size: 0.9rem; margin-top: 4px; }
 .field-error { display: block; color: var(--ui-danger); font-size: 0.8rem; margin-top: 4px; }
+.rebind-offer { border: 1px solid var(--ui-warning); padding: 14px 16px; border-radius: 8px; margin: 0 0 14px; line-height: 1.5; }
+.rebind-offer p { margin: 8px 0 0; font-size: 0.85rem; color: var(--ui-muted); }
 </style>
