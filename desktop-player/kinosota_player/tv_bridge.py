@@ -17,7 +17,7 @@ from http.cookiejar import DefaultCookiePolicy
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 import httpx
 import hmac
 from . import __version__
@@ -283,6 +283,32 @@ class UpstreamPolicy:
         with self.lock:
             self.cache[host] = (now, verdict)
         return verdict
+
+
+# 0.4.7 (TZ 057): the Media Node's audio choice ``?a=N`` (2.2.0: the same file with audio track N first).
+NODE_STREAM_PATH_RE = re.compile(r'/stream/[^/?#]+/?$')
+MEDIA_VARIANT_MAX_TRACK = 32
+# 0.4.7: a far jump of the TV re-opens the film with a cold Range; a torrent can need longer than the default
+# 30 s read timeout for the first bytes of an unseeded piece (connect stays 10 s).
+MEDIA_READ_TIMEOUT = 90.0
+
+
+def media_audio_variant(url, ordinal):
+    """``url`` of a Media Node ``/stream/<id>`` with ``a=N`` (``N`` 1-based; 1 = the file as it is, no ``a``).
+    None for any other upstream or an ``N`` out of range, so the bridge never invents URLs elsewhere."""
+    try:
+        number = int(ordinal)
+    except (TypeError, ValueError):
+        return None
+    if number < 1 or number > MEDIA_VARIANT_MAX_TRACK or not isinstance(url, str):
+        return None
+    parts = urlsplit(url)
+    if parts.scheme != 'https' or not parts.netloc or not NODE_STREAM_PATH_RE.search(parts.path or ''):
+        return None
+    items = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True) if key != 'a']
+    if number > 1:
+        items.append(('a', str(number)))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(items), ''))
 
 
 class MediaRegistry:
@@ -1035,7 +1061,28 @@ def _make_handler(bridge):
             if path == 'bridge/diag/clear':
                 bridge.diag.clear()
                 return self._send(200, {'ok': True}, cors=True)
+            if path == 'bridge/media-variant':
+                return self._media_variant(data)
             return self._not_found()
+
+        def _media_variant(self, data):
+            """0.4.7 (TZ 057): the in-player audio switch of tv-lite on a single-track engine — the same registered
+            upstream with the Media Node's ``a=N`` under a new opaque id (the TV never sees upstream URLs)."""
+            media_id = str(data.get('media_id') or '')
+            url = bridge.registry.lookup(media_id) if media_id else None
+            if not url:
+                return self._send(404, {'detail': 'media_gone'}, cors=True)
+            variant = media_audio_variant(url, data.get('a'))
+            if not variant:
+                return self._send(409, {'detail': 'not_a_node_stream'}, cors=True)
+            variant_id = bridge.registry.register(variant)
+            if not variant_id:
+                return self._send(409, {'detail': 'not_allowed'}, cors=True)
+            role = bridge.media_role(media_id)
+            if role:
+                bridge.remember_media_role(variant_id, role)
+            bridge.diag.note('media_variant', 'a=%s|%s' % (data.get('a'), role or '-'))
+            return self._send(200, {'video_url': '/tv/%s/media/%s' % (bridge.key, variant_id)}, cors=True)
 
         def _api(self, raw_path, query):
             if raw_path.split('?')[0].strip('/').startswith('bridge/') and '..' not in raw_path and '%' not in raw_path:
@@ -1393,7 +1440,8 @@ def _make_handler(bridge):
                 if value and len(value) < 200:
                     headers[name] = value
             try:
-                request = http.build_request(self.command, url, headers=headers)
+                request = http.build_request(self.command, url, headers=headers,
+                                             timeout=httpx.Timeout(30.0, connect=10.0, read=MEDIA_READ_TIMEOUT))
                 response = http.send(request, stream=True)
             except httpx.HTTPError:
                 return self._send(502, b'', 'text/plain; charset=utf-8')

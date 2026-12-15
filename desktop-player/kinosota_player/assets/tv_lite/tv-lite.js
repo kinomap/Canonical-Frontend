@@ -22,7 +22,7 @@
     var LAUNCHER_URL = 'http://www.kinosota.devs.surf/';
     var TOKEN_KEY = 'tg_stream_access_token';
     var SHELF_LIMIT = 20;
-    var SEEK_STEP = 30;
+    var SEEK_STEP = 10;   /* 0.4.7: the first press of a seek series; SEEK_STEPS speed a series up */
     var CARD_STEP = 189;          /* .lite-card width (167) + margin-right (22) */
     var SHELF_VISIBLE = 6;        /* whole posters in the shelf window (6 * 167 + 5 * 22 = 1112px) */
     var GRID_ROW_STEP = 298;      /* poster 250 + title 26 + row gap 22 */
@@ -586,6 +586,7 @@
         startSeriesPlayback: function (episodeId) { return request('POST', '/series_playback/start', { episode_id: episodeId, tv: true, max_width: LITE_MAX_WIDTH, max_height: LITE_MAX_HEIGHT }); },
         bridgeWarm: function (role, mediaId) { return request('POST', '/bridge/warm', { role: role, media_id: mediaId }); },
         bridgeWarmStatus: function (mediaId) { return request('GET', '/bridge/warm/status?media_id=' + encodeURIComponent(mediaId)); },
+        bridgeMediaVariant: function (mediaId, ordinal) { return request('POST', '/bridge/media-variant', { media_id: mediaId, a: ordinal }); },
         bridgeWarmClear: function (role) { return request('POST', '/bridge/warm/clear', role ? { role: role } : {}); },
         bridgeDiag: function (events) { return request('POST', '/bridge/diag', { events: events }); },
         torrentTicket: function (body) {
@@ -1047,6 +1048,7 @@
         var width = window.innerWidth || document.documentElement.clientWidth || 1280;
         var height = window.innerHeight || document.documentElement.clientHeight || 720;
         var scale = width / 1280;
+        screenScale = scale > 0 ? scale : 1;
         if (scale > 0.96 && scale < 1.04) scale = 1;
         app.style.zoom = scale === 1 ? '' : String(scale);
         app.style.height = Math.round(height / scale) + 'px';
@@ -3771,6 +3773,18 @@
         /* 0.4.0: the voice / track chosen in «Аудио» goes to the player (applied on the first track list) */
         copy.audioPref = (isTorrentCard(card) && (det.audioTrack !== null || det.lang)) || (!isTorrentCard(card) && det.audioTrack !== null)
             ? { index: det.audioTrack, lang: det.lang && det.lang !== 'und' ? det.lang : '' } : null;
+        /* 0.4.7 (TZ 057): what the in-player «Аудио» popup lists — the film's metadata tracks (ordinal = the Media
+           Node's a=N) and, for a torrent title, the other releases that play right away. */
+        copy.audioMeta = playerAudioMeta(isTorrentCard(card), det.selected);
+        if (copy.audioPref && typeof det.audioTrack === 'number') {
+            copy.audioPref.ordinal = isTorrentCard(card) ? det.audioTrack : det.audioTrack + 1;
+        }
+        copy.releases = [];
+        if (isTorrentCard(card) && !picked) {
+            for (var rs = 0; det.sources && rs < det.sources.length; rs++) {
+                if (det.sources[rs] && det.sources[rs].source_id && !torrentNeedsPreparation(det.sources[rs])) copy.releases.push(det.sources[rs]);
+            }
+        }
         copy.sourceRes = isTorrentCard(card) ? '' : det.sourceRes;
         copy.hdAlt = isTorrentCard(card) ? null : det.hdAlt;
         openPlayer(copy);
@@ -3811,7 +3825,8 @@
         adImpressionSent: false, adPlanStarted: false, adPrepDone: false, adPrepared: null, adPrepPromise: null,
         introTimer: null, introConfig: null, introDone: false, waitingForStream: false,
         adPlan: null, stream: null, streamDone: false, streamError: null,
-        tracks: [], trackOpen: false, trackFocus: 0,
+        tracks: [], trackOpen: false, trackFocus: 0, engineTime: 0, resumeAt: -1, audioOrdinal: 1,
+        audioSwitching: false, baseStreamUrl: '', seekBad: {}, seekLogs: 0, durationLogged: false,
         stallDeadline: 0, stallBumpAt: 0, seekLogged: false,
         /* engineSeq invalidates every native callback of a released engine; the timers are the only
            deferred opens and are cancelled on every new stage, rescue or close. */
@@ -3942,6 +3957,7 @@
     /* Compact per-session event trail for tvdiag: "9,12,13*4,14=0*6" (repeats of the last type are counted;
        14+ = CURRENT_PLAYBACK_TIME with ms > 0, 14=0 = the clock ticks but stays at 0). */
     function noteNativeEvent(type, data) {
+        if (type === 11 || type === 13) seekNoteBuffering();
         var key = String(type);
         if (type === 14) key = (Number(data) || 0) > 0 ? '14+' : '14=0';
         var trail = nativeSession.trail;
@@ -4082,7 +4098,10 @@
         player.audioPrefDone = true;
         var target = -1;
         var i;
-        if (typeof pref.index === 'number') {
+        /* 0.4.7: the details choice is a 1-based ordinal among the audio tracks (torrent index, catalog
+           track_index + 1) = the position in the engine list (0.4.x compared it with the 0-based stream id). */
+        if (typeof pref.ordinal === 'number' && pref.ordinal >= 1 && pref.ordinal <= player.tracks.length) target = pref.ordinal - 1;
+        if (target < 0 && typeof pref.index === 'number') {
             for (i = 0; i < player.tracks.length && target < 0; i++) if (player.tracks[i].index === pref.index) target = i;
         }
         if (target < 0 && pref.lang) {
@@ -4097,91 +4116,409 @@
         }
     }
 
+    /* 0.4.7: the engine sees one track (Orsay cannot list / switch them) but the film has several and the details
+       popup chose another one: the same film through the Media Node's ?a=N, from the same second. */
+    function applyNodeAudioPreference() {
+        var pref = player.card && player.card.audioPref;
+        if (!pref || player.audioPrefDone || player.tracks.length >= 2 || player.phase !== 'film') return;
+        var ordinal = typeof pref.ordinal === 'number' ? pref.ordinal : 0;
+        var meta = (player.card && player.card.audioMeta) || [];
+        if (ordinal <= 1 || meta.length < 2 || (player.audioOrdinal || 1) === ordinal || !audioVariantCapable()) return;
+        player.audioPrefDone = true;
+        var title = '';
+        for (var i = 0; i < meta.length; i++) if (meta[i].ordinal === ordinal) title = meta[i].title;
+        switchAudioNode(ordinal, title || ('Аудио ' + ordinal));
+    }
+
     /* 0.4.0: RENDERING_START (7) re-reads the tracks; some Orsay firmwares only fill the stream table a moment
        later, so an empty list is read once more. */
     function rereadTracksOnRendering() {
         readEngineTracks();
-        if (player.tracks.length) return;
         var cardRef = player.card;
+        if (player.tracks.length) { applyNodeAudioPreference(); return; }
         setTimeout(function () {
-            if (cardRef && player.card === cardRef && player.phase === 'film' && !player.tracks.length) readEngineTracks();
+            if (!cardRef || player.card !== cardRef || player.phase !== 'film') return;
+            if (!player.tracks.length) readEngineTracks();
+            applyNodeAudioPreference();
         }, 1500);
     }
 
-    function selectEngineTrack(listIndex) {
+    /* Switches the engine's own audio track at the current second; false when the engine refused. */
+    function selectEngineTrack(listIndex, quiet) {
         var picked = player.tracks[listIndex];
-        if (!picked) return;
+        if (!picked) return false;
+        var ok = true;
+        var ret = '-';
         var orsayCall = orsayStreamCaller();
         if (orsayCall) {
             try {
-                orsayCall('SetStreamID', 1, picked.index);
-                nativeSession.activeTrack = picked.index;
-                debugLog('info', 'SetStreamID(1, ' + picked.index + ')');
-            } catch (e) { debugLog('error', 'SetStreamID failed: ' + debugStringify(e)); }
+                ret = orsayCall('SetStreamID', 1, picked.index);
+                ok = !nativeFailed(ret);
+                if (ok) nativeSession.activeTrack = picked.index;
+                debugLog('info', 'SetStreamID(1, ' + picked.index + ') = ' + String(ret));
+            } catch (e) {
+                ok = false;
+                ret = clip(errText(e), 60);
+                debugLog('error', 'SetStreamID failed: ' + debugStringify(e));
+            }
         } else if (nativeSession.kind === 'tizen' && window.webapis && window.webapis.avplay) {
             try {
                 window.webapis.avplay.setSelectTrack('AUDIO', picked.index);
                 nativeSession.activeTrack = picked.index;
-            } catch (e2) {}
+            } catch (e2) { ok = false; ret = clip(errText(e2), 60); }
         } else {
             var video = $('lite-video');
             var audio = video && video.audioTracks ? video.audioTracks : null;
             if (audio) {
                 for (var i = 0; i < audio.length; i++) audio[i].enabled = (i === picked.index);
+            } else {
+                ok = false;
             }
         }
+        reportTvDiag('aud_sw', nativeSession.kind + '|engine|' + listIndex + '|ok=' + (ok ? 1 : 0) + '|r=' + String(ret));
         readEngineTracks();
-        renderTrackBar();
-        toast('Звук: ' + picked.label);
+        if (ok && !quiet) toast('Аудио: ' + picked.label);
+        return ok;
     }
+
+    /* ── 0.4.7 (TZ 057): «Аудио» in the player — a central popup instead of the strip under the bar ──
+       The 0.4.x strip of track pills hung below the 138 px bar and left the screen. Now «Аудио» (pointer) or
+       ▼ (remote) opens a centred translucent card over the picture with every voice-over of the film:
+       - the engine's own tracks — switched natively at the same second (SetStreamID / setSelectTrack / audioTracks);
+       - a single-track engine with several tracks in the metadata — the Media Node's ?a=N: the PC bridge registers
+         the same upstream with a=N (bridge/media-variant) and the film reopens on it at the same second;
+       - the other ready releases of a torrent title — the other release reopens at the same second.
+       A pick applies at once and closes the card. Orsay WebKit 537 has no backdrop-filter (and HTML cannot blur the
+       native video plane): the card is a solid translucent plate there, @supports gives the blur to engines that
+       have it. Names come from the metadata (cleanTrackTitle: no codecs / kbps). */
+    var TRACK_VISIBLE = 6;
+    var trackModal = { options: [], nodes: [], index: 0, top: 0 };
 
     function renderTrackStatus() {
         var badge = $('lite-player-audio');
         var hint = $('lite-player-hint');
         if (!badge || !hint) return;
-        if (player.phase !== 'film' || !player.tracks || !player.tracks.length) {
+        if (player.phase !== 'film') {
             hide(badge);
-            setText(hint, player.phase === 'film' ? 'OK — пауза · ← → — 30 сек · Назад — выход' : 'Реклама · Назад — выход');
+            setText(hint, 'Реклама · Назад — выход');
             return;
         }
-        var active = player.tracks[0];
-        for (var i = 0; i < player.tracks.length; i++) if (player.tracks[i].active) active = player.tracks[i];
-        setText(badge, 'Аудио: ' + active.label + (player.tracks.length > 1 ? ' (' + player.tracks.length + ')' : ''));
+        var options = playerAudioOptions();
+        var active = null;
+        for (var i = 0; i < options.length; i++) if (options[i].active) { active = options[i]; break; }
+        setText(badge, 'Аудио' + (active && active.short ? ': ' + clip(active.short, 22) : '') + (options.length > 1 ? ' (' + options.length + ')' : ''));
         show(badge);
-        setText(hint, player.tracks.length > 1
-            ? 'OK — пауза · ← → — 30 сек · ▼ — дорожка · Назад — выход'
-            : 'OK — пауза · ← → — 30 сек · Назад — выход');
+        setText(hint, 'OK — пауза · ← → — перемотка · ▲ — точная · ▼ — озвучка · Назад — выход');
     }
 
-    function renderTrackBar() {
-        var box = $('lite-player-tracks');
-        if (!box) return;
-        box.innerHTML = '';
-        if (!player.trackOpen || !player.tracks || player.tracks.length < 2) {
-            hide(box);
-            return;
-        }
-        for (var i = 0; i < player.tracks.length; i++) {
-            var t = player.tracks[i];
-            var cls = 'lite-pill' + (t.active ? ' is-active' : '') + (i === player.trackFocus ? ' is-focused' : '');
-            box.appendChild(el('span', cls, t.label));
-        }
-        show(box);
+    function isGenericTrackLabel(label) {
+        return !label || /^Аудио \d+/.test(String(label));
     }
 
-    function openTrackBar() {
-        if (player.phase !== 'film' || !player.tracks || player.tracks.length < 2) { showBar(); return; }
+    /* metadata tracks in the order the running stream plays them (?a=N puts track N first) */
+    function metaInPlayOrder(meta, ordinal) {
+        if (!(ordinal > 1)) return meta.slice(0);
+        var first = [];
+        var rest = [];
+        for (var i = 0; i < meta.length; i++) {
+            if (meta[i].ordinal === ordinal) first.push(meta[i]); else rest.push(meta[i]);
+        }
+        return first.length ? first.concat(rest) : meta.slice(0);
+    }
+
+    function audioVariantCapable() {
+        var url = player.baseStreamUrl || (player.stream && player.stream.url) || '';
+        if (!url) return false;
+        if (BRIDGE && bridgeMediaId(url)) return true;
+        return /\/stream\/[^\/?#]+(?:[?#]|$)/.test(url);
+    }
+
+    function withAudioParam(url, ordinal) {
+        var hashAt = url.indexOf('#');
+        var base = hashAt >= 0 ? url.slice(0, hashAt) : url;
+        var queryAt = base.indexOf('?');
+        var path = queryAt >= 0 ? base.slice(0, queryAt) : base;
+        var params = queryAt >= 0 ? base.slice(queryAt + 1).split('&') : [];
+        var kept = [];
+        for (var i = 0; i < params.length; i++) if (params[i] && params[i].split('=')[0] !== 'a') kept.push(params[i]);
+        if (ordinal > 1) kept.push('a=' + ordinal);
+        return path + (kept.length ? '?' + kept.join('&') : '');
+    }
+
+    function releaseMetaText(source) {
+        var meta = [];
+        var code = langOf(source);
+        meta.push(code === 'und' ? 'UND' : String(code).toUpperCase());
+        if (source.seeders !== undefined && source.seeders !== null) meta.push(seedsText(source.seeders));
+        var size = formatSize(source.size_bytes);
+        if (size) meta.push(size);
+        return meta.join(' · ');
+    }
+
+    /* metadata of the film's audio tracks: ordinal = the Media Node's a=N (torrent index / catalog track_index + 1) */
+    function playerAudioMeta(isTorrent, release) {
+        var out = [];
+        var tracks = isTorrent ? ((release && release.audio_tracks) || []) : (det.catalogAudio || []);
+        for (var i = 0; i < tracks.length; i++) {
+            var tr = tracks[i] || {};
+            var ordinal = isTorrent ? tr.index : (typeof tr.track_index === 'number' ? tr.track_index + 1 : 0);
+            if (typeof ordinal !== 'number' || ordinal < 1 || ordinal !== Math.floor(ordinal)) continue;
+            var lang = trackLangCode(tr);
+            out.push({ ordinal: ordinal, title: cleanTrackTitle(tr.title, lang, ordinal), lang: lang ? lang.toUpperCase() : '' });
+        }
+        return out;
+    }
+
+    function playerAudioOptions() {
+        var out = [];
+        var card = player.card || {};
+        var meta = card.audioMeta || [];
+        var engine = player.tracks || [];
+        var ordinal = player.audioOrdinal || 1;
+        var ordered = metaInPlayOrder(meta, ordinal);
+        var i;
+        if (engine.length >= 2) {
+            for (i = 0; i < engine.length; i++) {
+                var m = engine.length === ordered.length ? ordered[i] : null;
+                var label = m && isGenericTrackLabel(engine[i].label) ? m.title : engine[i].label;
+                out.push({ kind: 'engine', listIndex: i, title: label, short: label, meta: m ? m.lang : '', active: !!engine[i].active });
+            }
+        } else if (meta.length >= 2 && audioVariantCapable()) {
+            for (i = 0; i < meta.length; i++) {
+                out.push({ kind: 'node', ordinal: meta[i].ordinal, title: meta[i].title, short: meta[i].title, meta: meta[i].lang, active: meta[i].ordinal === ordinal });
+            }
+        } else if (meta.length || engine.length) {
+            var one = meta.length ? meta[0].title : engine[0].label;
+            out.push({ kind: 'none', title: one, short: one, meta: meta.length ? meta[0].lang : '', active: true });
+        }
+        var releases = card.releases || [];
+        var currentId = card.play && card.play.sourceId;
+        if (releases.length >= 2) {
+            for (i = 0; i < releases.length; i++) {
+                var s = releases[i];
+                if (!s || !s.source_id) continue;
+                var isCurrent = s.source_id === currentId;
+                if (isCurrent && out.length) continue;
+                out.push({ kind: isCurrent ? 'none' : 'source', source: s, title: voiceNameOf(s) + ' — ' + qualityLabel(s), short: voiceNameOf(s),
+                    meta: isCurrent ? 'Сейчас' : releaseMetaText(s), active: isCurrent });
+            }
+        }
+        if (!out.length) out.push({ kind: 'none', title: 'Встроенная звуковая дорожка', short: '', meta: 'Других дорожек у этого файла нет', active: true });
+        return out;
+    }
+
+    function openTrackModal() {
+        if (player.phase !== 'film' || player.problem || !player.card) { showBar(); return; }
+        if (player.scrubbing) scrubEnd();
+        if (seekSeries.pending) seekCommitSeries();
+        readEngineTracks();
+        trackModal.options = playerAudioOptions();
+        trackModal.index = 0;
+        for (var i = 0; i < trackModal.options.length; i++) if (trackModal.options[i].active) { trackModal.index = i; break; }
+        trackModal.top = 0;
         player.trackOpen = true;
-        player.trackFocus = 0;
-        for (var i = 0; i < player.tracks.length; i++) if (player.tracks[i].active) player.trackFocus = i;
-        renderTrackBar();
+        renderTrackModal();
+        showBar();
+        reportTvDiag('aud_menu', nativeSession.kind + '|n=' + trackModal.options.length + '|eng=' + player.tracks.length);
+    }
+
+    function closeTrackModal() {
+        player.trackOpen = false;
+        renderTrackModal();
         showBar();
     }
 
-    function closeTrackBar() {
-        player.trackOpen = false;
-        renderTrackBar();
-        showBar();
+    function renderTrackModal() {
+        var modal = $('lite-track-modal');
+        var list = $('lite-track-list');
+        if (!modal || !list) return;
+        if (!player.trackOpen) { hide(modal); return; }
+        var options = trackModal.options;
+        var count = options.length;
+        if (trackModal.index >= count) trackModal.index = count - 1;
+        if (trackModal.index < 0) trackModal.index = 0;
+        if (trackModal.index < trackModal.top) trackModal.top = trackModal.index;
+        if (trackModal.index >= trackModal.top + TRACK_VISIBLE) trackModal.top = trackModal.index - TRACK_VISIBLE + 1;
+        list.innerHTML = '';
+        trackModal.nodes = [];
+        var end = Math.min(count, trackModal.top + TRACK_VISIBLE);
+        for (var i = trackModal.top; i < end; i++) {
+            var option = options[i];
+            var item = el('div', 'lite-track-item' + (option.active ? ' is-active' : '') + (i === trackModal.index ? ' is-focused' : ''));
+            item.appendChild(el('span', 'lite-track-name', clip(option.title, 44)));
+            if (option.meta) item.appendChild(el('span', 'lite-track-meta', clip(option.meta, 30)));
+            item.liteTrackIndex = i;
+            list.appendChild(item);
+            trackModal.nodes.push(item);
+        }
+        setText($('lite-track-more'), count > TRACK_VISIBLE ? (trackModal.index + 1) + ' из ' + count : '');
+        var card = $('lite-track-card');
+        if (card) card.style.top = Math.max(40, Math.round((720 - (138 + (end - trackModal.top) * 60)) / 2)) + 'px';
+        show(modal);
+    }
+
+    function focusTrackItem(index) {
+        trackModal.index = index;
+        for (var i = 0; i < trackModal.nodes.length; i++) {
+            if (trackModal.nodes[i].liteTrackIndex === index) addClass(trackModal.nodes[i], 'is-focused');
+            else removeClass(trackModal.nodes[i], 'is-focused');
+        }
+    }
+
+    function onTrackModalKey(action) {
+        if (action === 'up') { if (trackModal.index > 0) { trackModal.index -= 1; renderTrackModal(); } return true; }
+        if (action === 'down') { if (trackModal.index < trackModal.options.length - 1) { trackModal.index += 1; renderTrackModal(); } return true; }
+        if (action === 'select' || action === 'playpause') { chooseTrackOption(trackModal.options[trackModal.index]); return true; }
+        if (action === 'back' || action === 'left' || action === 'right' || action === 'stop') { closeTrackModal(); return true; }
+        return true;
+    }
+
+    /* A pick applies at once, at the current second, and the card folds away. */
+    function chooseTrackOption(option) {
+        closeTrackModal();
+        if (!option) return;
+        if (option.active || option.kind === 'none') { toast('Аудио: ' + clip(option.title, 60)); return; }
+        if (option.kind === 'engine') { switchAudioEngine(option); return; }
+        if (option.kind === 'node') { switchAudioNode(option.ordinal, option.title); return; }
+        if (option.kind === 'source') switchAudioSource(option.source, option.title);
+    }
+
+    function switchAudioEngine(option) {
+        if (selectEngineTrack(option.listIndex, false)) { renderTrackStatus(); return; }
+        /* the engine refused: the same track through the Media Node's ?a=N, reopened at the same second */
+        var card = player.card || {};
+        var meta = metaInPlayOrder(card.audioMeta || [], player.audioOrdinal || 1);
+        var same = meta.length === player.tracks.length ? meta[option.listIndex] : null;
+        if (same && audioVariantCapable()) switchAudioNode(same.ordinal, option.title);
+        else toast('Телевизор не переключил дорожку');
+    }
+
+    function beginAudioSwitch(title) {
+        player.audioSwitching = true;
+        clearTimeout(seekSeries.timer);
+        seekSeries.pending = false;
+        hideSeekOsd();
+        toast('Аудио: ' + clip(title || '', 60) + ' — переключаем');
+    }
+
+    function failAudioSwitch(reason) {
+        player.audioSwitching = false;
+        reportTvDiag('aud_sw_err', clip(String(reason || '?'), 80));
+        playerMessage('');
+        toast('Не удалось переключить озвучку');
+    }
+
+    function switchAudioNode(ordinal, title) {
+        var at = player.currentTime || 0;
+        var base = player.baseStreamUrl || (player.stream && player.stream.url) || '';
+        if (!base) { failAudioSwitch('node-no-url'); return; }
+        beginAudioSwitch(title);
+        var id = player.loadId;
+        var done = function (url) {
+            if (id !== player.loadId || !player.card) return;
+            reportTvDiag('aud_sw', nativeSession.kind + '|node|a=' + ordinal + '|at=' + Math.round(at));
+            player.audioOrdinal = ordinal;
+            restartFilmAt({ url: url, sessionId: player.sessionId }, at);
+        };
+        var mediaId = BRIDGE ? bridgeMediaId(base) : null;
+        if (mediaId) {
+            api.bridgeMediaVariant(mediaId, ordinal).then(function (data) {
+                if (id !== player.loadId) return;
+                if (data && data.video_url) done(data.video_url); else failAudioSwitch('variant-empty');
+            }, function (err) { if (id === player.loadId) failAudioSwitch('variant:' + ((err && err.status) || '?')); });
+        } else {
+            done(withAudioParam(base, ordinal));
+        }
+    }
+
+    function switchAudioSource(source, title) {
+        var card = player.card;
+        if (!card || !card.play || !source || !source.source_id) return;
+        var at = player.currentTime || 0;
+        beginAudioSwitch(title);
+        var id = player.loadId;
+        var play = { src: card.play.src, kind: card.play.kind, id: card.play.id, sourceId: source.source_id, pick: card.play.pick };
+        endSession();
+        resolveStream(play).then(function (stream) {
+            if (id !== player.loadId || player.card !== card) {
+                if (stream && stream.sessionId) api.stopPlayback(stream.sessionId)['catch'](function () {});
+                return;
+            }
+            if (!stream || !stream.url) { failAudioSwitch('source-empty'); return; }
+            reportTvDiag('aud_sw', nativeSession.kind + '|source|at=' + Math.round(at));
+            card.play.sourceId = source.source_id;
+            card.release = source;
+            card.audioMeta = playerAudioMeta(true, source);
+            card.audioPref = null;
+            player.audioOrdinal = 1;
+            player.baseStreamUrl = stream.url;
+            restartFilmAt(stream, at);
+        }, function (error) {
+            if (id === player.loadId) failAudioSwitch('source:' + ((error && error.status) || '?'));
+        });
+    }
+
+    /* The same film reopened on another stream (?a=N variant / another release) at the same second: the film
+       stage again (bytes probe + engine open, no intro / pre-roll); the jump follows the first frame. */
+    /* the playback session of a resolved stream: its id + the heartbeat (the concurrent-stream limit counts it) */
+    function adoptStreamSession(stream) {
+        if (!stream || !stream.sessionId) return;
+        clearInterval(player.heartbeat);
+        player.sessionId = stream.sessionId;
+        var every = (stream.heartbeat > 0 ? stream.heartbeat : 30) * 1000;
+        player.heartbeat = setInterval(function () {
+            if (player.sessionId) api.heartbeat(player.sessionId)['catch'](function () {});
+        }, every);
+    }
+
+    function restartFilmAt(stream, at) {
+        if (!player.card || !stream || !stream.url) return;
+        var id = ++player.loadId;
+        clearStall();
+        clearTimeout(player.filmNoticeTimer);
+        player.filmNoticeTimer = null;
+        cancelFilmProbe();
+        detachVideo(true, IS_ORSAY || IS_TIZEN, true);
+        if (stream.sessionId && stream.sessionId !== player.sessionId) adoptStreamSession(stream);
+        player.problem = false;
+        player.firstFrame = false;
+        player.ready = false;
+        player.opened = true;
+        player.phase = 'film';
+        player.stream = stream;
+        player.streamDone = true;
+        player.streamError = null;
+        player.filmBytesReady = false;
+        player.probeTimedOut = false;
+        player.probeFirstAt = 0;
+        player.filmWaitSince = 0;
+        player.filmWaiting = false;
+        player.audioPrefDone = true;
+        player.audioSwitching = true;
+        player.resumeAt = at > 0 ? at : 0;
+        startFilmStage(id);
+    }
+
+    /* after the first frame of the reopened film: back to the second the audio switch started at */
+    function resumeAfterSwitch() {
+        var at = player.resumeAt;
+        var id = player.loadId;
+        player.resumeAt = -1;
+        player.audioSwitching = false;
+        playerMessage('');
+        if (!(at > SEEK_MIN_DELTA)) return;
+        seekCtl.holdTarget = at;
+        seekCtl.holdUntil = new Date().getTime() + SEEK_HOLD_MAX_MS;
+        var tries = 0;
+        var attempt = function () {
+            if (id !== player.loadId || player.phase !== 'film') return;
+            tries += 1;
+            refreshDuration();
+            if (seekTo(at, 'resume')) return;
+            if (tries < RESUME_SEEK_TRIES) setTimeout(attempt, RESUME_SEEK_DELAY_MS);
+            else toast('Не удалось вернуться к ' + formatTime(at));
+        };
+        setTimeout(attempt, RESUME_SEEK_DELAY_MS);
     }
 
     function engineBusy() {
@@ -4319,7 +4656,8 @@
         player.duration = 0;
         player.tracks = [];
         player.trackOpen = false;
-        renderTrackBar();
+        seekReset();
+        renderTrackModal();
         renderTrackStatus();
     }
 
@@ -4385,76 +4723,390 @@
         showBar();
     }
 
-    function engineSeek(delta) {
-        if (!player.ready || player.phase !== 'film') return;
-        if ((nativeSession.kind === 'orsay' || nativeSession.kind === 'orsay-sdk') && nativeSession.av) {
-            try {
-                var secs = Math.round(Math.abs(delta));
-                var seekRet;
-                var sought = false;
-                if (delta >= 0 && isCallableNative(nativeSession.av.jumpForward)) {
-                    seekRet = nativeSession.av.jumpForward(secs);
-                    sought = !nativeFailed(seekRet);
-                } else if (delta < 0 && isCallableNative(nativeSession.av.jumpBackward)) {
-                    seekRet = nativeSession.av.jumpBackward(secs);
-                    sought = !nativeFailed(seekRet);
-                }
-                if (!sought && nativeSession.plugin && nativeSession.plugin.Execute) {
-                    seekRet = nativeSession.plugin.Execute(delta >= 0 ? 'JumpForward' : 'JumpBackward', secs);
-                    sought = !nativeFailed(seekRet);
-                }
-                if (!player.seekLogged || !sought) {
-                    player.seekLogged = true;
-                    reportTvDiag('seek', nativeSession.kind + '|' + (delta >= 0 ? '+' : '-') + secs + '|ok=' + sought + '|' + String(seekRet));
-                }
-                player.currentTime = Math.max(0, player.currentTime + delta);
-            } catch (e) { reportTvDiag('seek_err', nativeSession.kind + '|' + errText(e)); }
-            updateProgress();
-            showBar();
+    /* ── 0.4.7 (TZ 057): seeking in the native decoder ──
+       Stage 0, bridge.diag of a real Orsay (Player 0.4.6, AVPlay through webapis): every ← / → / FF / RW ended in
+       seek_err orsay|:'null' is not an object (evaluating 'iCurrentPlayTime.millisecond').
+       webapis.avplay.jumpForward()/jumpBackward() read the private iCurrentPlayTime that only webapis' own onEvent
+       fills; tv-lite replaced av.onEvent, so the wrapper threw, the throw skipped the plugin fallback of the same
+       try and neither the picture nor the HUD moved. Now:
+       - the clock (14) and stream info (9) events also reach webapis' original handler (orsayForwardEvent);
+       - every method runs in its own try: the player plugin Execute('JumpForward'|'JumpBackward', s) first (a
+         synchronous answer), then the webapis wrapper; a method that never lands is skipped for the rest of the film;
+       - one jump at a time: a newer target replaces the queued one and the next jump starts from the position the
+         decoder confirmed (Orsay jumps are relative and the player refuses a jump while one is buffering);
+       - SeekHold: the timeline keeps the target until the decoder clock gets there (or SEEK_HOLD_MAX_MS);
+       - every jump is logged (seek / seek_ok / seek_miss / seek_q) for ?debug=1 and bridge.diag. */
+    var SEEK_STEPS = [10, 30, 60, 180, 300];
+    var SEEK_LEVEL_PRESSES = 3;
+    var SEEK_SERIES_MS = 700;
+    var SEEK_COMMIT_MS = 650;
+    var SEEK_CONFIRM_MS = 9000;
+    var SEEK_CONFIRM_MAX_MS = 45000;
+    var SEEK_HOLD_MAX_MS = 20000;
+    var SEEK_TOLERANCE = 12;
+    var SEEK_MIN_DELTA = 2;
+    var SEEK_DIAG_MAX = 40;
+    var RESUME_SEEK_DELAY_MS = 1200;
+    var RESUME_SEEK_TRIES = 3;
+    var seekCtl = { busy: false, target: -1, from: 0, queued: -1, sentAt: 0, method: '', buffering: false, retried: false, timer: null, holdTarget: -1, holdUntil: 0 };
+    var seekSeries = { dir: 0, count: 0, last: 0, pending: false, target: 0, delta: 0, timer: null, osdTimer: null };
+
+    function seekDiag(tag, detail) {
+        if (player.seekLogs >= SEEK_DIAG_MAX) return;
+        player.seekLogs += 1;
+        reportTvDiag(tag, detail);
+        debugLog('info', tag + ' ' + detail);
+    }
+
+    /* 10 s for the first presses of a series, then 30 s, 1, 3 and 5 min (SEEK_LEVEL_PRESSES presses per step) */
+    function seekStepFor(pressIndex) {
+        var level = Math.floor(pressIndex / SEEK_LEVEL_PRESSES);
+        return SEEK_STEPS[level < SEEK_STEPS.length ? level : SEEK_STEPS.length - 1];
+    }
+
+    function seekClamp(target) {
+        if (!(target > 0)) return 0;
+        var duration = player.duration || 0;
+        if (duration > 1 && target > duration - 1) return duration - 1;
+        return target;
+    }
+
+    function seekable() {
+        return !!(player.ready && player.phase === 'film' && !player.problem && !player.audioSwitching);
+    }
+
+    function seekReset() {
+        clearTimeout(seekCtl.timer);
+        seekCtl.timer = null;
+        seekCtl.busy = false;
+        seekCtl.target = -1;
+        seekCtl.queued = -1;
+        seekCtl.holdTarget = -1;
+        seekCtl.holdUntil = 0;
+        seekCtl.buffering = false;
+        seekCtl.retried = false;
+        clearTimeout(seekSeries.timer);
+        seekSeries.timer = null;
+        seekSeries.pending = false;
+        seekSeries.dir = 0;
+        seekSeries.count = 0;
+        seekSeries.delta = 0;
+        progressDrag.active = false;
+        progressDrag.touch = false;
+        player.engineTime = 0;
+        player.durationLogged = false;
+        player.durationTryAt = 0;
+        hideSeekOsd();
+    }
+
+    /* The clock crossed the middle between the old position and the target, and is near the target. */
+    function seekReached(sec, from, target) {
+        if (Math.abs(sec - target) > SEEK_TOLERANCE) return false;
+        var mid = (from + target) / 2;
+        return target >= from ? sec >= mid : sec <= mid;
+    }
+
+    /* Every engine clock goes through here: it confirms the jump in flight, keeps the held target on the
+       timeline and learns a duration that only became known after RENDERING_START (7). */
+    function engineClock(sec) {
+        sec = Number(sec) || 0;
+        if (sec < 0) sec = 0;
+        player.engineTime = sec;
+        var now = new Date().getTime();
+        if (seekCtl.busy && now - seekCtl.sentAt > 200 && seekReached(sec, seekCtl.from, seekCtl.target)) seekLanded(sec);
+        if (seekCtl.holdTarget >= 0) {
+            var settled = !seekCtl.busy && seekCtl.queued < 0 && Math.abs(sec - seekCtl.holdTarget) <= SEEK_TOLERANCE;
+            if (settled || now > seekCtl.holdUntil) seekCtl.holdTarget = -1;
+        }
+        player.currentTime = seekCtl.holdTarget >= 0 ? seekCtl.holdTarget : sec;
+        /* at most every 3 s: Orsay plugin calls are slow, and the clock comes twice a second */
+        if (player.phase === 'film' && (!(player.duration > 0) || sec > player.duration + 1) && now - (player.durationTryAt || 0) > 3000) {
+            player.durationTryAt = now;
+            refreshDuration();
+        }
+    }
+
+    function seekNoteBuffering() {
+        if (seekCtl.busy) seekCtl.buffering = true;
+    }
+
+    function seekLanded(sec) {
+        clearTimeout(seekCtl.timer);
+        seekCtl.timer = null;
+        seekDiag('seek_ok', seekCtl.method + '|to=' + Math.round(seekCtl.target) + '|at=' + Math.round(sec) + '|t=' + (new Date().getTime() - seekCtl.sentAt));
+        seekCtl.busy = false;
+        seekCtl.buffering = false;
+        if (seekCtl.queued >= 0) {
+            var next = seekCtl.queued;
+            seekCtl.queued = -1;
+            seekDispatch(next, 'queue', false);
+        }
+    }
+
+    function seekWatchdog() {
+        seekCtl.timer = null;
+        if (!seekCtl.busy) return;
+        var now = new Date().getTime();
+        /* a jump that is buffering (11 / 13 after it) gets more time: a cold Range of a torrent can take long */
+        if (seekCtl.buffering && now < seekCtl.sentAt + SEEK_CONFIRM_MAX_MS) {
+            seekCtl.buffering = false;
+            seekCtl.timer = setTimeout(seekWatchdog, SEEK_CONFIRM_MS);
             return;
         }
-        if (nativeSession.kind === 'orsay-sef' && nativeSession.sef) {
-            try {
-                var sSecs = Math.round(Math.abs(delta));
-                nativeSession.sef.Execute(delta >= 0 ? 'JumpForward' : 'JumpBackward', sSecs);
-                player.currentTime = Math.max(0, player.currentTime + delta);
-            } catch (eSef) {}
-            updateProgress();
-            showBar();
-            return;
+        var at = player.engineTime || 0;
+        var moved = Math.abs(at - seekCtl.from) > SEEK_TOLERANCE + (now - seekCtl.sentAt) / 1000;
+        seekDiag('seek_miss', seekCtl.method + '|to=' + Math.round(seekCtl.target) + '|at=' + Math.round(at) + '|moved=' + (moved ? 1 : 0));
+        if (!moved && seekCtl.method) player.seekBad[seekCtl.method] = true;
+        seekCtl.busy = false;
+        var queued = seekCtl.queued;
+        seekCtl.queued = -1;
+        if (queued >= 0) { seekDispatch(queued, 'queue', false); return; }
+        if (!moved && !seekCtl.retried && seekMethodsLeft() > 0) { seekDispatch(seekCtl.target, 'retry', true); return; }
+        seekCtl.holdTarget = -1;
+        player.currentTime = at;
+        updateProgress();
+        if (!moved) toast('Телевизор не перемотал этот поток');
+    }
+
+    /* One absolute seek for every input: the remote series, the ▲ cursor, a click / drag on the timeline, the HUD
+       buttons and the jump back to the same second after an audio switch. */
+    function seekTo(target, via) {
+        if (!seekable()) return false;
+        target = seekClamp(target);
+        var ok = true;
+        if (seekCtl.busy) {
+            seekCtl.queued = target;
+            seekDiag('seek_q', nativeSession.kind + '|' + via + '|to=' + Math.round(target));
+        } else {
+            ok = seekDispatch(target, via, false);
         }
-        if (nativeSession.kind === 'orsay-player' && nativeSession.pl) {
-            try {
-                var pSecs = Math.round(Math.abs(delta));
-                if (delta >= 0 && nativeSession.pl.JumpForward) nativeSession.pl.JumpForward(pSecs);
-                else if (delta < 0 && nativeSession.pl.JumpBackward) nativeSession.pl.JumpBackward(pSecs);
-                player.currentTime = Math.max(0, player.currentTime + delta);
-            } catch (ePl) {}
-            updateProgress();
-            showBar();
-            return;
+        if (ok) {
+            seekCtl.holdTarget = target;
+            seekCtl.holdUntil = new Date().getTime() + SEEK_HOLD_MAX_MS;
+            player.currentTime = target;
         }
-        if (nativeSession.kind === 'tizen' && window.webapis && window.webapis.avplay) {
-            try {
-                var dur = player.duration || 0;
-                var target = player.currentTime + delta;
-                if (target < 0) target = 0;
-                if (dur && target > dur - 1) target = dur - 1;
-                window.webapis.avplay.seekTo(Math.round(target * 1000));
-                player.currentTime = target;
-            } catch (e2) {}
-            updateProgress();
-            showBar();
-            return;
-        }
-        var video = $('lite-video');
-        var duration = video.duration && video.duration !== Infinity ? video.duration : 0;
-        var vTarget = (video.currentTime || 0) + delta;
-        if (vTarget < 0) vTarget = 0;
-        if (duration && vTarget > duration - 1) vTarget = duration - 1;
-        try { video.currentTime = vTarget; player.currentTime = vTarget; } catch (e3) {}
         updateProgress();
         showBar();
+        return ok;
+    }
+
+    /* Where the decoder really is: its last clock; before the first clock, the time on the timeline. */
+    function seekBase() {
+        if (nativeSession.kind === 'html5') {
+            var video = $('lite-video');
+            return video ? (video.currentTime || 0) : 0;
+        }
+        return player.engineTime > 0 ? player.engineTime : (player.currentTime || 0);
+    }
+
+    function seekDispatch(target, via, isRetry) {
+        var from = seekBase();
+        var delta = target - from;
+        if (Math.abs(delta) < SEEK_MIN_DELTA) { seekCtl.holdTarget = -1; return true; }
+        var res = engineJump(target, delta);
+        seekDiag('seek', nativeSession.kind + '|' + via + '|' + Math.round(from) + '>' + Math.round(target) + '|m=' + (res.method || '-') +
+            '|ok=' + (res.ok ? 1 : 0) + '|r=' + res.ret + (res.err ? '|e=' + res.err : ''));
+        if (!res.ok) {
+            seekCtl.holdTarget = -1;
+            player.currentTime = from;
+            if (via !== 'resume') toast('Перемотка недоступна для этого потока');
+            return false;
+        }
+        if (res.sync) { player.engineTime = target; return true; }
+        seekCtl.busy = true;
+        seekCtl.retried = !!isRetry;
+        seekCtl.target = target;
+        seekCtl.from = from;
+        seekCtl.method = res.method;
+        seekCtl.buffering = false;
+        seekCtl.sentAt = new Date().getTime();
+        clearTimeout(seekCtl.timer);
+        seekCtl.timer = setTimeout(seekWatchdog, SEEK_CONFIRM_MS);
+        return true;
+    }
+
+    /* The jump methods of the running engine, best first. */
+    function seekMethods(fwd, secs) {
+        var kind = nativeSession.kind;
+        var out = [];
+        if ((kind === 'orsay' || kind === 'orsay-sdk') && (nativeSession.av || nativeSession.plugin)) {
+            var av = nativeSession.av;
+            var plugin = nativeSession.plugin;
+            if (plugin && isCallableNative(plugin.Execute)) {
+                out.push({ name: 'plugin', run: function () { return plugin.Execute(fwd ? 'JumpForward' : 'JumpBackward', secs); } });
+            }
+            if (av && isCallableNative(fwd ? av.jumpForward : av.jumpBackward)) {
+                out.push({ name: 'webapis', run: function () { return fwd ? av.jumpForward(secs, noop, noop) : av.jumpBackward(secs, noop, noop); } });
+            }
+        } else if (kind === 'orsay-sef' && nativeSession.sef) {
+            var sef = nativeSession.sef;
+            out.push({ name: 'sef', run: function () { return sef.Execute(fwd ? 'JumpForward' : 'JumpBackward', secs); } });
+        } else if (kind === 'orsay-player' && nativeSession.pl) {
+            var pl = nativeSession.pl;
+            if (isCallableNative(fwd ? pl.JumpForward : pl.JumpBackward)) {
+                out.push({ name: 'player', run: function () { return fwd ? pl.JumpForward(secs) : pl.JumpBackward(secs); } });
+            }
+        }
+        return out;
+    }
+
+    function seekMethodsLeft() {
+        var all = seekMethods(true, 1);
+        var left = 0;
+        for (var i = 0; i < all.length; i++) if (!player.seekBad[all[i].name]) left += 1;
+        return left;
+    }
+
+    /* One method throwing never skips the next (0.4.6 lost the plugin fallback that way). */
+    function engineJump(target, delta) {
+        var kind = nativeSession.kind;
+        if (kind === 'tizen' && window.webapis && window.webapis.avplay) {
+            try {
+                window.webapis.avplay.seekTo(Math.round(target * 1000));
+                return { ok: true, sync: true, method: 'seekTo', ret: '-', err: '' };
+            } catch (eTz) { return { ok: false, sync: false, method: 'seekTo', ret: '-', err: clip(errText(eTz), 60) }; }
+        }
+        if (kind === 'html5' || !kind) {
+            var video = $('lite-video');
+            try {
+                video.currentTime = target;
+                return { ok: true, sync: true, method: 'html5', ret: '-', err: '' };
+            } catch (eV) { return { ok: false, sync: false, method: 'html5', ret: '-', err: clip(errText(eV), 60) }; }
+        }
+        var tries = seekMethods(delta >= 0, Math.max(1, Math.round(Math.abs(delta))));
+        var ordered = [];
+        var errs = [];
+        var i;
+        for (i = 0; i < tries.length; i++) if (!player.seekBad[tries[i].name]) ordered.push(tries[i]);
+        for (i = 0; i < tries.length; i++) if (player.seekBad[tries[i].name]) ordered.push(tries[i]);
+        for (i = 0; i < ordered.length; i++) {
+            var ret;
+            try {
+                ret = ordered[i].run();
+            } catch (e) {
+                errs.push(ordered[i].name + ':' + clip(errText(e), 60));
+                continue;
+            }
+            if (nativeFailed(ret)) { errs.push(ordered[i].name + '=' + String(ret)); continue; }
+            return { ok: true, sync: false, method: ordered[i].name, ret: String(ret), err: errs.join(',') };
+        }
+        return { ok: false, sync: false, method: '', ret: '-', err: errs.join(',') || 'no-method' };
+    }
+
+    /* ←/→ and FF/RW: the first press moves the cursor 10 s, a series (held key / quick presses) speeds up to
+       30 s, 1, 3 and 5 min; the decoder gets ONE jump when the remote has been quiet for SEEK_COMMIT_MS. */
+    function seekPress(dir) {
+        if (!seekable()) { showBar(); return; }
+        var now = new Date().getTime();
+        var continues = seekSeries.pending && seekSeries.dir === dir && now - seekSeries.last <= SEEK_SERIES_MS;
+        if (!seekSeries.pending) {
+            seekSeries.pending = true;
+            seekSeries.delta = 0;
+            seekSeries.target = seekCtl.holdTarget >= 0 ? seekCtl.holdTarget : (player.currentTime || 0);
+        }
+        seekSeries.count = continues ? seekSeries.count + 1 : 0;
+        seekSeries.dir = dir;
+        seekSeries.last = now;
+        var from = seekSeries.target;
+        var next = seekClamp(from + dir * seekStepFor(seekSeries.count));
+        seekSeries.delta += next - from;
+        seekSeries.target = next;
+        renderSeekOsd();
+        updateProgress();
+        showBar();
+        clearTimeout(seekSeries.timer);
+        seekSeries.timer = setTimeout(seekCommitSeries, SEEK_COMMIT_MS);
+    }
+
+    function seekCommitSeries() {
+        clearTimeout(seekSeries.timer);
+        seekSeries.timer = null;
+        if (!seekSeries.pending) return;
+        var target = seekSeries.target;
+        var delta = seekSeries.delta;
+        seekSeries.pending = false;
+        seekSeries.dir = 0;
+        seekSeries.count = 0;
+        if (Math.abs(delta) >= 1) seekTo(target, 'remote');
+        clearTimeout(seekSeries.osdTimer);
+        seekSeries.osdTimer = setTimeout(hideSeekOsd, 900);
+        updateProgress();
+    }
+
+    function formatSeekDelta(delta) {
+        var sign = delta < 0 ? '−' : '+';
+        var value = Math.abs(Math.round(delta));
+        if (value < 60) return sign + value + ' с';
+        var minutes = Math.floor(value / 60);
+        var seconds = value % 60;
+        return sign + minutes + ' мин' + (seconds ? ' ' + seconds + ' с' : '');
+    }
+
+    function renderSeekOsd() {
+        var osd = $('lite-seek-osd');
+        if (!osd) return;
+        clearTimeout(seekSeries.osdTimer);
+        osd.innerHTML = '';
+        osd.appendChild(el('strong', 'lite-seek-delta', formatSeekDelta(seekSeries.delta)));
+        osd.appendChild(el('span', 'lite-seek-at', formatTime(seekSeries.target) + (player.duration > 0 ? ' / ' + formatTime(player.duration) : '')));
+        show(osd);
+    }
+
+    function hideSeekOsd() {
+        var osd = $('lite-seek-osd');
+        if (osd) hide(osd);
+    }
+
+    /* 0.4.7: the duration of the running film from whichever API the engine has; on Orsay it can be 0 until
+       RENDERING_START (7) / the first clock, and a seek before that must not clamp to 0. */
+    function refreshDuration() {
+        var kind = nativeSession.kind;
+        var ms = 0;
+        try {
+            if ((kind === 'orsay' || kind === 'orsay-sdk') && (nativeSession.av || nativeSession.plugin)) {
+                var av = nativeSession.av;
+                if (av && typeof av.getDuration === 'function') ms = Number(av.getDuration()) || 0;
+                if (!(ms > 0) && nativeSession.plugin && isCallableNative(nativeSession.plugin.Execute)) ms = Number(nativeSession.plugin.Execute('GetDuration')) || 0;
+            } else if (kind === 'orsay-sef' && nativeSession.sef) {
+                ms = Number(nativeSession.sef.Execute('GetDuration')) || 0;
+            } else if (kind === 'orsay-player' && nativeSession.pl && isCallableNative(nativeSession.pl.GetDuration)) {
+                ms = Number(nativeSession.pl.GetDuration()) || 0;
+            } else if (kind === 'tizen' && window.webapis && window.webapis.avplay) {
+                ms = Number(window.webapis.avplay.getDuration()) || 0;
+            }
+        } catch (e) { ms = 0; }
+        if (ms > 0 && Math.abs(ms / 1000 - (player.duration || 0)) > 1) {
+            player.duration = ms / 1000;
+            if (player.phase === 'film' && !player.durationLogged) {
+                player.durationLogged = true;
+                reportTvDiag('dur', kind + '|' + Math.round(ms));
+            }
+        }
+        return player.duration || 0;
+    }
+
+    /* 0.4.7: webapis' own onEvent of an AVPlay object (kept once per object): it fills the private
+       iCurrentPlayTime that jumpForward()/jumpBackward() read. */
+    function orsayWebapisHandler(av) {
+        try {
+            if (!av.kinoWebapisOnEvent && typeof av.onEvent === 'function' && av.onEvent !== noop && !av.onEvent.kinoOwn) {
+                av.kinoWebapisOnEvent = av.onEvent;
+            }
+            return av.kinoWebapisOnEvent || null;
+        } catch (e) { return null; }
+    }
+
+    /* Only the clock (14) and the stream info (9) are forwarded: errors / EOS stay with tv-lite alone. */
+    function orsayForwardEvent(handler, av, type, data) {
+        if (!handler || (type !== 14 && type !== 9)) return;
+        try {
+            handler.call(av, type, data);
+        } catch (e) {
+            if (!player.fwdErrLogged) {
+                player.fwdErrLogged = true;
+                reportTvDiag('av_fwd_err', type + '|' + clip(errText(e), 80));
+            }
+        }
     }
 
     function formatTime(seconds) {
@@ -4790,7 +5442,7 @@
         clearTimeout(player.barTimer);
         player.barTimer = setTimeout(function () {
             player.barTimer = null;
-            if (player.paused || player.trackOpen || player.scrubbing || player.problem) return;
+            if (player.paused || player.trackOpen || player.scrubbing || player.problem || seekSeries.pending || progressDrag.active) return;
             var playing = player.phase === 'film' ? player.ready : (player.phase === 'intro' || player.phase === 'ad');
             if (!playing) return;
             addClass(bar, 'is-faded');
@@ -4815,7 +5467,10 @@
     }
 
     function scrubBegin() {
-        if (!(player.ready && player.phase === 'film' && !player.problem && player.duration > 0)) { showBar(); return; }
+        if (seekSeries.pending) seekCommitSeries();
+        if (seekable() && !(player.duration > 0)) refreshDuration();
+        if (seekable() && !(player.duration > 0)) { toast('Длительность ещё неизвестна — перематывайте ← →'); showBar(); return; }
+        if (!(seekable() && player.duration > 0)) { showBar(); return; }
         player.scrubbing = true;
         player.scrubTime = player.currentTime || 0;
         player.scrubRepeat = 0;
@@ -4844,7 +5499,7 @@
     function scrubCommit() {
         var target = player.scrubTime;
         scrubEnd();
-        seek(target - (player.currentTime || 0));
+        seekTo(target, 'scrub');
     }
 
     function updateProgress() {
@@ -4853,7 +5508,7 @@
             var video = $('lite-video');
             if (video) {
                 player.duration = video.duration && video.duration !== Infinity ? video.duration : 0;
-                player.currentTime = video.currentTime || 0;
+                engineClock(video.currentTime || 0);
                 player.paused = !!video.paused;
             }
         }
@@ -4865,6 +5520,7 @@
         }
         var current = player.currentTime || 0;
         $('lite-progress-fill').style.width = duration ? Math.min(1184, Math.round(current / duration * 1184)) + 'px' : '0';
+        renderProgressCursor();
         if (!player.scrubbing) setText($('lite-player-time'), formatTime(current) + ' / ' + formatTime(duration));
         if (!player.barTimer && !hasClass($('lite-player-bar'), 'is-faded')) showBar();  /* controls always get their auto-hide timer */
         setIcon($('lite-player-state'), player.paused ? 'pause' : 'play', 22);
@@ -5128,6 +5784,7 @@
         /* 0.4.0: RENDERING_START (7) → re-read the audio streams (plugin Execute fallback on Orsay) */
         rereadTracksOnRendering();
         trackEpisodeProgress(false);
+        if (player.phase === 'film' && player.resumeAt >= 0) resumeAfterSwitch();
     }
 
     function codecHint(card) {
@@ -5561,7 +6218,7 @@
                         debugLog('info', 'SEF OnEvent(14, ' + ms + ') — playback time running');
                         reportTvDiag('sef_t14', String(ms));
                     }
-                    player.currentTime = ms / 1000;
+                    engineClock(ms / 1000);
                     if (!player.duration) {
                         try { player.duration = (Number(sef.Execute('GetDuration')) || 0) / 1000; } catch (eDur2) {}
                     }
@@ -5654,7 +6311,7 @@
                 var msVal = Number(ms) || 0;
                 noteNativeEvent(14, msVal);
                 if (msVal > 0 && !timeLogged) { timeLogged = true; reportTvDiag('pl_t14', String(msVal)); }
-                player.currentTime = msVal / 1000;
+                engineClock(msVal / 1000);
                 if (!player.duration) {
                     try { player.duration = (Number(pl.GetDuration()) || 0) / 1000; } catch (ePd) {}
                 }
@@ -5911,9 +6568,11 @@
                         }
                         playerProblem('error');
                     };
+                    var webapisOnEvent = orsayWebapisHandler(av);
                     av.onEvent = function (type, data) {
                         if (!live()) return;
                         type = Number(type);
+                        orsayForwardEvent(webapisOnEvent, av, type, data);
                         noteNativeEvent(type, data);
                         if (type !== 14) {
                             debugLog(type >= 1 && type <= 6 ? 'warn' : 'info', 'AVPlay onEvent(' + type + (data !== undefined ? ', ' + data : '') + ')');
@@ -5935,6 +6594,7 @@
                             if (!scaleDone) { var s7 = applyOrsayAvScale(av, grid); scaleDone = !!(s7 && s7.indexOf('none|') !== 0); }
                             player.paused = false;
                             player.ev7 = true;
+                            if (!(player.duration > 0)) refreshDuration();
                             markFrame();
                             updateProgress();
                             showBar();
@@ -5963,7 +6623,7 @@
                                 debugLog('info', 'AVPlay onEvent(14, ' + ms + ') — playback time running');
                                 reportTvDiag('av_t14', String(ms));
                             }
-                            player.currentTime = ms / 1000;
+                            engineClock(ms / 1000);
                             if (!player.duration) {
                                 try { player.duration = (Number(av.getDuration()) || 0) / 1000; } catch (eDur) {}
                             }
@@ -6103,7 +6763,7 @@
                                         debugLog('info', 'AVPlay SDK time running: ' + ms);
                                         reportTvDiag('avsdk_t14', String(ms));
                                     }
-                                    player.currentTime = ms / 1000;
+                                    engineClock(ms / 1000);
                                     if (!player.duration) {
                                         try { player.duration = (Number(av.getDuration ? av.getDuration() : av.duration) || 0) / 1000; } catch (eD) {}
                                     }
@@ -6199,7 +6859,7 @@
                 onbufferingcomplete: function () { if (loadId === player.loadId) { player.paused = false; markFrame(); updateProgress(); } },
                 oncurrentplaytime: function () {
                     if (loadId !== player.loadId) return;
-                    try { player.currentTime = (avp.getCurrentTime() || 0) / 1000; } catch (eT) {}
+                    try { engineClock((avp.getCurrentTime() || 0) / 1000); } catch (eT) {}
                     try { player.duration = (avp.getDuration() || 0) / 1000; } catch (eD) {}
                     updateProgress();
                 },
@@ -7511,6 +8171,13 @@
         player.needsAuth = false;
         player.phase = 'intro';
         player.stream = null;
+        player.baseStreamUrl = '';
+        player.audioOrdinal = 1;
+        player.audioSwitching = false;
+        player.resumeAt = -1;
+        player.seekBad = {};
+        player.seekLogs = 0;
+        player.fwdErrLogged = false;
         player.streamDone = false;
         player.streamError = null;
         player.introConfig = null;
@@ -7600,14 +8267,9 @@
                 return;
             }
             player.stream = stream;
+            player.baseStreamUrl = stream.url;
             player.streamDone = true;
-            if (stream.sessionId) {
-                player.sessionId = stream.sessionId;
-                var every = (stream.heartbeat > 0 ? stream.heartbeat : 30) * 1000;
-                player.heartbeat = setInterval(function () {
-                    if (player.sessionId) api.heartbeat(player.sessionId)['catch'](function () {});
-                }, every);
-            }
+            adoptStreamSession(stream);
             if ((card.play.kind === 'series' || card.play.kind === 'tv') && !player.adPlanStarted) {
                 beginBackgroundAds(id, card.play, stream.adEpisode || null);
             }
@@ -7728,7 +8390,7 @@
     }
 
     function seek(delta) {
-        engineSeek(delta);
+        seekTo((seekCtl.holdTarget >= 0 ? seekCtl.holdTarget : (player.currentTime || 0)) + delta, 'api');
     }
 
     function togglePlay(force) {
@@ -7740,7 +8402,7 @@
     function onPlayerKey(action) {
         if (action === 'back') {
             if (player.scrubbing) { scrubEnd(); return true; }
-            if (player.trackOpen) { closeTrackBar(); return true; }
+            if (player.trackOpen) { closeTrackModal(); return true; }
             closePlayer();
             return true;
         }
@@ -7757,13 +8419,8 @@
             return true;
         }
         if (player.phase === 'intro') return true;
-        if (player.trackOpen) {
-            if (action === 'left') { if (player.trackFocus > 0) player.trackFocus -= 1; renderTrackBar(); showBar(); return true; }
-            if (action === 'right') { if (player.trackFocus < player.tracks.length - 1) player.trackFocus += 1; renderTrackBar(); showBar(); return true; }
-            if (action === 'select') { selectEngineTrack(player.trackFocus); closeTrackBar(); return true; }
-            if (action === 'up') { closeTrackBar(); return true; }
-            return true;
-        }
+        if (player.trackOpen) return onTrackModalKey(action);
+        if (seekSeries.pending && (action === 'select' || action === 'playpause')) { seekCommitSeries(); return true; }
         if (player.scrubbing) {
             if (action === 'left' || action === 'rewind') { scrubMove(-1); return true; }
             if (action === 'right' || action === 'forward') { scrubMove(1); return true; }
@@ -7783,9 +8440,9 @@
         if (action === 'stop') { closePlayer(); return true; }
         if (action === 'playpause') { togglePlay(); return true; }
         if (action === 'play' || action === 'pause') { togglePlay(action); return true; }
-        if (action === 'left' || action === 'rewind') { seek(-SEEK_STEP); return true; }
-        if (action === 'right' || action === 'forward') { seek(SEEK_STEP); return true; }
-        if (action === 'down') { openTrackBar(); return true; }
+        if (action === 'left' || action === 'rewind') { seekPress(-1); return true; }
+        if (action === 'right' || action === 'forward') { seekPress(1); return true; }
+        if (action === 'down') { openTrackModal(); return true; }
         if (action === 'up') { scrubBegin(); return true; }
         return false;
     }
@@ -8175,7 +8832,7 @@
         return hasClass(node, 'lite-card') || hasClass(node, 'lite-menu-item') || hasClass(node, 'lite-btn') ||
             hasClass(node, 'lite-pill') || hasClass(node, 'lite-back') || hasClass(node, 'lite-kb-key') ||
             hasClass(node, 'lite-genre-tile') || hasClass(node, 'lite-progress') || hasClass(node, 'lite-player-audio') ||
-            hasClass(node, 'lite-audio-item');
+            hasClass(node, 'lite-audio-item') || hasClass(node, 'lite-track-item');
     }
 
     function interactiveOf(node) {
@@ -8197,9 +8854,8 @@
             if (id === 'lite-player-back' || id === 'lite-player-retry' || id === 'lite-player-other' ||
                 id === 'lite-ad-skip' || id === 'lite-player-rw' || id === 'lite-player-state' ||
                 id === 'lite-player-ff' || id === 'lite-player-audio' || id === 'lite-progress') return { kind: 'player', id: id };
-            if (player.trackOpen && hasClass(node, 'lite-pill')) {
-                var ti = indexIn($('lite-player-tracks').querySelectorAll('.lite-pill'), node);
-                if (ti >= 0) return { kind: 'track', index: ti };
+            if (player.trackOpen && hasClass(node, 'lite-track-item') && typeof node.liteTrackIndex === 'number') {
+                return { kind: 'track', index: node.liteTrackIndex };
             }
             return null;
         }
@@ -8286,12 +8942,185 @@
             if (t.id === 'lite-player-retry') { player.focusAct = 0; renderPlayerActions(); }
             else if (t.id === 'lite-player-other') { player.focusAct = 1; renderPlayerActions(); }
         } else if (t.kind === 'track') {
-            player.trackFocus = t.index;
-            renderTrackBar();
+            focusTrackItem(t.index);
         }
     }
 
+    /* ── 0.4.7 (TZ 057): the timeline under a pointer — a click anywhere, a drag with a time bubble, a hover preview ──
+       fitScreen() scales #lite-app with CSS zoom; WebKit 537 may report the bar's rect in layout px while clientX is
+       in screen px, so the ratio is computed in whichever space the rect came in. A drag jumps once, on release. */
+    var PROGRESS_W = 1184;
+    var screenScale = 1;
+    var progressDrag = { active: false, moved: false, time: 0, endedAt: 0, touch: false, touchAt: 0 };
+    var PROGRESS_CLICK_COOLDOWN_MS = 500;
+    var PROGRESS_TOUCH_MOUSE_MS = 800;
+
+    /* 0.4.7 (TZ 057 §1.4.1): the browser follows a drag's mouseup with a click on the nearest common ancestor of
+       the mousedown / mouseup targets. Released off #lite-progress, that click has no target and used to pause the
+       film like a click on the picture; the release already jumped, so such a click must do nothing. */
+    function progressDragJustEnded() {
+        return progressDrag.endedAt > 0 && new Date().getTime() - progressDrag.endedAt < PROGRESS_CLICK_COOLDOWN_MS;
+    }
+
+    function progressRatioAt(node, clientX) {
+        if (!node || typeof clientX !== 'number' || !node.getBoundingClientRect) return -1;
+        var rect = node.getBoundingClientRect();
+        if (!rect || !(rect.width > 0)) return -1;
+        var x = clientX;
+        var scale = screenScale > 0 ? screenScale : 1;
+        if (Math.abs(scale - 1) > 0.01 && Math.abs(rect.width - PROGRESS_W) < Math.abs(rect.width - PROGRESS_W * scale)) x = clientX / scale;
+        var ratio = (x - rect.left) / rect.width;
+        return ratio < 0 ? 0 : (ratio > 1 ? 1 : ratio);
+    }
+
+    function progressTimeAt(event) {
+        var duration = player.duration || 0;
+        if (!(duration > 0) || !event) return -1;
+        var ratio = progressRatioAt($('lite-progress'), event.clientX);
+        return ratio < 0 ? -1 : ratio * duration;
+    }
+
+    function nodeWithin(node, id) {
+        while (node && node !== document.body && node.nodeType === 1) {
+            if (node.id === id) return true;
+            node = node.parentNode;
+        }
+        return false;
+    }
+
+    function hudHidden() {
+        return hasClass($('lite-player-bar'), 'is-faded');
+    }
+
+    function renderProgressCursor() {
+        if (player.scrubbing) return;
+        var cursor = $('lite-progress-cursor');
+        if (!cursor) return;
+        var duration = player.duration || 0;
+        var at = progressDrag.active ? progressDrag.time : (seekSeries.pending ? seekSeries.target : -1);
+        if (at < 0 || !(duration > 0)) { addClass(cursor, 'is-hidden'); return; }
+        cursor.style.left = Math.max(0, Math.min(PROGRESS_W - 4, Math.round(at / duration * PROGRESS_W) - 2)) + 'px';
+        removeClass(cursor, 'is-hidden');
+    }
+
+    function renderProgressPreview(at) {
+        var preview = $('lite-progress-preview');
+        if (!preview) return;
+        var duration = player.duration || 0;
+        if (!(at >= 0) || !(duration > 0)) { addClass(preview, 'is-hidden'); return; }
+        var x = Math.round(at / duration * PROGRESS_W);
+        preview.style.left = Math.max(48, Math.min(PROGRESS_W - 48, x)) + 'px';
+        setText(preview, formatTime(at));
+        removeClass(preview, 'is-hidden');
+    }
+
+    function onProgressPointer(event) {
+        if (progressDrag.active) {
+            var at = progressTimeAt(event);
+            if (at >= 0) {
+                progressDrag.time = at;
+                progressDrag.moved = true;
+                renderProgressPreview(at);
+                renderProgressCursor();
+                showBar();
+            }
+            return;
+        }
+        if (seekable() && !player.trackOpen && !hudHidden() && nodeWithin(event.target || event.srcElement, 'lite-progress')) {
+            renderProgressPreview(progressTimeAt(event));
+        } else {
+            renderProgressPreview(-1);
+        }
+    }
+
+    function onPointerDown(event) {
+        if (state.mode !== 'player' || player.trackOpen || !seekable() || hudHidden()) return;
+        /* the compatibility mousedown a browser may still synthesise after a timeline touch must not jump twice */
+        if (!event.liteTouch && new Date().getTime() - progressDrag.touchAt < PROGRESS_TOUCH_MOUSE_MS) return;
+        if (!nodeWithin(event.target || event.srcElement, 'lite-progress')) return;
+        var at = progressTimeAt(event);
+        if (at < 0) return;
+        if (seekSeries.pending) { clearTimeout(seekSeries.timer); seekSeries.pending = false; hideSeekOsd(); }
+        progressDrag.active = true;
+        progressDrag.moved = false;
+        progressDrag.touch = !!event.liteTouch;
+        progressDrag.time = at;
+        renderProgressPreview(at);
+        renderProgressCursor();
+        showBar();
+        if (event.preventDefault) event.preventDefault();
+    }
+
+    function onPointerUp(event) {
+        if (!progressDrag.active) return;
+        /* a touch drag ends on touchend only: a stray mouseup must not cut it short */
+        if (progressDrag.touch && !event.liteTouch) return;
+        progressDrag.active = false;
+        progressDrag.touch = false;
+        var at = progressTimeAt(event);
+        if (at < 0) at = progressDrag.time;
+        progressDrag.endedAt = new Date().getTime();
+        renderProgressCursor();
+        if (event.liteTouch || !nodeWithin(event.target || event.srcElement, 'lite-progress')) renderProgressPreview(-1);
+        seekTo(at, progressDrag.moved ? 'drag' : 'click');
+    }
+
+    /* 0.4.7 (TZ 057 §1.4.2): touch screens (tablets, touch TVs) drive the same timeline drag as the pointer.
+       The listeners sit on #lite-progress itself (element listeners are not passive, so preventDefault() keeps the
+       page from scrolling and cancels the compatibility mouse events + click); touches always target the element
+       they started on, so touchmove / touchend reach it even when the finger leaves the bar. ES5 only. */
+    function touchPointer(event, ended) {
+        var list = event ? (ended ? event.changedTouches : event.touches) : null;
+        var touch = list && list.length ? list[0] : null;
+        return {
+            liteTouch: true,
+            clientX: touch ? touch.clientX : undefined,
+            clientY: touch ? touch.clientY : undefined,
+            target: event ? (event.target || event.srcElement) : null,
+            preventDefault: function () { if (event && event.preventDefault) event.preventDefault(); }
+        };
+    }
+
+    function onProgressTouchStart(event) {
+        if (progressDrag.active || (event.touches && event.touches.length > 1)) return;
+        onPointerDown(touchPointer(event, false));
+    }
+
+    function onProgressTouchMove(event) {
+        if (!progressDrag.active || !progressDrag.touch) return;
+        onProgressPointer(touchPointer(event, false));
+        if (event.preventDefault) event.preventDefault();
+    }
+
+    function onProgressTouchEnd(event) {
+        if (!progressDrag.active || !progressDrag.touch) return;
+        progressDrag.touchAt = new Date().getTime();
+        onPointerUp(touchPointer(event, true));
+        if (event.preventDefault) event.preventDefault();
+    }
+
+    function onProgressTouchCancel() {
+        if (!progressDrag.active || !progressDrag.touch) return;
+        progressDrag.active = false;
+        progressDrag.touch = false;
+        progressDrag.moved = false;
+        progressDrag.touchAt = new Date().getTime();
+        renderProgressCursor();
+        renderProgressPreview(-1);
+    }
+
+    function bindProgressTouch(on) {
+        var bar = $('lite-progress');
+        if (!bar || !bar.addEventListener) return;
+        var method = on ? 'addEventListener' : 'removeEventListener';
+        bar[method]('touchstart', onProgressTouchStart, false);
+        bar[method]('touchmove', onProgressTouchMove, false);
+        bar[method]('touchend', onProgressTouchEnd, false);
+        bar[method]('touchcancel', onProgressTouchCancel, false);
+    }
+
     function onPointerMove(event) {
+        if (state.mode === 'player') onProgressPointer(event);
         var x = event.clientX;
         var y = event.clientY;
         if (x === pointer.x && y === pointer.y) return;
@@ -8309,9 +9138,23 @@
     function onPointerClick(event) {
         /* Some TVs follow OK on the D-pad with a synthetic click at the last pointer position: the key already acted. */
         if (new Date().getTime() - pointer.keyAt < 400) return;
+        /* 0.4.7 (TZ 057 §1.4.1): the click after a timeline drag / tap (even one released off the bar) never pauses */
+        if (state.mode === 'player' && (progressDrag.active || progressDragJustEnded())) { showBar(); return; }
         /* 0.4.0: a click on the bookmark flag of a poster toggles Кинотека and does not open the card */
         var flagHit = state.mode !== 'player' ? flagOfNode(event.target || event.srcElement) : null;
         if (flagHit && flagHit.liteCard) { toggleCardFlag(flagHit.liteCard); return; }
+        if (state.mode === 'player' && player.trackOpen) {
+            var trackHit = interactiveOf(event.target || event.srcElement);
+            if (trackHit && hasClass(trackHit, 'lite-track-item') && typeof trackHit.liteTrackIndex === 'number') {
+                trackModal.index = trackHit.liteTrackIndex;
+                chooseTrackOption(trackModal.options[trackModal.index]);
+            } else if (!nodeWithin(event.target || event.srcElement, 'lite-track-card')) {
+                closeTrackModal();
+            }
+            return;
+        }
+        /* 0.4.7: wake-HUD-first — a click while the film HUD is hidden only shows it (no pause, no jump) */
+        if (state.mode === 'player' && player.phase === 'film' && !player.problem && hudHidden()) { showBar(); return; }
         if (audioModal.open) {
             var audioHit = interactiveOf(event.target || event.srcElement);
             if (audioHit && hasClass(audioHit, 'lite-audio-item')) {
@@ -8324,31 +9167,27 @@
         var node = interactiveOf(event.target || event.srcElement);
         var t = node ? locateTarget(node) : null;
         if (!t) {
-            /* a click on the picture itself pauses / resumes, like OK on the D-pad */
+            /* a click on the picture (HUD shown) pauses / resumes, like OK on the D-pad */
             if (state.mode === 'player' && !player.problem) { onPlayerKey('select'); }
             return;
         }
         focusTarget(t);
         if (t.kind === 'player' && t.id === 'lite-player-back') { closePlayer(); return; }
         if (t.kind === 'player' && t.id === 'lite-ad-skip') { if (player.adCanSkip) advanceFromCommercial('skip'); return; }
-        if (t.kind === 'player' && t.id === 'lite-player-rw') { if (player.phase === 'film' && !player.problem) seek(-SEEK_STEP); showBar(); return; }
-        if (t.kind === 'player' && t.id === 'lite-player-ff') { if (player.phase === 'film' && !player.problem) seek(SEEK_STEP); showBar(); return; }
+        if (t.kind === 'player' && t.id === 'lite-player-rw') { if (player.phase === 'film' && !player.problem) seekPress(-1); showBar(); return; }
+        if (t.kind === 'player' && t.id === 'lite-player-ff') { if (player.phase === 'film' && !player.problem) seekPress(1); showBar(); return; }
         if (t.kind === 'player' && t.id === 'lite-player-state') { if (!player.problem) togglePlay(); showBar(); return; }
-        if (t.kind === 'player' && t.id === 'lite-player-audio') { if (!player.problem) { if (player.trackOpen) closeTrackBar(); else openTrackBar(); } return; }
+        if (t.kind === 'player' && t.id === 'lite-player-audio') { if (!player.problem) { if (player.trackOpen) closeTrackModal(); else openTrackModal(); } return; }
         if (t.kind === 'player' && t.id === 'lite-progress') {
-            if (player.ready && player.phase === 'film' && !player.problem && player.duration > 0 && typeof event.clientX === 'number' && node.getBoundingClientRect) {
-                var rect = node.getBoundingClientRect();
-                if (rect && rect.width > 0) {
-                    var ratio = (event.clientX - rect.left) / rect.width;
-                    if (ratio < 0) ratio = 0;
-                    if (ratio > 1) ratio = 1;
-                    seek(ratio * player.duration - player.currentTime);
-                }
+            /* the drag (mousedown → mouseup) already jumped; a remote that only sends click jumps here */
+            if (new Date().getTime() - progressDrag.endedAt > 500 && seekable()) {
+                var clickAt = progressTimeAt(event);
+                if (clickAt >= 0) seekTo(clickAt, 'click');
             }
             showBar();
             return;
         }
-        if (t.kind === 'track') { selectEngineTrack(t.index); closeTrackBar(); return; }
+        if (t.kind === 'track') { chooseTrackOption(trackModal.options[t.index]); return; }
         if (t.kind === 'pro') { onProKey('select'); return; }
         dispatchKey('select');
     }
@@ -8429,9 +9268,9 @@
         play: function () { enginePlayPause('play'); },
         pause: function () { enginePlayPause('pause'); },
         resume: function () { enginePlayPause('play'); },
-        seek: function (seconds) { engineSeek((Number(seconds) || 0) - (player.currentTime || 0)); },
+        seek: function (seconds) { seekTo(Number(seconds) || 0, 'adapter'); },
         getTracks: function () { return { audio: player.tracks.slice(0), text: [] }; },
-        setAudio: function (index) { selectEngineTrack(index); },
+        setAudio: function (index) { return selectEngineTrack(index, false); },
         setSubtitle: function () { return false; },
         stop: function () { engineDetach(); setNativePlane(false); },
         engine: function () { return nativeSession.kind; }
@@ -8702,6 +9541,9 @@
         if (BRIDGE && BRIDGE.authenticated && !tvToken) resumeOrPair();
         document.addEventListener('mousemove', onPointerMove, false);
         document.addEventListener('click', onPointerClick, false);
+        document.addEventListener('mousedown', onPointerDown, false);
+        document.addEventListener('mouseup', onPointerUp, false);
+        bindProgressTouch(true);
         document.addEventListener('mousewheel', onPointerWheel, false);
         document.addEventListener('wheel', onPointerWheel, false);
         window.addEventListener('resize', fitScreen, false);
@@ -8731,6 +9573,9 @@
         window.removeEventListener('beforeunload', onSeamAudioExit, false);
         document.removeEventListener('mousemove', onPointerMove, false);
         document.removeEventListener('click', onPointerClick, false);
+        document.removeEventListener('mousedown', onPointerDown, false);
+        document.removeEventListener('mouseup', onPointerUp, false);
+        bindProgressTouch(false);
         document.removeEventListener('mousewheel', onPointerWheel, false);
         document.removeEventListener('wheel', onPointerWheel, false);
         clearAdTimers();

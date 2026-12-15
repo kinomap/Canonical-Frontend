@@ -13,6 +13,28 @@ from test_tv_bridge import _js_function
 NODE = shutil.which('node')
 needs_node = pytest.mark.skipif(not NODE, reason='node is not installed')
 
+# 0.4.7 (TZ 057): the in-player «Аудио» popup may blur only inside this @supports block — WebKit 537 (Orsay)
+# knows neither @supports nor backdrop-filter and skips the whole block, so it keeps the solid rgba plate.
+BLUR_SUPPORTS = '@supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {'
+
+
+def _without_blur_supports(css):
+    out = css
+    while BLUR_SUPPORTS in out:
+        start = out.index(BLUR_SUPPORTS)
+        depth = 0
+        for pos in range(start + len(BLUR_SUPPORTS) - 1, len(out)):
+            if out[pos] == '{':
+                depth += 1
+            elif out[pos] == '}':
+                depth -= 1
+                if depth == 0:
+                    out = out[:start] + out[pos + 1:]
+                    break
+        else:
+            raise AssertionError('unbalanced @supports block')
+    return out
+
 
 def _read(name):
     return (ASSETS / name).read_text(encoding='utf-8')
@@ -25,7 +47,7 @@ def _css_block(css, selector):
 
 
 def test_version_is_042():
-    assert __version__ == '0.4.6'
+    assert __version__ == '0.4.7'
 
 
 # ------------------------------------------------------------- 1. audio popup --------------------------------
@@ -112,7 +134,12 @@ def test_description_plate_arrow_and_scroll_exist_without_unsafe_css():
     assert '#edf2f7' in text and 'font-size: 18px' in text and 'line-height: 26px' in text and '-webkit-line-clamp: 3' in text
     assert 'max-height: none' in _css_block(css, '.lite-details-overview.is-expanded')
     bare = re.sub(r'/\*.*?\*/', '', css, flags=re.S)
-    assert 'backdrop-filter' not in bare and 'var(' not in bare and 'clamp(' not in bare
+    # 0.4.7 (TZ 057): blur only inside the @supports block of the in-player audio popup (WebKit 537 skips it)
+    assert 'var(' not in bare and 'clamp(' not in bare
+    assert 'backdrop-filter' not in _without_blur_supports(bare)
+    supports = bare[bare.index(BLUR_SUPPORTS):]
+    assert '.lite-track-card' in supports[:400] and 'blur(18px)' in supports[:400]
+    assert 'backdrop-filter' not in _css_block(css, '.lite-track-card') and 'rgba(15, 23, 42, 0.8)' in _css_block(css, '.lite-track-card')
     assert 'id="lite-act-overview"' in html and 'id="lite-details-overview-card"' in html
     assert 'id="lite-details-sheet"' in html and '-webkit-transition: -webkit-transform' in css
     js = _read('tv-lite.js')

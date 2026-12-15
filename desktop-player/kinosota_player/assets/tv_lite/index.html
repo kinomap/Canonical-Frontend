@@ -11,7 +11,7 @@
   Lampa-grade Smart TV interface for 2012–2017 Smart TVs (Samsung Orsay WebKit 537, LG Netcast/webOS, Android boxes).
   Strict ES5, hardware accelerated CSS without backdrop-filter, XHR with Promise polyfill.
 -->
-<link rel="stylesheet" href="tv-lite.css?v=41">
+<link rel="stylesheet" href="tv-lite.css?v=42">
 </head>
 <body>
 <!-- Samsung Orsay (2012-2014) core Infolink objects declared statically and off-screen (Lampa core/orsay.js parity).
@@ -189,17 +189,25 @@
         </div>
         <div id="lite-player-bar" class="lite-player-bar">
             <div id="lite-player-title" class="lite-player-title"></div>
-            <div id="lite-progress" class="lite-progress"><div id="lite-progress-fill" class="lite-progress-fill"></div><div id="lite-progress-cursor" class="lite-progress-cursor is-hidden"></div></div>
+            <div id="lite-progress" class="lite-progress"><div id="lite-progress-fill" class="lite-progress-fill"></div><div id="lite-progress-cursor" class="lite-progress-cursor is-hidden"></div><div id="lite-progress-preview" class="lite-progress-preview is-hidden"></div></div>
             <div class="lite-player-row">
-                <span id="lite-player-rw" class="lite-btn lite-player-ctrl">−30с</span>
+                <span id="lite-player-rw" class="lite-btn lite-player-ctrl">−10с</span>
                 <span id="lite-player-state" class="lite-btn lite-player-ctrl lite-player-state"><svg class="lite-ico lite-ico-play" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg></span>
-                <span id="lite-player-ff" class="lite-btn lite-player-ctrl">+30с</span>
+                <span id="lite-player-ff" class="lite-btn lite-player-ctrl">+10с</span>
                 <span id="lite-player-time" class="lite-player-time">0:00 / 0:00</span>
-                <span id="lite-player-audio" class="lite-player-audio is-hidden"></span>
+                <span id="lite-player-audio" class="lite-btn lite-player-audio is-hidden">Аудио</span>
                 <span id="lite-player-engine" class="lite-player-engine"></span>
-                <span id="lite-player-hint" class="lite-player-hint">OK — пауза · ← → — 30 сек · ▲ — точная перемотка · ▼ — звук · Назад — выход</span>
+                <span id="lite-player-hint" class="lite-player-hint">OK — пауза · ← → — перемотка · ▲ — точная · ▼ — озвучка · Назад — выход</span>
             </div>
-            <div id="lite-player-tracks" class="lite-player-tracks is-hidden"></div>
+        </div>
+        <!-- 0.4.7 (TZ 057): the seek series OSD and the in-player «Аудио» popup (replaces the 0.4.x strip under the bar) -->
+        <div id="lite-seek-osd" class="lite-seek-osd is-hidden"></div>
+        <div id="lite-track-modal" class="lite-track-modal is-hidden">
+            <div id="lite-track-card" class="lite-track-card">
+                <div class="lite-track-head"><span class="lite-track-title">Озвучка и звук</span><span id="lite-track-more" class="lite-track-more"></span></div>
+                <div id="lite-track-list" class="lite-track-list"></div>
+                <div class="lite-track-hint">▲ ▼ — выбор · OK — включить · Назад — закрыть</div>
+            </div>
         </div>
     </div>
 
@@ -273,6 +281,6 @@
     <div id="lite-toast" class="lite-toast is-hidden"></div>
 </div>
 <script src="bridge-config.js"></script>
-<script src="tv-lite.js?v=41"></script>
+<script src="tv-lite.js?v=42"></script>
 </body>
 </html>

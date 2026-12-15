@@ -2103,6 +2103,7 @@ function lastWatchedEpisode() { return null; }
 function trackEpisodeProgress() {}
 function torrentNeedsPreparation(sel) { return !sel; }
 function stopPrepPoll() {}
+function playerAudioMeta() { return []; }  // 0.4.7: the in-player audio popup metadata (not under test here)
 var api = {
     torrentSources: function () { return Promise.resolve({ episodes: [{ season: 1, episode: 1 }, { season: 2, episode: 3 }, { season: 2, episode: 4 }] }); },
     torrentTicket: function (body) { tickets.push(JSON.parse(JSON.stringify(body))); if (failSource && body.source_id) return Promise.reject(new Error('file_not_found')); return Promise.resolve({ stream_url: 'https://node/x' }); },
@@ -2391,7 +2392,7 @@ def test_copy_tv_log_button_puts_a_clean_timeline_on_the_clipboard_and_in_the_lo
         w.tv.diag_button.click()
     text = QApplication.clipboard().text()
     lines = text.splitlines()
-    assert lines[0].startswith('KINOSOTA Player 0.4.6') and 'intro_open' in lines[1] and lines[2].split()[0] == '1480'
+    assert lines[0].startswith('KINOSOTA Player 0.4.7') and 'intro_open' in lines[1] and lines[2].split()[0] == '1480'
     assert 'veil_fade' in lines[3] and lines[3].split()[0] == '6600' and 'ms=650' in lines[3]
     assert 'SECRET' not in text and 'tg-node' not in text and 'abc' not in text
     assert '3' in w.tv.message.text() and 'SECRET' not in caplog.text and 'intro_ev7_frame' in caplog.text
@@ -2976,8 +2977,8 @@ def test_pre_roll_ends_at_duration_minus_quarter_second_and_pre_eos_is_scheduled
 def test_version_is_040_and_the_tv_lite_cache_busters_move():
     from kinosota_player import __version__
     html = (ASSETS / 'index.html').read_text(encoding='utf-8')
-    assert __version__ == '0.4.6'
-    assert 'tv-lite.js?v=41' in html and 'tv-lite.css?v=41' in html and 'v=40' not in html and 'v=16' not in html
+    assert __version__ == '0.4.7'
+    assert 'tv-lite.js?v=42' in html and 'tv-lite.css?v=42' in html and 'v=41' not in html and 'v=16' not in html
 
 
 def test_diag_timeline_is_split_per_play_and_pc_events_land_on_the_tv_clock():
@@ -3438,3 +3439,63 @@ def test_catalogue_kinoteka_paths_stay_inside_the_allow_list(rig):
         status, _, _ = call(bridge, 'PUT', '/tv/%s/api/v1/%s' % (k, bad), body={})
         assert status in (404, 400), bad
     assert up.requests == []
+
+
+# ---------------- 0.4.7 (TZ 057): ?a=N variant of a registered film ----------------
+def test_047_media_variant_registers_the_node_stream_with_a_n_under_a_new_opaque_id(rig):
+    bridge, up = rig('tok')
+    seen = []
+    film_upstream(up, seen)
+    bridge.start()
+    k = bridge.key
+    media_id = bridge.registry.register(NODE + '/stream/film?token=SIGNED&a=3')
+    bridge.remember_media_role(media_id, 'film')
+    status, _, data = call(bridge, 'POST', '/tv/%s/api/v1/bridge/media-variant' % k, body={'media_id': media_id, 'a': 2}, headers=TV)
+    assert status == 200
+    reply = json.loads(data.decode('utf-8'))
+    variant_path = reply['video_url']
+    assert variant_path.startswith('/tv/%s/media/' % k) and 'http' not in variant_path and 'SIGNED' not in variant_path
+    variant_id = variant_path.rsplit('/', 1)[1]
+    assert variant_id != media_id and bridge.media_role(variant_id) == 'film'
+    upstream = bridge.registry.lookup(variant_id)
+    assert upstream.startswith(NODE + '/stream/film?') and 'token=SIGNED' in upstream and upstream.count('a=') == 1 and upstream.endswith('a=2')
+    status, headers, body = call(bridge, 'GET', variant_path, headers={'Range': 'bytes=0-99'})
+    assert status == 206 and body == FILM[:100] and 'a=2' in str(seen[-1].url)
+    # a=1 is the file as it is (no a=), the warm head of the base id stays valid
+    reply1 = as_json(call(bridge, 'POST', '/tv/%s/api/v1/bridge/media-variant' % k, body={'media_id': media_id, 'a': 1}, headers=TV))
+    assert 'a=' not in bridge.registry.lookup(reply1['video_url'].rsplit('/', 1)[1])
+    events = [e['e'] for e in as_json(call(bridge, 'GET', '/tv/%s/api/v1/bridge/diag' % k, headers=TV))['events']]
+    assert 'media_variant' in events
+
+
+def test_047_media_variant_refuses_anything_but_a_registered_node_stream(rig):
+    bridge, up = rig('tok')
+    bridge.start()
+    k = bridge.key
+    path = '/tv/%s/api/v1/bridge/media-variant' % k
+    film = bridge.registry.register(NODE + '/stream/film')
+    poster = bridge.registry.register(NODE + '/files/poster.jpg')
+    assert poster and film
+    assert call(bridge, 'POST', path, body={'media_id': 'nope', 'a': 2}, headers=TV)[0] == 404
+    assert call(bridge, 'POST', path, body={'media_id': poster, 'a': 2}, headers=TV)[0] == 409
+    for bad in (0, -1, 33, 'x', None, 2.5e9):
+        assert call(bridge, 'POST', path, body={'media_id': film, 'a': bad}, headers=TV)[0] == 409
+    assert call(bridge, 'POST', path, body={'media_id': film, 'a': 2})[0] in (401, 403)
+    assert not [r for r in up.requests if r.url.host == 'tg-node-1.scenrix.com']
+
+
+def test_047_media_audio_variant_helper():
+    from kinosota_player.tv_bridge import media_audio_variant
+    assert media_audio_variant(NODE + '/stream/abc', 2) == NODE + '/stream/abc?a=2'
+    assert media_audio_variant(NODE + '/stream/abc?exp=1&sig=z&a=4', '3') == NODE + '/stream/abc?exp=1&sig=z&a=3'
+    assert media_audio_variant(NODE + '/stream/abc?a=4#x', 1) == NODE + '/stream/abc'
+    assert media_audio_variant('http://tg-node-1.scenrix.com/stream/abc', 2) is None
+    assert media_audio_variant(NODE + '/stream/abc/extra', 2) is None
+    assert media_audio_variant(NODE + '/files/abc', 2) is None
+    assert media_audio_variant(NODE + '/stream/abc', 0) is None and media_audio_variant(NODE + '/stream/abc', 33) is None
+
+
+def test_047_media_upstream_read_timeout_covers_a_cold_torrent_range():
+    src = (ASSETS.parent.parent / 'tv_bridge.py').read_text(encoding='utf-8')
+    assert bridge_module.MEDIA_READ_TIMEOUT >= 60
+    assert 'timeout=httpx.Timeout(30.0, connect=10.0, read=MEDIA_READ_TIMEOUT)' in src
