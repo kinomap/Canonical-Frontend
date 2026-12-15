@@ -9,6 +9,7 @@ import TorrentNodeCache from '../components/TorrentNodeCache.vue'
 import MediaVpsGuide from '../components/MediaVpsGuide.vue'
 import TorrentServices from '../components/TorrentServices.vue'
 import NodeReleaseUpdates from '../components/NodeReleaseUpdates.vue'
+import { type AssignedSession, degradedReasonText, reasonText, leaseProtocolMissing } from '../lib/mediaNodeView'
 
 const route = useRoute()
 const router = useRouter()
@@ -32,6 +33,10 @@ interface NodeDetail {
   created_at: string; updated_at: string
   node_version?: string | null; node_commit?: string | null; deployment_status?: string | null
   provisioned?: boolean; ssh_username?: string | null; ssh_port?: number | null; ssh_host_key_fingerprint?: string | null
+  // 0.5.6 exclusive session leases / dynamic balancing diagnostics (backend-computed)
+  routing_eligible?: boolean; routing_exclusion_reasons?: string[]; heartbeat_freshness_seconds?: number
+  session_slots?: number; sessions_releasing?: number; sessions_assigned?: AssignedSession[]
+  degraded_reasons?: string[]; degraded_details?: string[]; session_lease_protocol?: number | null
 }
 
 interface TelemetryNode {
@@ -239,10 +244,36 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
       <!-- ── Session Capacity ── -->
       <section class="nd-section" v-if="node.profile!=='torrent'">
         <h2 class="nd-section-title">Session Capacity</h2>
+        <div v-if="node.degraded_reasons?.length" class="nd-diag" role="status" data-test="node-degraded">
+          <strong>Почему нода не HEALTHY</strong>
+          <ul>
+            <li v-for="code in node.degraded_reasons" :key="code">{{ degradedReasonText(code) }}</li>
+          </ul>
+          <ul v-if="node.degraded_details?.length" class="nd-diag-details">
+            <li v-for="(d, i) in node.degraded_details" :key="i">{{ d }}</li>
+          </ul>
+        </div>
+        <div v-if="node.routing_eligible === false && node.routing_exclusion_reasons?.length" class="nd-diag nd-diag-muted" data-test="node-routing-excluded">
+          <strong>Исключена из маршрутизации</strong>
+          <ul>
+            <li v-for="code in node.routing_exclusion_reasons" :key="code">{{ reasonText(code, node.heartbeat_freshness_seconds) }}</li>
+          </ul>
+        </div>
+        <div v-if="leaseProtocolMissing(node)" class="nd-scale-warn" data-test="node-legacy-lease">
+          ⚠ Агент ноды не сообщает протокол аренды сессий 0.5.6 — обновите ноду через Redeploy, иначе балансировщик не выдаст ей сессии.
+        </div>
         <div class="nd-info-grid">
           <div class="nd-info">
-            <span class="nd-info-label">Assigned Sessions</span>
+            <span class="nd-info-label">Leased Sessions</span>
             <span class="nd-info-val">{{ node.sessions_connected }}</span>
+          </div>
+          <div class="nd-info">
+            <span class="nd-info-label">Session Slots</span>
+            <span class="nd-info-val" :class="{ 'nd-sess-warn': (node.session_slots ?? 0) === 0 }" data-test="node-session-slots">{{ node.session_slots ?? 0 }}</span>
+          </div>
+          <div class="nd-info" v-if="node.sessions_releasing">
+            <span class="nd-info-label">Releasing</span>
+            <span class="nd-info-val nd-sess-warn">{{ node.sessions_releasing }}</span>
           </div>
           <div class="nd-info">
             <span class="nd-info-label">Healthy Sessions</span>
@@ -262,6 +293,10 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
             <span class="nd-info-label">Target Egress</span>
             <span class="nd-info-val">{{ node.target_egress_mbps || '—' }} Mbps</span>
           </div>
+          <div class="nd-info">
+            <span class="nd-info-label">Lease Protocol</span>
+            <span class="nd-info-val">{{ node.session_lease_protocol ?? '—' }}</span>
+          </div>
           <div class="nd-info" v-if="node.sessions_additional > 0">
             <span class="nd-info-label">Additional Needed</span>
             <span class="nd-info-val nd-sess-warn">+{{ node.sessions_additional }} sessions</span>
@@ -274,8 +309,25 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
 
       <!-- ── Sessions ── -->
       <section class="nd-section" v-if="node.profile!=='torrent'">
-        <h2 class="nd-section-title">Assigned Sessions ({{ sessions.length }})</h2>
-        <div v-if="sessions.length === 0" class="nd-empty">No sessions assigned to this node.</div>
+        <h2 class="nd-section-title">Assigned Sessions ({{ node.sessions_assigned ? node.sessions_assigned.length : sessions.length }})</h2>
+        <!-- 0.5.6: the backend lists the node's leases (ASSIGNED + RELEASING) with epoch and last error. -->
+        <template v-if="node.sessions_assigned">
+          <div v-if="node.sessions_assigned.length === 0" class="nd-empty">No sessions leased to this node.</div>
+          <table v-else class="nd-table" data-test="node-leases">
+            <thead><tr><th>Account</th><th>Lease</th><th>Epoch</th><th>Health</th><th>Streams</th><th>Last error</th></tr></thead>
+            <tbody>
+              <tr v-for="s in node.sessions_assigned" :key="s.id" @click="router.push(`/media-sessions/${s.id}`)" class="nd-table-row">
+                <td>{{ s.account }}</td>
+                <td><span class="nd-badge-sm" :class="s.lease_state === 'ASSIGNED' ? 'st-healthy' : 'st-warn'">{{ s.lease_state }}</span></td>
+                <td class="nd-mono">{{ s.lease_epoch }}</td>
+                <td><span class="nd-badge-sm" :class="statusClass(s.health || 'UNKNOWN')">{{ s.health || 'UNKNOWN' }}</span></td>
+                <td>{{ s.active_streams }} / {{ s.max_streams }}</td>
+                <td class="nd-err-cell">{{ s.last_error || '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </template>
+        <div v-else-if="sessions.length === 0" class="nd-empty">No sessions assigned to this node.</div>
         <table v-else class="nd-table">
           <thead><tr><th>Phone / Account</th><th>Status</th><th>Health</th><th>Streams</th></tr></thead>
           <tbody>
@@ -415,4 +467,10 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
   font-size: 12px; color: var(--ui-warning); font-weight: 500;
 }
 .nd-stale { color: var(--ui-warning); font-style: italic; }
+.nd-diag { margin-bottom: 0.6rem; padding: 0.6rem 0.8rem; border-radius: var(--ui-radius); background: var(--ui-warning-bg); color: var(--ui-warning); font-size: 13px; overflow-wrap: anywhere; }
+.nd-diag ul { margin: 0.3rem 0 0; padding-left: 1.1rem; }
+.nd-diag-details { color: var(--ui-secondary); font-size: 12px; }
+.nd-diag-muted { background: var(--ui-surface); color: var(--ui-secondary); }
+.nd-mono { font-family: var(--k-mono, monospace); font-size: 12px; }
+.nd-err-cell { max-width: 260px; overflow-wrap: anywhere; color: var(--ui-danger); font-size: 12px; }
 </style>

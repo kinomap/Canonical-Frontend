@@ -8,7 +8,8 @@ import RemoveMediaNodeModal from '../components/RemoveMediaNodeModal.vue'
 import RedeployMediaNodeModal from '../components/RedeployMediaNodeModal.vue'
 import {
   type MediaNodeRow, viewState, routingSummary, reasonText, stateClass,
-  formatAge, endpointOf, versionOf,
+  formatAge, endpointOf, versionOf, isTelegramNode, sessionSlotsSummary,
+  degradedReasonText, leaseProtocolMissing,
 } from '../lib/mediaNodeView'
 
 const router = useRouter()
@@ -214,6 +215,9 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
           </div>
           <div class="mn-cell" role="cell" data-label="Health">
             <span class="mn-badge" :class="stateClass(node.health_status)" data-test="health">{{ node.health_status }}</span>
+            <ul v-if="node.degraded_reasons?.length" class="mn-reasons" data-test="degraded-reasons">
+              <li v-for="code in node.degraded_reasons" :key="code">{{ degradedReasonText(code) }}</li>
+            </ul>
           </div>
           <div class="mn-cell" role="cell" data-label="Heartbeat">
             <span :class="{ 'mn-warn-text': node.heartbeat_age_seconds == null || (node.heartbeat_age_seconds > (node.heartbeat_freshness_seconds || 90)) }">
@@ -223,8 +227,13 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
           <div class="mn-cell" role="cell" data-label="Streams">
             {{ node.active_streams }} / {{ node.effective_stream_capacity ?? 0 }}
             <div class="mn-node-sub">{{ node.available_capacity ?? 0 }} free</div>
+            <div v-if="isTelegramNode(node)" class="mn-node-sub" data-test="session-slots">{{ sessionSlotsSummary(node) }}</div>
           </div>
-          <div class="mn-cell mn-mono" role="cell" data-label="Version">{{ versionOf(node) }}</div>
+          <div class="mn-cell mn-mono" role="cell" data-label="Version">
+            {{ versionOf(node) }}
+            <span v-if="leaseProtocolMissing(node)" class="mn-badge st-warn" data-test="legacy-lease-protocol"
+              title="Агент ноды не сообщает протокол аренды сессий 0.5.6: обновите ноду (Redeploy)">no lease protocol</span>
+          </div>
           <div class="mn-cell" role="cell" data-label="Routing">
             <span v-if="node.routing_eligible" class="mn-badge st-ok" data-test="eligible">Eligible</span>
             <template v-else>

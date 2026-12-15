@@ -5,6 +5,10 @@ import axios from 'axios'
 import { addToast } from '../toast'
 import SessionAuthWizard from '../components/SessionAuthWizard.vue'
 import MembershipSync from '../components/MembershipSync.vue'
+import {
+  canAuthorize, leaseState, leaseLabel, leaseClass, leaseHint, fenceRemainingSeconds,
+  poolReserve, distributionNodes, type DistributionEntry,
+} from '../lib/mediaSessionView'
 
 const router = useRouter()
 
@@ -17,6 +21,10 @@ interface Session {
   active_streams: number; max_streams: number; error_count: number
   last_error: string | null; last_health_check: string | null
   last_heartbeat_at: string | null; node_id: string | null; node_name: string | null
+  // 0.5.6 exclusive lease (backend-owned; the UI only renders it)
+  telemetry_status?: string; reauth_available?: boolean
+  lease_state?: string; lease_epoch?: number
+  lease_target_node_id?: string | null; lease_fence_until?: string | null
   created_at: string; updated_at: string
 }
 
@@ -26,6 +34,7 @@ interface MediaNode {
 
 const sessions = ref<Session[]>([])
 const nodes = ref<MediaNode[]>([])
+const distribution = ref<DistributionEntry[]>([])
 const loading = ref(true)
 const confirmAction = ref<{ type: string; session: Session } | null>(null)
 const moveTarget = ref<{ session: Session; target_node_id: string } | null>(null)
@@ -34,6 +43,7 @@ const showWizard = ref(false)
 const wizardMode = ref<'create' | 'authorize'>('create')
 const authSessionId = ref('')
 const authSessionName = ref('')
+const authSession = ref<Session | null>(null)
 let refreshInterval: number | null = null
 
 const auth = () => ({ headers: { Authorization: `Bearer ${localStorage.getItem('admin_token')}` } })
@@ -48,6 +58,11 @@ const fetchAll = async () => {
     nodes.value = nResp.data
   } catch { addToast('Failed to load sessions', 'error') }
   finally { loading.value = false }
+  // Pool distribution is diagnostics only: a failure never hides the sessions.
+  try {
+    const dResp = await axios.get('/api/v1/admin/media/sessions/distribution', auth())
+    distribution.value = Array.isArray(dResp.data?.distribution) ? dResp.data.distribution : []
+  } catch { distribution.value = [] }
 }
 
 const counters = computed(() => {
@@ -60,8 +75,13 @@ const counters = computed(() => {
     draining: ss.filter(s => s.status === 'DRAINING').length,
     totalStreams: ss.reduce((a, s) => a + s.active_streams, 0),
     totalCapacity: ss.reduce((a, s) => a + s.max_streams, 0),
+    assigned: ss.filter(s => leaseState(s) === 'ASSIGNED').length,
+    releasing: ss.filter(s => leaseState(s) === 'RELEASING').length,
   }
 })
+
+const reserve = computed(() => poolReserve(distribution.value))
+const distNodes = computed(() => distributionNodes(distribution.value))
 
 const performAction = async () => {
   if (!confirmAction.value) return
@@ -134,7 +154,15 @@ const onWizardSuccess = () => {
 const openAuthWizard = (s: Session) => {
   authSessionId.value = s.id
   authSessionName.value = s.name || s.account_identifier
+  authSession.value = s
   wizardMode.value = 'authorize'
+  showWizard.value = true
+}
+const openCreateWizard = () => {
+  authSessionId.value = ''
+  authSessionName.value = ''
+  authSession.value = null
+  wizardMode.value = 'create'
   showWizard.value = true
 }
 
@@ -165,7 +193,7 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
         <button class="ms-rebalance-btn" @click="rebalanceAll" :disabled="rebalancing">
           {{ rebalancing ? '⟳ Rebalancing...' : '⚖ Rebalance' }}
         </button>
-        <button class="ms-add-btn" @click="wizardMode = 'create'; showWizard = true">+ Add Session</button>
+        <button class="ms-add-btn" @click="openCreateWizard">+ Add Session</button>
       </div>
     </div>
 
@@ -179,7 +207,28 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
       <div class="ms-counter"><span class="ms-counter-val" :class="counters.stale > 0 ? 'ms-c-warn' : ''">{{ counters.stale }}</span><span class="ms-counter-label">Stale/Unknown</span></div>
       <div class="ms-counter"><span class="ms-counter-val" :class="counters.draining > 0 ? 'ms-c-warn' : ''">{{ counters.draining }}</span><span class="ms-counter-label">Draining</span></div>
       <div class="ms-counter"><span class="ms-counter-val">{{ counters.totalStreams }} / {{ counters.totalCapacity }}</span><span class="ms-counter-label">Streams</span></div>
+      <div class="ms-counter"><span class="ms-counter-val">{{ counters.assigned }}</span><span class="ms-counter-label">Leased</span></div>
+      <div class="ms-counter"><span class="ms-counter-val" :class="counters.releasing > 0 ? 'ms-c-warn' : ''">{{ counters.releasing }}</span><span class="ms-counter-label">Releasing</span></div>
+      <div class="ms-counter" v-if="reserve"><span class="ms-counter-val">{{ reserve.session_count }}</span><span class="ms-counter-label">Pool reserve{{ reserve.fenced_count ? ` · ${reserve.fenced_count} fenced` : '' }}</span></div>
     </div>
+
+    <!-- ── Lease distribution (GET /sessions/distribution, backend-computed) ── -->
+    <section v-if="!loading && distNodes.length" class="ms-dist" aria-label="Session lease distribution">
+      <h2 class="ms-dist-title">Распределение аренды по нодам</h2>
+      <div class="ms-dist-grid">
+        <div v-for="d in distNodes" :key="d.node_id" class="ms-dist-row" data-test="lease-distribution-row">
+          <span class="ms-dist-name">{{ d.node_name }}</span>
+          <span class="ms-dist-val">{{ d.session_count }} сесс. · {{ d.session_slots }} слотов</span>
+          <span v-if="d.releasing_count" class="ms-badge st-w">{{ d.releasing_count }} releasing</span>
+          <span v-if="d.accepts_sessions === false" class="ms-badge st-u">не принимает сессии</span>
+        </div>
+        <div v-if="reserve" class="ms-dist-row ms-dist-pool" data-test="lease-pool-reserve">
+          <span class="ms-dist-name">Свободный пул</span>
+          <span class="ms-dist-val">{{ reserve.session_count }} сесс. · до {{ reserve.total_max_streams }} потоков</span>
+          <span v-if="reserve.fenced_count" class="ms-badge st-w">{{ reserve.fenced_count }} на fencing-паузе</span>
+        </div>
+      </div>
+    </section>
 
     <div v-if="loading" class="ms-loading"><div class="ms-spinner"></div> Loading sessions...</div>
 
@@ -245,6 +294,13 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
             <span class="ms-label">Streams</span>
             <span class="ms-value">{{ s.active_streams }}<span class="ms-metric-dim"> / {{ s.max_streams }}</span></span>
           </div>
+          <div class="ms-info-row" :title="leaseHint(s)">
+            <span class="ms-label">Lease</span>
+            <span class="ms-value">
+              <span class="ms-badge" :class="leaseClass(leaseState(s))" data-test="session-lease">{{ leaseLabel(s) }}</span>
+              <span v-if="fenceRemainingSeconds(s) > 0" class="ms-metric-dim"> · fence {{ fenceRemainingSeconds(s) }}s</span>
+            </span>
+          </div>
           <div class="ms-info-row">
             <span class="ms-label">Heartbeat</span>
             <span class="ms-value ms-hb-val">{{ timeAgo(s.last_heartbeat_at) }}</span>
@@ -256,7 +312,7 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
         </div>
         <!-- Row 3: actions -->
         <div class="ms-card-actions" @click.stop>
-          <button v-if="s.status === 'AUTH_REQUIRED' || s.status === 'PENDING' || s.status === 'AUTHORIZING'" class="ms-act ms-act-auth" @click="openAuthWizard(s)">Authorize</button>
+          <button v-if="canAuthorize(s)" class="ms-act ms-act-auth" @click="openAuthWizard(s)">Authorize</button>
           <button v-if="!s.enabled" class="ms-act ms-act-en" @click="confirmAction = { type: 'enable', session: s }">Enable</button>
           <button v-if="s.enabled && s.status !== 'DRAINING'" class="ms-act ms-act-dr" @click="confirmAction = { type: 'drain', session: s }">Drain</button>
           <button v-if="s.active_streams === 0" class="ms-act ms-act-mv" @click="openMove(s)">Move</button>
@@ -286,6 +342,7 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
       :mode="wizardMode"
       :session-id="authSessionId"
       :session-name="authSessionName"
+      :session="wizardMode === 'authorize' ? authSession : null"
       @success="onWizardSuccess"
       @cancel="showWizard = false"
     />
@@ -332,6 +389,13 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
 .ms-counter-label { font-size: 12px; color: var(--ui-link); text-transform: uppercase; }
 .ms-c-green { color: var(--ui-success); }
 .ms-c-warn { color: var(--ui-warning); }
+.ms-dist { margin: 0 0 1.2rem; padding: 0.75rem 1rem; background: var(--ui-raised); border: 1px solid var(--ui-border); border-radius: var(--ui-radius-panel, var(--ui-radius)); }
+.ms-dist-title { margin: 0 0 0.5rem; font-size: 12px; font-weight: 600; color: var(--ui-link); text-transform: uppercase; letter-spacing: 0.04em; }
+.ms-dist-grid { display: grid; gap: 0.35rem; }
+.ms-dist-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; min-width: 0; font-size: 13px; }
+.ms-dist-name { font-weight: 600; color: var(--ui-text); overflow-wrap: anywhere; }
+.ms-dist-val { color: var(--ui-link); }
+.ms-dist-pool { border-top: 1px solid var(--ui-border); padding-top: 0.35rem; }
 
 .ms-loading { display: flex; align-items: center; gap: 0.75rem; justify-content: center; padding: 3rem; color: var(--ui-link); }
 .ms-spinner { width: 18px; height: 18px; border: 2px solid var(--ui-border); border-top-color: var(--ui-control); border-radius: 50%; animation: spin 0.8s linear infinite; }

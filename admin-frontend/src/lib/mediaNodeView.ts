@@ -35,6 +35,26 @@ export interface MediaNodeRow {
   ssh_username?: string | null
   ssh_port?: number | null
   ssh_host_key_fingerprint?: string | null
+  // 0.5.6 exclusive session leases / dynamic balancing diagnostics
+  session_slots?: number
+  sessions_releasing?: number
+  sessions_assigned?: AssignedSession[]
+  degraded_reasons?: string[]
+  degraded_details?: string[]
+  session_lease_protocol?: number | null
+}
+
+/** One leased (ASSIGNED) or releasing session as reported by the backend. */
+export interface AssignedSession {
+  id: string
+  account: string
+  lease_state: string
+  lease_epoch: number
+  status?: string
+  health?: string
+  active_streams: number
+  max_streams: number
+  last_error?: string | null
 }
 
 export type ViewState = 'loading' | 'error' | 'empty' | 'populated'
@@ -50,6 +70,41 @@ export const ROUTING_REASON_TEXT: Record<string, string> = {
   NO_CAPACITY_CONFIGURED: 'Stream capacity is 0',
   CAPACITY_FULL: 'All stream slots are in use',
   MEDIA_ENDPOINT_INVALID: 'No https:// media endpoint configured',
+  NO_SESSION_SLOTS: 'No healthy Telegram session is leased to the node yet',
+}
+
+/** Mirrors degraded_reasons produced by admin_media._node_to_response. */
+export const DEGRADED_REASON_TEXT: Record<string, string> = {
+  HEARTBEAT_STALE: 'Нет свежего heartbeat ноды',
+  NO_SESSION_LEASED: 'Ноде не выделена ни одна Telegram-сессия',
+  NO_HEALTHY_SESSION: 'Ни одна выделенная сессия не здорова',
+  HIGH_ERROR_RATE: 'Высокий уровень ошибок',
+}
+
+export function degradedReasonText(code: string): string {
+  return DEGRADED_REASON_TEXT[code] || code
+}
+
+export function isTelegramNode(node: Pick<MediaNodeRow, 'profile'>): boolean {
+  return (node.profile || 'telegram') === 'telegram'
+}
+
+/** "2 · 1 releasing" style summary of leased sessions; '—' for torrent nodes. */
+export function sessionSlotsSummary(node: MediaNodeRow): string {
+  if (!isTelegramNode(node)) return '—'
+  const leased = (node.sessions_assigned || []).filter(s => s.lease_state === 'ASSIGNED').length
+  const releasing = node.sessions_releasing || 0
+  const base = `${node.session_slots ?? 0} slots · ${leased} leased`
+  return releasing ? `${base} · ${releasing} releasing` : base
+}
+
+/**
+ * True when a Telegram node that already reports heartbeats does not announce
+ * the 0.5.6 session lease protocol (agent older than kinomap-node 2.3.0): the
+ * balancer then cannot hand sessions to it safely.
+ */
+export function leaseProtocolMissing(node: Pick<MediaNodeRow, 'profile' | 'session_lease_protocol' | 'last_heartbeat'>): boolean {
+  return isTelegramNode(node) && node.session_lease_protocol == null && !!node.last_heartbeat
 }
 
 export function reasonText(code: string, freshnessSeconds?: number): string {

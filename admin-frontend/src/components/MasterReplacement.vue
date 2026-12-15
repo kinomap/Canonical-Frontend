@@ -6,7 +6,9 @@ const useCurrent = ref(props.canReuse === true || props.purpose==='authorize'||p
 const authorizing = computed(()=>props.purpose==='authorize'||props.purpose==='worker')
 const worker = computed(()=>props.purpose==='worker')
 const role = computed(()=>worker.value?'Worker':'Master')
-const emit = defineEmits<{close: []; replaced: []}>()
+// conflict (0.5.6): the backend refused a Worker that is still leased / in the
+// pool (409). SessionAuthWizard then offers the direct code re-authorization.
+const emit = defineEmits<{close: []; replaced: []; conflict: [message: string]}>()
 const base = '/api/v1/admin/media/master-session/replacement'
 const phase = ref('INPUT')
 const methodTab=ref<'qr'|'code'>('code')
@@ -71,7 +73,10 @@ async function start(method:'qr'|'code') {
     const r=await axios.post(`${base}/start`,{name:name.value.trim()||'Master',account_identifier:account.value.trim()||'Master',use_current_credentials:useCurrent.value,...(useCurrent.value?{}:{api_id:Number(apiId.value),api_hash:apiHash.value.trim()}),method,phone:phone.value,consent:true,purpose:props.purpose||'replace',worker_id:props.workerId},auth())
     flow=r.data.flow_id
     await accept(r.data)
-  } catch(e:any) {error.value=message(e)} finally {busy.value=false}
+  } catch(e:any) {
+    error.value=message(e)
+    if(worker.value && e?.response?.status===409) emit('conflict', error.value)
+  } finally {busy.value=false}
 }
 
 async function flowAction(action:'resend'|'switch-qr'|'switch-code') {
