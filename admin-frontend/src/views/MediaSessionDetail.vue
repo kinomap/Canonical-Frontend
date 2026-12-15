@@ -4,6 +4,9 @@ import { useRoute, useRouter } from 'vue-router'
 import axios from 'axios'
 import { addToast } from '../toast'
 import SessionAuthWizard from '../components/SessionAuthWizard.vue'
+import {
+  canAuthorize, leaseState, leaseLabel, leaseClass, leaseHint, fenceRemainingSeconds,
+} from '../lib/mediaSessionView'
 
 const route = useRoute()
 const router = useRouter()
@@ -18,6 +21,10 @@ interface SessionDetail {
   active_streams: number; max_streams: number; error_count: number
   last_error: string | null; last_health_check: string | null
   last_heartbeat_at: string | null; node_id: string | null; node_name: string | null
+  // 0.5.6 exclusive lease (backend-owned; the UI only renders it)
+  telemetry_status?: string; reauth_available?: boolean
+  lease_state?: string; lease_epoch?: number
+  lease_target_node_id?: string | null; lease_fence_until?: string | null
   created_at: string; updated_at: string
 }
 
@@ -102,6 +109,9 @@ const statusClass = (s: string) => {
   return map[s] || 'st-u'
 }
 
+const nodeName = (id: string | null | undefined) =>
+  (id && nodes.value.find(n => n.id === id)?.name) || id || '—'
+
 const timeAgo = (iso: string | null) => {
   if (!iso) return 'Never'
   const s = Math.floor((Date.now() - new Date(iso).getTime()) / 1000)
@@ -157,6 +167,7 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
           <div class="sd-field"><span class="sd-label">Status</span><span class="sd-badge" :class="statusClass(session.status)">{{ session.status }}</span></div>
           <div class="sd-field"><span class="sd-label">Health</span><span class="sd-badge" :class="statusClass(session.health_status)">{{ session.health_status }}</span></div>
           <div class="sd-field"><span class="sd-label">Enabled</span><span class="sd-val">{{ session.enabled ? '✓ Yes' : '✕ No' }}</span></div>
+          <div class="sd-field"><span class="sd-label">Telemetry</span><span class="sd-badge" :class="statusClass(session.telemetry_status === 'LIVE' ? 'HEALTHY' : session.telemetry_status || 'UNKNOWN')" data-test="session-telemetry">{{ session.telemetry_status || 'UNKNOWN' }}</span></div>
           <div class="sd-field"><span class="sd-label">Heartbeat</span><span class="sd-val">{{ timeAgo(session.last_heartbeat_at) }}</span></div>
           <div class="sd-field"><span class="sd-label">Health Check</span><span class="sd-val">{{ timeAgo(session.last_health_check) }}</span></div>
         </div>
@@ -193,7 +204,24 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
             </span>
             <span v-else class="sd-val sd-na">Unassigned</span>
           </div>
+          <div class="sd-field">
+            <span class="sd-label">Lease</span>
+            <span class="sd-badge" :class="leaseClass(leaseState(session))" data-test="session-lease">{{ leaseState(session) }}</span>
+          </div>
+          <div class="sd-field">
+            <span class="sd-label">Lease Epoch</span>
+            <span class="sd-val sd-mono">{{ session.lease_epoch ?? '—' }}</span>
+          </div>
+          <div class="sd-field" v-if="session.lease_target_node_id">
+            <span class="sd-label">Planned Target</span>
+            <span class="sd-val">{{ nodeName(session.lease_target_node_id) }}</span>
+          </div>
+          <div class="sd-field" v-if="fenceRemainingSeconds(session) > 0">
+            <span class="sd-label">Fencing Pause</span>
+            <span class="sd-val" data-test="session-fence">{{ fenceRemainingSeconds(session) }} s</span>
+          </div>
         </div>
+        <p class="sd-lease-hint" data-test="session-lease-hint">{{ leaseLabel(session) }} — {{ leaseHint(session) }}</p>
         <button class="sd-assign-btn" @click="showMoveModal = true; moveNodeId = ''">
           {{ session.node_id ? 'Move to Node' : 'Assign to Node' }}
         </button>
@@ -203,7 +231,7 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
       <section class="sd-section">
         <h2 class="sd-section-title">Actions</h2>
         <div class="sd-actions">
-          <button v-if="session.status === 'AUTH_REQUIRED' || session.status === 'PENDING' || session.status === 'AUTHORIZING'" class="sd-act sd-act-auth" @click="showAuthWizard = true">Authorize</button>
+          <button v-if="canAuthorize(session)" class="sd-act sd-act-auth" @click="showAuthWizard = true">Authorize</button>
           <button v-if="!session.enabled" class="sd-act sd-act-en" @click="confirmAction = 'enable'">Enable</button>
           <button v-if="session.enabled && session.status !== 'DRAINING'" class="sd-act sd-act-dr" @click="confirmAction = 'drain'">Drain</button>
           <button v-if="session.enabled" class="sd-act sd-act-dis" @click="confirmAction = 'disable'">Disable</button>
@@ -217,6 +245,7 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
         mode="authorize"
         :session-id="sessionId"
         :session-name="session.name || session.account_identifier"
+        :session="session"
         @success="showAuthWizard = false; fetchAll()"
         @cancel="showAuthWizard = false"
       />
@@ -305,6 +334,7 @@ onUnmounted(() => { if (refreshInterval) clearInterval(refreshInterval) })
 .sd-assign-btn:hover { background: var(--ui-raised); }
 
 .sd-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.sd-lease-hint { margin: 0.5rem 0; font-size: 13px; color: var(--ui-link); overflow-wrap: anywhere; }
 .sd-act { padding: 0.4rem 0.9rem; border-radius: var(--ui-radius); font-size: 0.82rem; font-weight: 500; cursor: pointer; border: 1px solid; background: transparent; }
 .sd-act-en { color: var(--ui-success); border-color: var(--ui-success-bg); }
 .sd-act-en:hover { background: var(--ui-success-bg); }

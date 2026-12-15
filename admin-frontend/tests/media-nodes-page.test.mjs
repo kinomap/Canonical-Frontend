@@ -283,3 +283,55 @@ test('a removal of a node that is still listed is left to the row actions', asyn
   assert.deepEqual(requests, ['/api/v1/admin/media/nodes'])
   assert.equal(storage.size, 2)
 })
+
+// ── 0.5.6 dynamic session balancing diagnostics ──
+const leasedNode = node({
+  node_id: 'tg-1', health_status: 'DEGRADED', last_heartbeat: '2026-12-15T05:00:00Z',
+  session_slots: 2, sessions_releasing: 1, session_lease_protocol: null,
+  degraded_reasons: ['NO_HEALTHY_SESSION'], degraded_details: ['session w1 (epoch 4): FloodWait'],
+  sessions_assigned: [
+    { id: 's1', account: 'w1', lease_state: 'ASSIGNED', lease_epoch: 4, active_streams: 0, max_streams: 25 },
+    { id: 's2', account: 'w2', lease_state: 'RELEASING', lease_epoch: 2, active_streams: 0, max_streams: 25 },
+  ],
+})
+
+test('node rows show leased slots, degraded reasons and a legacy lease protocol', async () => {
+  const { html, text } = await renderPage([[leasedNode, node({ node_id: 'tor-1', profile: 'torrent' })]])
+  assert.equal(count(html, 'data-test="session-slots"'), 1, 'torrent nodes have no Telegram session slots')
+  assert.ok(text.includes('2 slots · 1 leased · 1 releasing'))
+  assert.ok(html.includes('data-test="degraded-reasons"'))
+  assert.ok(text.includes('Ни одна выделенная сессия не здорова'))
+  assert.equal(count(html, 'data-test="legacy-lease-protocol"'), 1)
+})
+
+test('lease-aware helpers', () => {
+  const { sessionSlotsSummary, leaseProtocolMissing, degradedReasonText, isTelegramNode } = libExports
+  assert.equal(sessionSlotsSummary(node({ node_id: 'x', session_slots: 3, sessions_assigned: [] })), '3 slots · 0 leased')
+  assert.equal(sessionSlotsSummary(node({ node_id: 'x', profile: 'torrent' })), '—')
+  assert.equal(leaseProtocolMissing({ profile: 'telegram', session_lease_protocol: 1, last_heartbeat: 'x' }), false)
+  assert.equal(leaseProtocolMissing({ profile: 'telegram', session_lease_protocol: null, last_heartbeat: null }), false)
+  assert.equal(leaseProtocolMissing({ profile: 'torrent', session_lease_protocol: null, last_heartbeat: 'x' }), false)
+  assert.equal(degradedReasonText('SOMETHING_NEW'), 'SOMETHING_NEW')
+  assert.equal(isTelegramNode({}), true)
+  assert.equal(libExports.ROUTING_REASON_TEXT.NO_SESSION_SLOTS !== undefined, true)
+})
+
+test('degraded reason texts cover every backend degraded reason code', () => {
+  const backendDir = process.env.KINOSOTA_BACKEND_DIR
+    || fileURLToPath(new URL('../../../Canonical-Backend/', import.meta.url))
+  const api = readFileSync(`${backendDir.replace(/\/$/, '')}/src/telegram_stream/api/v1/admin_media.py`, 'utf8')
+  const codes = [...api.matchAll(/degraded_reasons\.append\("([A-Z_]+)"\)/g)].map(m => m[1])
+  assert.ok(codes.length >= 4)
+  for (const code of codes) assert.ok(libExports.DEGRADED_REASON_TEXT[code], code)
+})
+
+test('node detail renders lease diagnostics from the backend fields', () => {
+  const detail = read('../src/views/MediaNodeDetail.vue')
+  const { descriptor } = parse(detail)
+  assert.deepEqual(compileTemplate({ source: descriptor.template.content, filename: 'MediaNodeDetail.vue', id: 'mnd' }).errors, [])
+  for (const marker of ['data-test="node-degraded"', 'data-test="node-routing-excluded"', 'data-test="node-legacy-lease"', 'data-test="node-session-slots"', 'data-test="node-leases"']) {
+    assert.ok(detail.includes(marker), marker)
+  }
+  assert.match(detail, /v-for="s in node\.sessions_assigned"/)
+  assert.match(detail, /s\.last_error \|\| '—'/)
+})

@@ -36,3 +36,79 @@ test('failure reason and explicit retry are above pending deployment stages', ()
   assert.match(progress, /@click="step = 3"/)
   assert.deepEqual(compileTemplate({ source: flow.template.content, filename: 'AddMediaNodeWizard.vue', id: 'wizard' }).errors, [])
 })
+
+// ── 0.5.6: name / profile conflict is reported on Step 1, before SSH trust ──
+import { createRequire } from 'node:module'
+import vm from 'node:vm'
+import { compileScript } from '@vue/compiler-sfc'
+import ts from 'typescript'
+
+function mountWizard(nodes) {
+  const require = createRequire(import.meta.url)
+  const vue = require('vue')
+  const { descriptor: wd } = parse(wizard)
+  const js = ts.transpileModule(compileScript(wd, { id: 'wizard-step1' }).content, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  const gets = []
+  const axios = {
+    get: async (url) => {
+      gets.push(url)
+      if (url === '/api/v1/admin/media/nodes') {
+        if (nodes instanceof Error) throw nodes
+        return { data: nodes }
+      }
+      return { data: [] }
+    },
+    post: async () => { throw new Error('no writes on Step 1') },
+  }
+  const sandbox = {
+    exports: {},
+    localStorage: { getItem: () => 'jwt' },
+    require: (name) => name === 'vue' ? vue
+      : name === 'axios' ? { __esModule: true, default: axios }
+      : name === '../toast' ? { addToast: () => {} }
+      : name.endsWith('.vue') ? { __esModule: true, default: {} }
+      : require(name),
+  }
+  vm.runInNewContext(js, sandbox)
+  const warn = console.warn; console.warn = () => {}
+  try {
+    const state = sandbox.exports.default.setup({}, { expose: () => {}, emit: () => {} })
+    state.host.value = '203.0.113.12'
+    return { state, gets }
+  } finally { console.warn = warn }
+}
+
+test('Step 1 blocks a name already owned by a node of the other profile', async () => {
+  const { state, gets } = mountWizard([{ id: 'u1', node_id: 'media-02', profile: 'torrent', hostname: '198.51.100.7' }])
+  state.nodeName.value = 'Media 02'
+  await state.goToStep2()
+  assert.equal(state.step.value, 1)
+  assert.deepEqual(gets, ['/api/v1/admin/media/nodes'])
+  assert.match(state.nameConflict.value, /Имя «Media 02» уже занято нодой media-02 профиля Торренты \(198\.51\.100\.7\)/)
+  // Editing the name clears the conflict (the button is re-enabled).
+  state.nodeName.value = 'media-03'
+  await Promise.resolve()
+  assert.equal(state.nameConflict.value, '')
+})
+
+test('Step 1 lets the same profile through and announces the rebind early', async () => {
+  const { state, gets } = mountWizard([{ id: 'u1', node_id: 'media-02', profile: 'telegram', hostname: '198.51.100.7' }])
+  state.nodeName.value = 'media-02'
+  await state.goToStep2()
+  assert.equal(state.step.value, 2)
+  assert.equal(state.nameConflict.value, '')
+  assert.match(state.nameNotice.value, /зарегистрирована на 198\.51\.100\.7: перед установкой будет предложена перепривязка/)
+  assert.deepEqual(gets, ['/api/v1/admin/media/nodes', '/api/v1/admin/media/node-releases'])
+})
+
+test('a failed Step 1 pre-check never blocks the wizard', async () => {
+  const { state } = mountWizard(new Error('500'))
+  state.nodeName.value = 'media-09'
+  await state.goToStep2()
+  assert.equal(state.step.value, 2)
+  assert.equal(state.nameConflict.value, '')
+  assert.match(wizard, /data-test="name-conflict"/)
+  assert.match(wizard, /:disabled="!canGoStep2 \|\| nameChecking \|\| Boolean\(nameConflict\)"/)
+})

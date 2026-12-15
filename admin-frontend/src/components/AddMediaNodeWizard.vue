@@ -147,8 +147,45 @@ async function goToStep2() {
   }
   host.value = canonicalizeHost(host.value)
   hostError.value = ''
+  if (!(await checkNameConflict()) || disposed) return
   step.value = 2
   await loadReleases()
+}
+
+// ── Step 1 name / profile pre-check (0.5.6) ──
+// The backend derives node_id from the name; a slug owned by a node of the
+// other profile can never be deployed or rebound, so say so on Step 1 instead
+// of after SSH trust and key entry. The deploy-time 409 handling below stays
+// authoritative; a failed pre-check request never blocks the wizard.
+const nameConflict = ref('')
+const nameNotice = ref('')
+const nameChecking = ref(false)
+watch([nodeName, nodeProfile], () => { nameConflict.value = ''; nameNotice.value = '' })
+async function checkNameConflict(): Promise<boolean> {
+  nameConflict.value = ''
+  nameNotice.value = ''
+  const slug = nodeSlugFromName(nodeName.value)
+  nameChecking.value = true
+  try {
+    const resp = await axios.get('/api/v1/admin/media/nodes', auth())
+    const owner = (Array.isArray(resp.data) ? resp.data : []).find((n: any) => n.node_id === slug)
+    if (!owner) return true
+    const ownerProfile = owner.profile || 'telegram'
+    if (ownerProfile !== nodeProfile.value) {
+      nameConflict.value = `Имя «${nodeName.value}» уже занято нодой ${slug} профиля `
+        + `${ownerProfile === 'torrent' ? 'Торренты' : 'Telegram'} (${owner.hostname || '—'}). `
+        + 'Выберите другое имя: перепривязка не меняет профиль ноды.'
+      return false
+    }
+    nameNotice.value = owner.hostname === canonicalizeHost(host.value)
+      ? `Нода ${slug} уже зарегистрирована на этом адресе: установка продолжит её развёртывание.`
+      : `Нода ${slug} зарегистрирована на ${owner.hostname || 'другом адресе'}: перед установкой будет предложена перепривязка к новому VPS.`
+    return true
+  } catch {
+    return true
+  } finally {
+    nameChecking.value = false
+  }
 }
 
 async function startDeploy() {
@@ -417,6 +454,7 @@ function stageClass(stage: string): string {
         <TorrentVpsGuide v-if="nodeProfile==='torrent'" />
         <label>Node Name
           <input v-model="nodeName" placeholder="media-02" />
+          <span v-if="nameConflict" class="field-error" role="alert" data-test="name-conflict">{{ nameConflict }}</span>
         </label>
         <label>Region (optional)
           <input v-model="region" placeholder="Configured node region" />
@@ -434,13 +472,14 @@ function stageClass(stage: string): string {
         </label>
         <div class="wizard-actions">
           <button @click="emit('close')">Cancel</button>
-          <button :disabled="!canGoStep2" class="btn-primary" @click="goToStep2">Next →</button>
+          <button :disabled="!canGoStep2 || nameChecking || Boolean(nameConflict)" class="btn-primary" @click="goToStep2">{{ nameChecking ? 'Проверяем имя…' : 'Next →' }}</button>
         </div>
       </div>
 
       <!-- Step 2: Canonical Node -->
       <div v-if="step === 2" class="wizard-body">
         <h3>Canonical Node Version</h3>
+        <p v-if="nameNotice" class="form-hint" data-test="name-notice">{{ nameNotice }}</p>
         <div v-if="loadingReleases" class="wiz-loading">Loading releases...</div>
         <div v-else-if="releases.length === 0" class="wiz-empty">
           No releases found. Run <code>scripts/build_node_release.sh</code> first.
