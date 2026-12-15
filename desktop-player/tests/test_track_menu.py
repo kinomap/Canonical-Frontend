@@ -41,6 +41,16 @@ def wait_log(log, needle, timeout=3):
         time.sleep(0.02)
 
 
+def wait_focus(log, expected, timeout=5):
+    """The script handles its key events on its own thread, after mpv's core dispatched them: wait for the path."""
+    deadline = time.monotonic() + timeout
+    while True:
+        moves = focus_moves(log)
+        if moves == expected or time.monotonic() >= deadline:
+            return moves
+        time.sleep(0.01)
+
+
 def make_film(tmp_path):
     subs = tmp_path / 'full.srt'
     subs.write_text('1\n00:00:00,000 --> 00:00:09,000\nПривет\n', encoding='utf-8')
@@ -77,6 +87,7 @@ class Ipc:
                 time.sleep(0.05)
         self.sock.settimeout(10)
         self.buffer, self.events, self.request = b'', [], 0
+        self.pointer_at = None
 
     def _read(self):
         while b'\n' not in self.buffer:
@@ -126,6 +137,27 @@ class Ipc:
             self.command('get_property', 'pid')  # Pulls the events queued meanwhile.
             time.sleep(0.02)
         raise AssertionError('the menu sent no state message')
+
+    def pointer(self, x, y, timeout=5):
+        """Move the pointer and return once mpv's core has taken the move out of its input queue.
+
+        mpv drops a key once --input-key-fifo-size (7) commands wait in that queue for the core. IPC commands sent
+        1 ms apart can outrun a core starved of CPU: under full load the 4th/5th wheel notch (and the ENTER) of a
+        burst were lost before the script saw them (TZ track-menu-race-fix-20261215, evidence/soak/load-runs.log).
+        The queue is a FIFO and `mouse-pos` changes only when the core dequeues the move, so every key sent before
+        it has been dispatched too: a notch and its jiggles never queue more than cinema.MENU_WHEEL_MAX_STEPS
+        commands, like the host. No sleep, no retry of the key itself."""
+        assert (x, y) != self.pointer_at, 'a move to the same point is no move: mpv would not queue it'
+        self.pointer_at = (x, y)
+        self.command('mouse', x, y)
+        deadline = time.monotonic() + timeout
+        while True:
+            pos = self.command('get_property', 'mouse-pos') or {}
+            if (pos.get('x'), pos.get('y')) == (x, y):
+                return
+            if time.monotonic() >= deadline:
+                raise AssertionError(f'mpv never dequeued the move to {x},{y}: mouse-pos = {pos!r}')
+            time.sleep(0.005)
 
     def wait(self, name, check, timeout=5):
         deadline = time.monotonic() + timeout
@@ -240,10 +272,10 @@ def test_a_fast_wheel_spin_moves_the_highlight_strictly_down_while_the_hand_jigg
     ipc, log = mpv
     ipc.command('script-message-to', 'kinosota_tracks', 'open', 'audio')
     assert ipc.menu_state() == ['open', 'audio']
-    ipc.command('mouse', 640, row_y(1))  # The pointer rests on the first (highlighted) line.
+    ipc.pointer(640, row_y(1))  # The pointer rests on the first (highlighted) line.
     for n in range(6):  # A burst of wheel notches; the hand on the mouse shifts it by a pixel or two each time.
         ipc.command('keypress', 'WHEEL_DOWN')
-        ipc.command('mouse', 641 + n % 2, row_y(1) + n % 3 - 1)
+        ipc.pointer(641 + n % 2, row_y(1) + n % 3 - 1)  # Each notch reaches the script (mpv's input FIFO holds 7).
     ipc.command('keypress', 'ENTER')
     assert ipc.menu_state() == ['closed']
     assert ipc.wait('aid', lambda aid: aid == 3) == 3  # The last line: the wheel won.
@@ -255,13 +287,14 @@ def test_wheel_up_and_down_bursts_never_bounce_and_a_real_mouse_move_picks_a_lin
     ipc, log = mpv
     ipc.command('script-message-to', 'kinosota_tracks', 'open', 'audio')
     assert ipc.menu_state() == ['open', 'audio']
-    ipc.command('mouse', 640, row_y(1))
+    ipc.pointer(640, row_y(1))
     for name in ('WHEEL_DOWN', 'WHEEL_DOWN', 'WHEEL_UP', 'WHEEL_UP', 'WHEEL_DOWN'):
         ipc.command('keypress', name)
-        ipc.command('mouse', 641, row_y(1) + 1)  # Jiggle within the slop.
-        ipc.command('mouse', 640, row_y(1))
-    time.sleep(0.5)  # The wheel lock is over...
-    ipc.command('mouse', 640, row_y(3))  # ...and the pointer really moves to the third line: it is highlighted.
+        ipc.pointer(641, row_y(1) + 1)  # Jiggle within the slop (each notch reaches the script: the FIFO holds 7).
+        ipc.pointer(640, row_y(1))
+    assert wait_focus(log, [2, 3, 2, 1, 2]) == [2, 3, 2, 1, 2]  # The script turned the last notch (lock armed)...
+    time.sleep(0.5)  # ...the wheel lock is over...
+    ipc.pointer(640, row_y(3))  # ...and the pointer really moves to the third line: it is highlighted.
     ipc.command('keypress', 'ENTER')
     assert ipc.menu_state() == ['closed']
     assert ipc.wait('aid', lambda aid: aid == 3) == 3
