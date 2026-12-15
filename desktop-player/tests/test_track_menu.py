@@ -17,6 +17,11 @@ pytestmark = pytest.mark.skipif(not (shutil.which('mpv') and shutil.which('ffmpe
 AUDIO = [('rus', 'Дубляж'), ('rus', 'Авторский одноголосый (А. Гаврилов)'), ('eng', 'Оригинал')]
 # The 1280x720 OSD fallback (vo=null): lines of 35 px under the prompt, the list starts at y=330.
 LIST_TOP, ROW = 330, 35
+# Every wait below returns the moment its condition holds; the deadline only bounds a failure. It is generous because
+# under full CPU load (scripts/soak.sh … load, TZ track-menu-race-fix-20261215) mpv's threads lag by seconds: its
+# --log-file thread (one fflush per line; mpv blocks rather than drops a line when it falls behind, common/msg.c)
+# once wrote nothing for more than the former 3 s while the player itself had already switched the track.
+TIMEOUT = 20
 
 
 def row_y(line):
@@ -31,7 +36,7 @@ def focus_moves(log):
             if marker in line]
 
 
-def wait_log(log, needle, timeout=3):
+def wait_log(log, needle, timeout=TIMEOUT):
     """mpv flushes --log-file asynchronously from the script thread; wait briefly before asserting."""
     deadline = time.monotonic() + timeout
     while True:
@@ -39,6 +44,16 @@ def wait_log(log, needle, timeout=3):
         if needle in text or time.monotonic() >= deadline:
             return text
         time.sleep(0.02)
+
+
+def wait_focus(log, expected, timeout=TIMEOUT):
+    """The script handles its key events on its own thread, after mpv's core dispatched them: wait for the path."""
+    deadline = time.monotonic() + timeout
+    while True:
+        moves = focus_moves(log)
+        if moves == expected or time.monotonic() >= deadline:
+            return moves
+        time.sleep(0.01)
 
 
 def make_film(tmp_path):
@@ -77,6 +92,7 @@ class Ipc:
                 time.sleep(0.05)
         self.sock.settimeout(10)
         self.buffer, self.events, self.request = b'', [], 0
+        self.pointer_at = None
 
     def _read(self):
         while b'\n' not in self.buffer:
@@ -94,7 +110,27 @@ class Ipc:
             elif reply.get('request_id') == self.request:
                 return reply.get('data') if reply.get('error') == 'success' else None
 
-    def menu_state(self, timeout=5):
+    def press_on_open(self, kind, *commands, timeout=TIMEOUT):
+        """Open the menu and send `commands` the instant its «kinosota-menu open» broadcast arrives: no polling
+        interval, no sleep - the way the host reacts. The broadcast itself is consumed here."""
+        self.request += 1
+        self.sock.sendall(json.dumps({'command': ['script-message-to', 'kinosota_tracks', 'open', kind],
+                                      'request_id': self.request}).encode() + b'\n')
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            reply = self._read()
+            args = reply.get('args') or []
+            if reply.get('event') == 'client-message' and args[:3] == [cinema.MENU_STATE_MESSAGE, 'open', kind]:
+                for command in commands:  # Fire and forget; command() skips these replies later.
+                    self.request += 1
+                    self.sock.sendall(json.dumps({'command': list(command), 'request_id': self.request}).encode()
+                                      + b'\n')
+                return
+            if 'event' in reply:
+                self.events.append(reply)
+        raise AssertionError('the menu never said open')
+
+    def menu_state(self, timeout=TIMEOUT):
         """The next «script-message kinosota-menu …» the script broadcast."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -107,7 +143,28 @@ class Ipc:
             time.sleep(0.02)
         raise AssertionError('the menu sent no state message')
 
-    def wait(self, name, check, timeout=5):
+    def pointer(self, x, y, timeout=TIMEOUT):
+        """Move the pointer and return once mpv's core has taken the move out of its input queue.
+
+        mpv drops a key once --input-key-fifo-size (7) commands wait in that queue for the core. IPC commands sent
+        1 ms apart can outrun a core starved of CPU: under full load the 4th/5th wheel notch (and the ENTER) of a
+        burst were lost before the script saw them (TZ track-menu-race-fix-20261215, evidence/soak/load-runs.log).
+        The queue is a FIFO and `mouse-pos` changes only when the core dequeues the move, so every key sent before
+        it has been dispatched too: a notch and its jiggles never queue more than cinema.MENU_WHEEL_MAX_STEPS
+        commands, like the host. No sleep, no retry of the key itself."""
+        assert (x, y) != self.pointer_at, 'a move to the same point is no move: mpv would not queue it'
+        self.pointer_at = (x, y)
+        self.command('mouse', x, y)
+        deadline = time.monotonic() + timeout
+        while True:
+            pos = self.command('get_property', 'mouse-pos') or {}
+            if (pos.get('x'), pos.get('y')) == (x, y):
+                return
+            if time.monotonic() >= deadline:
+                raise AssertionError(f'mpv never dequeued the move to {x},{y}: mouse-pos = {pos!r}')
+            time.sleep(0.005)
+
+    def wait(self, name, check, timeout=TIMEOUT):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             value = self.command('get_property', name)
@@ -220,13 +277,14 @@ def test_a_fast_wheel_spin_moves_the_highlight_strictly_down_while_the_hand_jigg
     ipc, log = mpv
     ipc.command('script-message-to', 'kinosota_tracks', 'open', 'audio')
     assert ipc.menu_state() == ['open', 'audio']
-    ipc.command('mouse', 640, row_y(1))  # The pointer rests on the first (highlighted) line.
+    ipc.pointer(640, row_y(1))  # The pointer rests on the first (highlighted) line.
     for n in range(6):  # A burst of wheel notches; the hand on the mouse shifts it by a pixel or two each time.
         ipc.command('keypress', 'WHEEL_DOWN')
-        ipc.command('mouse', 641 + n % 2, row_y(1) + n % 3 - 1)
+        ipc.pointer(641 + n % 2, row_y(1) + n % 3 - 1)  # Each notch reaches the script (mpv's input FIFO holds 7).
     ipc.command('keypress', 'ENTER')
     assert ipc.menu_state() == ['closed']
     assert ipc.wait('aid', lambda aid: aid == 3) == 3  # The last line: the wheel won.
+    wait_log(log, 'chose aid=3')  # Logged after the last focus line: the log holds the whole path now.
     assert focus_moves(log) == [2, 3]  # Strictly down, never back to the line under the pointer.
 
 
@@ -234,14 +292,101 @@ def test_wheel_up_and_down_bursts_never_bounce_and_a_real_mouse_move_picks_a_lin
     ipc, log = mpv
     ipc.command('script-message-to', 'kinosota_tracks', 'open', 'audio')
     assert ipc.menu_state() == ['open', 'audio']
-    ipc.command('mouse', 640, row_y(1))
+    ipc.pointer(640, row_y(1))
     for name in ('WHEEL_DOWN', 'WHEEL_DOWN', 'WHEEL_UP', 'WHEEL_UP', 'WHEEL_DOWN'):
         ipc.command('keypress', name)
-        ipc.command('mouse', 641, row_y(1) + 1)  # Jiggle within the slop.
-        ipc.command('mouse', 640, row_y(1))
-    time.sleep(0.5)  # The wheel lock is over...
-    ipc.command('mouse', 640, row_y(3))  # ...and the pointer really moves to the third line: it is highlighted.
+        ipc.pointer(641, row_y(1) + 1)  # Jiggle within the slop (each notch reaches the script: the FIFO holds 7).
+        ipc.pointer(640, row_y(1))
+    assert wait_focus(log, [2, 3, 2, 1, 2]) == [2, 3, 2, 1, 2]  # The script turned the last notch (lock armed)...
+    time.sleep(0.5)  # ...the wheel lock is over...
+    ipc.pointer(640, row_y(3))  # ...and the pointer really moves to the third line: it is highlighted.
     ipc.command('keypress', 'ENTER')
     assert ipc.menu_state() == ['closed']
     assert ipc.wait('aid', lambda aid: aid == 3) == 3
+    wait_log(log, 'chose aid=3')
     assert focus_moves(log) == [2, 3, 2, 1, 2, 3]  # Exactly the wheel's path (no hover in between), then the move.
+
+
+def section_at_broadcasts(text):
+    """For every «kinosota-menu open|closed» the script broadcast (mpv logs each command it runs), whether the
+    script's forced input section held the menu's ESC binding, defined and enabled, at that moment."""
+    section = 'input_forced_kinosota_tracks'
+    contents, enabled, seen = '', False, []
+    for line in text.splitlines():
+        if 'Run command: define-section' in line and f'"{section}"' in line:
+            contents, enabled = line, False
+        elif 'Run command: enable-section' in line and f'"{section}"' in line:
+            enabled = True
+        elif 'Run command: script-message,' in line and f'"{cinema.MENU_STATE_MESSAGE}"' in line:
+            seen.append(('open' if '"open"' in line else 'closed', enabled and 'kinosota-menu-ESC' in contents))
+    return seen
+
+
+def wait_count(log, needle, count, timeout=TIMEOUT):
+    deadline = time.monotonic() + timeout
+    while True:
+        text = log.read_text(encoding='utf-8', errors='replace')
+        if text.count(needle) >= count or time.monotonic() >= deadline:
+            return text
+        time.sleep(0.01)  # No busy loop: it would take CPU from the very mpv threads it waits for.
+
+
+def test_a_key_pressed_the_instant_the_menu_says_open_reaches_the_menu(mpv):
+    """0.4.8 (TZ track-menu-race-fix-20261215): «kinosota-menu open» left before mpv applied the script's forced input
+    section (defaults.lua flushes it when the script goes idle, after render()), so a key sent at once fell through
+    to mpv's own bindings and the menu stayed open (about 1 run in 4-5 of the ESC check). The menu must take ESC /
+    ENTER / DOWN / a click sent the very instant it says open."""
+    ipc, log = mpv
+    ipc.press_on_open('audio', ('keypress', 'DOWN'))  # Focus starts on the playing track (line 1) and moves to 2...
+    wait_log(log, '[kinosota_tracks] focus 2')
+    ipc.command('keypress', 'ENTER')
+    assert ipc.menu_state() == ['closed']
+    assert ipc.wait('aid', lambda aid: aid == 2) == 2  # ...so DOWN reached the menu.
+    ipc.press_on_open('audio', ('keypress', 'ENTER'))  # ENTER on the focused (playing) line closes the menu.
+    assert ipc.menu_state() == ['closed']
+    ipc.press_on_open('audio', ('mouse', 640, row_y(3)), ('keypress', 'MBTN_LEFT'))  # A click on the third line.
+    assert ipc.menu_state() == ['closed']
+    assert ipc.wait('aid', lambda aid: aid == 3) == 3
+    for cycle in range(12):  # The original failure: ESC at once.
+        ipc.press_on_open('audio', ('keypress', 'ESC'))
+        assert ipc.menu_state() == ['closed'], f'cycle {cycle}: ESC missed the menu'
+    assert ipc.command('get_property', 'aid') == 3
+    text = wait_count(log, '[kinosota_tracks] menu closed', 15)
+    states = section_at_broadcasts(text)
+    if not states:
+        pytest.skip('this mpv does not log the commands it runs')
+    assert [state for state, _ in states] == ['open', 'closed'] * 15
+    assert all(live for state, live in states if state == 'open'), states  # Keys live before «open»...
+    assert not any(live for state, live in states if state == 'closed'), states  # ...and gone before «closed».
+
+
+def test_a_quick_open_close_storm_leaves_no_binding_or_timer_behind(mpv):
+    """Fast toggles, clicks that close the menu (double-click guard), a reopen and end-of-file: every «open» is
+    paired with one «closed», the menu's keys are gone afterwards and the guard timer never piles up."""
+    ipc, log = mpv
+    for _ in range(4):
+        ipc.press_on_open('audio', ('mouse', 2, 2), ('keypress', 'MBTN_LEFT'))  # Click outside: close + guard.
+        assert ipc.menu_state() == ['closed']
+    for _ in range(3):
+        ipc.command('script-message-to', 'kinosota_tracks', 'toggle', 'sub')
+        assert ipc.menu_state() == ['open', 'sub']
+        ipc.command('script-message-to', 'kinosota_tracks', 'toggle', 'sub')
+        assert ipc.menu_state() == ['closed']
+    ipc.command('script-message-to', 'kinosota_tracks', 'open', 'audio')
+    assert ipc.menu_state() == ['open', 'audio']
+    ipc.command('script-message-to', 'kinosota_tracks', 'open', 'sub')  # A reopen keeps the bindings, no broadcast.
+    ipc.command('keypress', 'ESC')
+    assert ipc.menu_state() == ['closed']
+    ipc.command('script-message-to', 'kinosota_tracks', 'open', 'audio')
+    assert ipc.menu_state() == ['open', 'audio']
+    ipc.command('loadfile', ipc.command('get_property', 'path'), 'replace')  # end-file closes the menu.
+    assert ipc.menu_state() == ['closed']
+    text = wait_count(log, '[kinosota_tracks] menu closed', 9)
+    states = section_at_broadcasts(text)
+    if states:
+        assert [state for state, _ in states] == ['open', 'closed'] * 9
+        assert not states[-1][1]
+    time.sleep(0.6)  # Past the double-click guard (0.5 s): its single timer fired and dropped the binding.
+    left = [b for b in ipc.command('get_property', 'input-bindings') or []
+            if 'kinosota_tracks/kinosota-menu-' in b.get('cmd', '')]
+    assert left == []  # No menu key, no double-click guard stays bound.

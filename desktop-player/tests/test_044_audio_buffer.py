@@ -18,7 +18,7 @@ TV_LITE = ASSETS / 'tv-lite.js'
 
 
 def test_version_is_044():
-    assert __version__ == '0.4.7'
+    assert __version__ == '0.4.8'
 
 
 @pytest.mark.parametrize('case', CONTRACT['cases'], ids=lambda c: f"{c['title'] or '-'}|{c['language']}")
