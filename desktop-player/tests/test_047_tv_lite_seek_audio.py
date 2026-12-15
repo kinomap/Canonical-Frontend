@@ -9,6 +9,7 @@ import json
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,15 @@ needs_node = pytest.mark.skipif(not NODE, reason='node is not installed')
 
 def _read(name):
     return (ASSETS / name).read_text(encoding='utf-8')
+
+
+def _node(code):
+    """Run a node program from a temporary file, never via ``node -e``: Windows caps a command line at 32767
+    characters (CreateProcess, WinError 206) and the audio cases carry the whole seek + audio blocks of tv-lite.js."""
+    with tempfile.TemporaryDirectory() as tmp:
+        script = Path(tmp) / 'case.js'
+        script.write_text(code, encoding='utf-8')
+        return subprocess.run([NODE, str(script)], capture_output=True, text=True, encoding='utf-8', timeout=30)
 
 
 def _js_function(src, name):
@@ -82,7 +92,7 @@ var nativeSession = { kind: 'orsay', av: null, plugin: null };
 def _run(body, block='seek'):
     src = _read('tv-lite.js')
     code = PRELUDE + (_seek_block(src) if block == 'seek' else '') + '\n' + body
-    out = subprocess.run([NODE, '-e', code], capture_output=True, text=True, timeout=30)
+    out = _node(code)
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout.strip().splitlines()[-1])
 
@@ -310,7 +320,7 @@ def test_timeline_ratio_survives_the_fitscreen_zoom():
         out.noRect = progressRatioAt(null, 10);
         console.log(JSON.stringify(out));
     '''
-    out = subprocess.run([NODE, '-e', code], capture_output=True, text=True, timeout=30)
+    out = _node(code)
     assert out.returncode == 0, out.stderr
     res = json.loads(out.stdout.strip())
     assert res['native'] == 0.5 and res['screenRect'] == 0.5 and res['layoutRect'] == 0.25
@@ -338,7 +348,7 @@ var api = {};
 def _run_audio(body):
     src = _read('tv-lite.js')
     code = PRELUDE + AUDIO_PRELUDE + _seek_block(src) + '\n' + _audio_block(src) + '\n' + body
-    out = subprocess.run([NODE, '-e', code], capture_output=True, text=True, timeout=30)
+    out = _node(code)
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout.strip().splitlines()[-1])
 
@@ -546,7 +556,7 @@ function onProKey() {}
 def _run_pointer(body):
     src = _read('tv-lite.js')
     code = POINTER_PRELUDE + _pointer_block(src) + '\n' + body
-    out = subprocess.run([NODE, '-e', code], capture_output=True, text=True, timeout=30)
+    out = _node(code)
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout.strip().splitlines()[-1])
 
@@ -649,3 +659,10 @@ def test_pointer_and_touch_listeners_are_bound_and_released():
         assert "'%s'" % name in touch
     block = _pointer_block(js)
     assert not re.search(r'\b(let|const)\s|=>|`', block)   # ES5 for WebKit 537 (Orsay)
+
+
+def test_node_cases_never_pass_the_program_on_the_command_line():
+    """Build Player (windows) hit WinError 206 with ``node -e <program>``: the program must travel in a file."""
+    src = Path(__file__).read_text(encoding='utf-8')
+    assert "[NODE, " + "'-e'" not in src
+    assert 'subprocess.run([NODE, str(script)]' in src
