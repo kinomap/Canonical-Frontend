@@ -17,6 +17,11 @@ pytestmark = pytest.mark.skipif(not (shutil.which('mpv') and shutil.which('ffmpe
 AUDIO = [('rus', 'Дубляж'), ('rus', 'Авторский одноголосый (А. Гаврилов)'), ('eng', 'Оригинал')]
 # The 1280x720 OSD fallback (vo=null): lines of 35 px under the prompt, the list starts at y=330.
 LIST_TOP, ROW = 330, 35
+# Every wait below returns the moment its condition holds; the deadline only bounds a failure. It is generous because
+# under full CPU load (scripts/soak.sh … load, TZ track-menu-race-fix-20261215) mpv's threads lag by seconds: its
+# --log-file thread (one fflush per line; mpv blocks rather than drops a line when it falls behind, common/msg.c)
+# once wrote nothing for more than the former 3 s while the player itself had already switched the track.
+TIMEOUT = 20
 
 
 def row_y(line):
@@ -31,7 +36,7 @@ def focus_moves(log):
             if marker in line]
 
 
-def wait_log(log, needle, timeout=3):
+def wait_log(log, needle, timeout=TIMEOUT):
     """mpv flushes --log-file asynchronously from the script thread; wait briefly before asserting."""
     deadline = time.monotonic() + timeout
     while True:
@@ -41,7 +46,7 @@ def wait_log(log, needle, timeout=3):
         time.sleep(0.02)
 
 
-def wait_focus(log, expected, timeout=5):
+def wait_focus(log, expected, timeout=TIMEOUT):
     """The script handles its key events on its own thread, after mpv's core dispatched them: wait for the path."""
     deadline = time.monotonic() + timeout
     while True:
@@ -105,7 +110,7 @@ class Ipc:
             elif reply.get('request_id') == self.request:
                 return reply.get('data') if reply.get('error') == 'success' else None
 
-    def press_on_open(self, kind, *commands, timeout=5):
+    def press_on_open(self, kind, *commands, timeout=TIMEOUT):
         """Open the menu and send `commands` the instant its «kinosota-menu open» broadcast arrives: no polling
         interval, no sleep - the way the host reacts. The broadcast itself is consumed here."""
         self.request += 1
@@ -125,7 +130,7 @@ class Ipc:
                 self.events.append(reply)
         raise AssertionError('the menu never said open')
 
-    def menu_state(self, timeout=5):
+    def menu_state(self, timeout=TIMEOUT):
         """The next «script-message kinosota-menu …» the script broadcast."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -138,7 +143,7 @@ class Ipc:
             time.sleep(0.02)
         raise AssertionError('the menu sent no state message')
 
-    def pointer(self, x, y, timeout=5):
+    def pointer(self, x, y, timeout=TIMEOUT):
         """Move the pointer and return once mpv's core has taken the move out of its input queue.
 
         mpv drops a key once --input-key-fifo-size (7) commands wait in that queue for the core. IPC commands sent
@@ -159,7 +164,7 @@ class Ipc:
                 raise AssertionError(f'mpv never dequeued the move to {x},{y}: mouse-pos = {pos!r}')
             time.sleep(0.005)
 
-    def wait(self, name, check, timeout=5):
+    def wait(self, name, check, timeout=TIMEOUT):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             value = self.command('get_property', name)
@@ -317,12 +322,13 @@ def section_at_broadcasts(text):
     return seen
 
 
-def wait_count(log, needle, count, timeout=5):
+def wait_count(log, needle, count, timeout=TIMEOUT):
     deadline = time.monotonic() + timeout
     while True:
         text = log.read_text(encoding='utf-8', errors='replace')
         if text.count(needle) >= count or time.monotonic() >= deadline:
             return text
+        time.sleep(0.01)  # No busy loop: it would take CPU from the very mpv threads it waits for.
 
 
 def test_a_key_pressed_the_instant_the_menu_says_open_reaches_the_menu(mpv):
