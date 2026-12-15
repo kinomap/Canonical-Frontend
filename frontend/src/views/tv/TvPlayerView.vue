@@ -594,10 +594,16 @@ const panelOptions = computed<TrackOption[]>(() => {
   if (activeTab.value === 'subtitles') return subtitleOptions.value
   return audioOptions.value.length ? audioOptions.value : [{ label: 'Дорожка по умолчанию', active: true }]
 })
+// TZ 057: the options are a vertical list of the central popup — one row per option, ↑ / ↓ walks the list
+// (↑ from the first option goes back to the tabs, ↑ on the tabs closes the popup).
 const panelRows = computed<TvRow[]>(() => [
   { id: 'tabs', size: tabs.value.length },
-  { id: 'options', size: panelOptions.value.length },
+  ...panelOptions.value.map((_, index) => ({ id: `option-${index}`, size: 1 })),
 ])
+
+function focusPanelOption(index: number) {
+  panelNav.focusRow(`option-${Math.max(0, Math.min(index, panelOptions.value.length - 1))}`, 0)
+}
 
 const panelNav = useTvNavigation({ rows: panelRows, root: panelRoot, listen: false, onSelect: onPanelSelect })
 
@@ -623,13 +629,13 @@ function onPanelSelect(selected: TvSelectTarget) {
   if (selected.area !== 'content') return
   if (selected.rowId === 'tabs') {
     panelTab.value = selected.index
-    const active = panelOptions.value.findIndex(option => option.active)
-    panelNav.focusRow('options', Math.max(0, active))
+    focusPanelOption(panelOptions.value.findIndex(option => option.active))
     return
   }
-  if (activeTab.value === 'audio') selectAudio(selected.index)
-  else if (activeTab.value === 'subtitles') selectSubtitle(selected.index)
-  else selectEpisode(selected.index)
+  const index = selected.rowId.startsWith('option-') ? Number(selected.rowId.slice(7)) : selected.index
+  if (activeTab.value === 'audio') selectAudio(index)
+  else if (activeTab.value === 'subtitles') selectSubtitle(index)
+  else selectEpisode(index)
 }
 
 // ── Media tracks (the adapter knows its engine: AVPlay streams or <video> tracks) ────────
@@ -772,12 +778,14 @@ function playbackPosition(): number {
 async function selectAudio(index: number) {
   const option = audioOptions.value[index]
   const action = option?.action
-  if (!option || option.active || !action || action.kind === 'none') return
+  // TZ 057: a pick of any voice-over applies at once (at the current second) and folds the popup away.
+  if (!option || option.active || !action || action.kind === 'none') { closePanel(); return }
   audioPreselected = true
   if (action.kind === 'engine') {
     adapter?.setAudio(action.listIndex)
     tvCrumb('audio_engine', { pos: action.listIndex })
     readTracks()
+    closePanel()
     return
   }
   const position = playbackPosition()
@@ -1052,7 +1060,10 @@ function hudPanel(tab: PanelTab) {
   if (status.value !== 'ready' || adBusy.value) return
   openPanel()
   const index = tabs.value.findIndex(item => item.id === tab)
-  if (index >= 0) { panelTab.value = index; void nextTick(() => panelNav.focusRow('options', 0)) }
+  if (index >= 0) {
+    panelTab.value = index
+    void nextTick(() => focusPanelOption(panelOptions.value.findIndex(option => option.active)))
+  }
 }
 
 function commitSeek() {
@@ -1724,6 +1735,7 @@ defineExpose({ handle, phase, startFilm })
       <p v-if="overview" class="tv-info-overview">{{ overview }}</p>
     </section>
 
+    <div v-if="mode === 'panel'" class="tv-panel-scrim" data-testid="tv-panel-scrim" @click="closePanel" />
     <section v-if="mode === 'panel'" ref="panelRoot" class="tv-panel" data-testid="tv-panel" aria-label="Настройки воспроизведения">
       <div class="tv-panel-tabs" role="tablist">
         <button
@@ -1747,10 +1759,10 @@ defineExpose({ handle, phase, startFilm })
           :key="`${activeTab}-${index}`"
           type="button"
           class="tv-panel-option"
-          :class="{ 'tv-focused': panelNav.isFocused('options', index), active: option.active }"
-          :data-tv-key="`options:${index}`"
+          :class="{ 'tv-focused': panelNav.isFocused(`option-${index}`, 0), active: option.active }"
+          :data-tv-key="`option-${index}:0`"
           :data-testid="`tv-panel-option-${index}`"
-          @click="onPanelSelect({ area: 'content', rowId: 'options', index })"
+          @click="onPanelSelect({ area: 'content', rowId: `option-${index}`, index: 0 })"
         >
           {{ option.label }}
           <small v-if="option.hint" class="tv-panel-option-hint">{{ option.hint }}</small>
@@ -2181,14 +2193,42 @@ defineExpose({ handle, phase, startFilm })
   overflow: hidden;
 }
 
-.tv-panel {
+/* TZ 057: audio / subtitles / episodes open as a centred translucent card over the picture (it used to be a
+   bottom sheet). The blur is progressive: engines without backdrop-filter keep the solid translucent plate. No
+   inset / min() / flex gap here: Tizen 3-4 Chromium (47-56) does not know them. */
+.tv-panel-scrim {
   position: absolute;
-  left: 0;
+  top: 0;
   right: 0;
   bottom: 0;
-  padding: 4vh 5vw 6vh;
-  background: rgba(8, 9, 12, 0.96);
-  box-shadow: 0 -30px 80px rgba(0, 0, 0, 0.6);
+  left: 0;
+  background: rgba(0, 0, 0, 0.32);
+}
+
+.tv-panel {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 46vw;
+  max-width: 980px;
+  max-height: 80vh;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  padding: 3.2vh 2.4vw 3vh;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 24px;
+  background: rgba(12, 14, 20, 0.84);
+  box-shadow: 0 30px 90px rgba(0, 0, 0, 0.65);
+  transform: translate(-50%, -50%);
+}
+
+@supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+  .tv-panel {
+    background: rgba(12, 14, 20, 0.6);
+    -webkit-backdrop-filter: blur(22px) saturate(1.2);
+    backdrop-filter: blur(22px) saturate(1.2);
+  }
 }
 
 .tv-panel-tabs,
@@ -2198,8 +2238,11 @@ defineExpose({ handle, phase, startFilm })
 }
 
 .tv-panel-options {
-  margin-top: 3vh;
-  overflow-x: auto;
+  flex-direction: column;
+  min-height: 0;
+  margin-top: 2.4vh;
+  overflow-x: hidden;
+  overflow-y: auto;
   scrollbar-width: none;
 }
 
@@ -2226,6 +2269,12 @@ defineExpose({ handle, phase, startFilm })
 .tv-panel-tab.active,
 .tv-panel-option.active {
   color: #f4d45e;
+}
+
+/* TZ 057: one voice-over / subtitle / episode per line of the central popup */
+.tv-panel-option {
+  text-align: left;
+  white-space: normal;
 }
 
 .tv-panel-tab.tv-focused,

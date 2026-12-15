@@ -501,10 +501,33 @@ def test_action_buttons_wrap_instead_of_leaving_the_screen():
     assert 'margin-bottom: 8px' in _rule(css, '.lite-watch-actions .lite-btn')
 
 
+# 0.4.7 (TZ 057): the in-player «Аудио» popup may blur only inside this @supports block — WebKit 537 (Orsay)
+# knows neither @supports nor backdrop-filter and skips the whole block, so it keeps the solid rgba plate.
+BLUR_SUPPORTS = '@supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {'
+
+
+def _without_blur_supports(css):
+    out = css
+    while BLUR_SUPPORTS in out:
+        start = out.index(BLUR_SUPPORTS)
+        depth = 0
+        for pos in range(start + len(BLUR_SUPPORTS) - 1, len(out)):
+            if out[pos] == '{':
+                depth += 1
+            elif out[pos] == '}':
+                depth -= 1
+                if depth == 0:
+                    out = out[:start] + out[pos + 1:]
+                    break
+        else:
+            raise AssertionError('unbalanced @supports block')
+    return out
+
+
 @pytest.mark.parametrize('name', ['tv-lite.css'])
 def test_css_stays_inside_webkit_537(name):
     css = _read(name)
-    stripped = re.sub(r'/\*.*?\*/', '', css, flags=re.S)
+    stripped = _without_blur_supports(re.sub(r'/\*.*?\*/', '', css, flags=re.S))
     for forbidden in ('var(', 'clamp(', 'min(', 'max(', 'gap:', 'aspect-ratio', 'inset:', ':is(', ':where(', 'backdrop-filter'):
         assert forbidden not in stripped, forbidden
     assert not re.search(r'--[a-z][\w-]*\s*:', stripped)  # no custom properties
