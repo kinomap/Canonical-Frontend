@@ -18,6 +18,7 @@ local SUBTITLES_OFF = 'Выключить субтитры'
 local FLAGS = {'default', 'forced', 'external'}
 local MAX_ROWS = 12
 local STATE_MESSAGE = 'kinosota-menu'
+local AFTER_CLICK_GUARD = 0.5
 -- The wheel wins over the pointer. A hand turning the wheel always nudges the mouse by a pixel or two, and every
 -- such MOUSE_MOVE used to put the highlight back on the line under the (now scrolled) cursor: the list jumped
 -- forward and back. After a wheel step the pointer is ignored until it is WHEEL_HOVER_LOCK seconds later AND
@@ -301,6 +302,39 @@ local BINDINGS = {
 }
 
 -- Open / choose / close ------------------------------------------------------------------------------------------
+
+-- 0.4.8 (TZ track-menu-race-fix-20261215): mp.add_forced_key_binding() / mp.remove_key_binding() only mark this
+-- script's input sections dirty; mpv's defaults.lua sends define-section / enable-section for them when the script
+-- next goes idle, i.e. after render(). The host acts on the «kinosota-menu open|closed» broadcast at once (cinema.py
+-- routes the wheel, the IPC tests press ESC right away), so a key that arrived in between fell through to mpv's own
+-- bindings and the menu stayed open. mp.flush_keybindings() (defaults.lua of mpv 0.35 .. 0.41) applies the sections
+-- synchronously - define-section / enable-section are synchronous commands - so the menu's keys are live (or gone)
+-- before the broadcast leaves. No sleep, no retry.
+local function apply_bindings()
+    if mp.flush_keybindings then
+        mp.flush_keybindings()
+    end
+end
+
+if not mp.flush_keybindings then
+    msg.warn('mp.flush_keybindings is missing: menu keys go live only when the script is idle')
+end
+
+local after_click_timer = nil
+
+local function guard_double_click()
+    -- The second click of a double click must not toggle fullscreen either. One guard at a time: a menu reopened
+    -- and closed by a click again within AFTER_CLICK_GUARD re-arms it instead of leaving an older timer to drop it.
+    if after_click_timer then
+        after_click_timer:kill()
+    end
+    mp.add_forced_key_binding('MBTN_LEFT_DBL', 'kinosota-menu-after-click', nothing)
+    after_click_timer = mp.add_timeout(AFTER_CLICK_GUARD, function()
+        after_click_timer = nil
+        mp.remove_key_binding('kinosota-menu-after-click')
+    end)
+end
+
 local function open(kind)
     if not PROMPTS[kind] then
         msg.warn('Unknown track menu: ' .. tostring(kind))
@@ -325,6 +359,7 @@ local function open(kind)
             mp.add_forced_key_binding(binding[1], 'kinosota-menu-' .. binding[1], binding[2], binding[3])
         end
         mp.commandv('script-message-to', 'osc', 'osc-visibility', 'never', 'no-osd')
+        apply_bindings()  -- The menu's keys are live before the host hears «open».
         mp.commandv('script-message', STATE_MESSAGE, 'open', kind)
     end
     msg.verbose('menu ' .. PROMPTS[kind])
@@ -343,11 +378,11 @@ close = function(after_click)
     for _, binding in ipairs(BINDINGS) do
         mp.remove_key_binding('kinosota-menu-' .. binding[1])
     end
-    if after_click then  -- The second click of a double click must not toggle fullscreen either.
-        mp.add_forced_key_binding('MBTN_LEFT_DBL', 'kinosota-menu-after-click', nothing)
-        mp.add_timeout(0.5, function() mp.remove_key_binding('kinosota-menu-after-click') end)
+    if after_click then
+        guard_double_click()
     end
     mp.commandv('script-message-to', 'osc', 'osc-visibility', 'auto', 'no-osd')
+    apply_bindings()  -- ...and gone (the double-click guard live) before it hears «closed».
     mp.commandv('script-message', STATE_MESSAGE, 'closed')
     msg.verbose('menu closed')
 end
