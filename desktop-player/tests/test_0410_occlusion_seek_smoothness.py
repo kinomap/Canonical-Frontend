@@ -7,6 +7,7 @@
 """
 import ctypes
 import math
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -385,11 +386,12 @@ def test_hidden_osc_does_not_rerender_on_every_frame():
 
 
 def test_osc_lua_still_parses():
-    luac = next((p for p in ('luac5.1', 'luac5.2', 'luac5.4', 'luac', 'luajit') if subprocess.run(
-        ['which', p], capture_output=True).returncode == 0), None)
+    # shutil.which, not `which`: on the Windows runner Git's `which` names tools subprocess cannot start.
+    found = ((name, shutil.which(name)) for name in ('luac5.1', 'luac5.2', 'luac5.4', 'luac', 'luajit'))
+    name, luac = next(((n, p) for n, p in found if p), (None, None))
     if luac is None:
         pytest.skip('no Lua compiler on this machine (the real-libmpv test loads the script)')
-    args = [luac, '-p', str(OSC)] if 'luac' in luac else [luac, '-bl', str(OSC)]
+    args = [luac, '-p', str(OSC)] if name.startswith('luac') else [luac, '-bl', str(OSC)]
     assert subprocess.run(args, capture_output=True).returncode == 0
 
 
