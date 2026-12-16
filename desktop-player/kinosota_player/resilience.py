@@ -19,7 +19,7 @@ import logging
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from .api import ApiError
@@ -30,6 +30,10 @@ EARLY_EOF_MARGIN_S = 45.0   # An end-of-file earlier than this before the known 
 MIN_PLAYED_S = 1.0          # Unknown duration: a stream that played at least this long and stops was cut.
 RESUME_PROGRESS_S = 3.0     # Unknown duration: a reopened stream that ends again without this progress has ended.
 STALL_S = 75.0              # Not paused, clock frozen this long -> reconnect (beyond mpv's own 60 s network timeout).
+# 0.4.10: a seek that never lands (mpv «seeking» stays True, or the cache never fills at the new second) used to be
+# exempt from stall detection, so a torrent seek could hang forever. After SEEK_STALL_S the stream is reopened right
+# at the seek target (no RESUME_REWIND_S: the viewer chose that second).
+SEEK_STALL_S = 22.0
 SAMPLE_S = 2.0              # How often the monitor reads the engine while a film plays.
 MAX_ATTEMPTS = 6            # Reconnects inside WINDOW_S before the viewer gets an error.
 WINDOW_S = 900.0
@@ -68,7 +72,18 @@ def engine_end_reason(engine):
 
 
 def read_engine(engine):
-    """Every monitored mpv property of the engine (None for each one it cannot answer)."""
+    """Every monitored mpv property of the engine (None for each one it cannot answer).
+
+    0.4.10: an engine whose core pushes these values (``observed_values``, the in-window cinema) is read from that
+    cache: not a single synchronous mpv call on the thread that paints the picture."""
+    observed = getattr(engine, 'observed_values', None)
+    if callable(observed):
+        try:
+            cached = observed(PROPERTIES)
+        except Exception:
+            cached = None
+        if isinstance(cached, dict):
+            return {name: cached.get(name) for name in PROPERTIES}
     values = {}
     for name in PROPERTIES:
         try:
@@ -125,6 +140,7 @@ class Snapshot:
     idle: bool = False
     seeking: bool = False
     sampled_at: float = 0.0
+    seek_target: float | None = None  # 0.4.10: a seek is still waiting to land at this second.
 
     def ended_early(self, margin=EARLY_EOF_MARGIN_S):
         """True when the film stopped well before its end (or played without a known length and stopped)."""
@@ -161,8 +177,9 @@ def end_kind(code, reason, snapshot, *, progress=None, stalled=False, margin=EAR
 class PlaybackMonitor:
     """Samples a playing engine; ``stalled()`` once the film clock stands still while not paused."""
 
-    def __init__(self, *, stall_s=STALL_S, sample_s=SAMPLE_S, clock=time.monotonic):
+    def __init__(self, *, stall_s=STALL_S, sample_s=SAMPLE_S, clock=time.monotonic, seek_stall_s=SEEK_STALL_S):
         self.stall_s, self.sample_s, self.clock = float(stall_s), float(sample_s), clock
+        self.seek_stall_s = float(seek_stall_s)
         self.busy = False
         self.reset()
 
@@ -173,6 +190,8 @@ class PlaybackMonitor:
         self.armed_at = None
         self._moved_at = None
         self._last_pos = None
+        self._last_pos_before = None
+        self._seek_since = None
         self._last_sample = -math.inf
 
     def arm(self, resumed_from=None):
@@ -183,6 +202,10 @@ class PlaybackMonitor:
 
     def disarm(self):
         self.armed = False
+
+    def watching(self):
+        """0.4.10: a film is on screen and not paused by the viewer: the PC and the screen stay awake."""
+        return bool(self.armed and not self.snapshot.paused)
 
     def due(self):
         return not self.busy and self.clock() - self._last_sample >= self.sample_s
@@ -203,6 +226,7 @@ class PlaybackMonitor:
         old = self.snapshot
         pos, duration = _number(values.get('time-pos')), _number(values.get('duration'))
         aid, sid = values.get('aid'), values.get('sid')
+        self._last_pos_before = self._last_pos
         snap = Snapshot(position=pos if pos is not None else old.position,
                         duration=duration if duration else old.duration,
                         paused=values.get('pause') is True, buffering=values.get('paused-for-cache') is True,
@@ -214,12 +238,27 @@ class PlaybackMonitor:
             self._moved_at = now  # Played on (or the viewer seeked).
         if pos is not None:
             self._last_pos = pos
-        if snap.paused or snap.seeking:
-            self._moved_at = now  # The viewer paused / is seeking: never a stall.
+        moved = pos is not None and self._last_pos_before is not None and abs(pos - self._last_pos_before) > 0.5
+        if snap.seeking:
+            if self._seek_since is None or moved:
+                self._seek_since = now  # A seek (or a new target while it waits) starts the seek clock.
+        elif not (snap.buffering and self._seek_since is not None and not moved):
+            self._seek_since = None  # Landed (played on, or paused there): no seek is waiting any more.
+        if self._seek_since is not None:
+            self._moved_at = now  # A waiting seek has its own, shorter clock (seek_stall_s).
+            snap = replace(snap, seek_target=snap.position)
+        elif snap.paused:
+            self._moved_at = now  # The viewer paused: never a stall.
         self.snapshot = snap
         return snap
 
+    def seek_stalled(self):
+        """0.4.10: a seek has been waiting to land for ``seek_stall_s``."""
+        return bool(self.armed and self._seek_since is not None and self.clock() - self._seek_since >= self.seek_stall_s)
+
     def stalled(self):
+        if self.seek_stalled():
+            return True
         return bool(self.armed and self._moved_at is not None and self.clock() - self._moved_at >= self.stall_s)
 
     def progress(self):
@@ -286,8 +325,11 @@ class ResumePoint:
         stuck = 0
         if previous is not None and previous.position > 0 and abs(position - previous.position) <= STUCK_TOLERANCE_S:
             stuck = previous.stuck + 1  # The last reconnect did not get past this spot.
+        seek_target = _number(getattr(snapshot, 'seek_target', None))
         if stuck >= 2:
             target = previous.position + SKIP_STEP_S  # A damaged spot: step over it instead of looping.
+        elif seek_target is not None:
+            target = max(0.0, seek_target)  # 0.4.10: a seek that never landed reopens exactly at its target.
         else:
             target = max(0.0, position - RESUME_REWIND_S)
         if snapshot.duration and snapshot.duration > 0:

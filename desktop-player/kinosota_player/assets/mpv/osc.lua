@@ -79,6 +79,24 @@ local user_opts = {
 -- read options from config and command-line
 opt.read_options(user_opts, "osc", function(list) update_options(list) end)
 
+-- KINOSOTA 0.4.10: seekbar drag coalescing (see the seekbar responders).
+kinosota_seek_coalesce_s = 0.25
+
+function kinosota_flush_seek(element)
+    local seekto = element.state.pendingseek
+    element.state.pendingseek = nil
+    if seekto == nil or element.state.lastseek == seekto then
+        return
+    end
+    local flags = "absolute-percent"
+    if not user_opts.seekbarkeyframes then
+        flags = flags .. "+exact"
+    end
+    mp.commandv("seek", seekto, flags)
+    element.state.lastseek = seekto
+    element.state.lastseek_at = mp.get_time()
+end
+
 local osc_param = { -- calculated by osc_init()
     playresy = 0,                           -- canvas size Y
     playresx = 0,                           -- canvas size X
@@ -2049,28 +2067,49 @@ function osc_init()
         end
         return nranges
     end
-    ne.eventresponder["mouse_move"] = --keyframe seeking when mouse is dragged
+    -- KINOSOTA 0.4.10: a drag used to send one seek per mouse move. Over a torrent every seek outside the cache
+    -- is a new HTTP range on the stream node, and a fast drag queued dozens of them (nginx 429, the node waiting
+    -- for pieces of positions already left behind): the seek hung. A drag now sends at most one keyframe seek per
+    -- kinosota_seek_coalesce_s and the last position always lands on release; a click is a keyframe seek too
+    -- (the picture appears at once instead of after decoding a whole GOP of a cold torrent up to the exact frame).
+    ne.eventresponder["mouse_move"] = --coalesced keyframe seeking when mouse is dragged
         function (element)
             -- mouse move events may pile up during seeking and may still get
             -- sent when the user is done seeking, so we need to throw away
             -- identical seeks
             local seekto = get_slider_value(element)
-            if (element.state.lastseek == nil) or
-                (not (element.state.lastseek == seekto)) then
-                    local flags = "absolute-percent"
-                    if not user_opts.seekbarkeyframes then
-                        flags = flags .. "+exact"
-                    end
-                    mp.commandv("seek", seekto, flags)
-                    element.state.lastseek = seekto
+            if element.state.lastseek == seekto then
+                return
             end
-
+            element.state.pendingseek = seekto
+            local waited = mp.get_time() - (element.state.lastseek_at or 0)
+            if waited >= kinosota_seek_coalesce_s then
+                kinosota_flush_seek(element)
+            elseif not element.state.seek_timer then
+                element.state.seek_timer = mp.add_timeout(
+                    kinosota_seek_coalesce_s - waited, function ()
+                        element.state.seek_timer = nil
+                        kinosota_flush_seek(element)
+                    end)
+            end
         end
-    ne.eventresponder["mbtn_left_down"] = --exact seeks on single clicks
-        function (element) mp.commandv("seek", get_slider_value(element),
-            "absolute-percent", "exact") end
+    ne.eventresponder["mbtn_left_down"] = --fast keyframe seek on single clicks
+        function (element)
+            local seekto = get_slider_value(element)
+            mp.commandv("seek", seekto, "absolute-percent+keyframes")
+            element.state.lastseek = seekto
+            element.state.lastseek_at = mp.get_time()
+        end
     ne.eventresponder["reset"] =
-        function (element) element.state.lastseek = nil end
+        function (element)
+            if element.state.seek_timer then
+                element.state.seek_timer:kill()
+                element.state.seek_timer = nil
+            end
+            kinosota_flush_seek(element) -- the last drag position always lands
+            element.state.lastseek = nil
+            element.state.lastseek_at = nil
+        end
 
 
     -- tc_left (current pos)
@@ -2788,7 +2827,11 @@ mp.observe_property("vo-configured", "bool", function(name, val)
     request_tick()
 end)
 mp.observe_property("playback-time", "number", function(name, val)
-    request_tick()
+    -- KINOSOTA 0.4.10: a hidden OSC shows nothing that depends on the clock. Re-rendering it on every frame
+    -- (30+ times a second at 60 fps) only took the core's lock away from the playback thread.
+    if state.osc_visible or state.anitype ~= nil then
+        request_tick()
+    end
 end)
 mp.observe_property("osd-dimensions", "native", function(name, val)
     -- (we could use the value instead of re-querying it all the time, but then

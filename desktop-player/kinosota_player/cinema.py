@@ -78,6 +78,26 @@ CINEMA_REBUILD_COOLDOWN_S = 300.0
 FRAME_WATCH_MS = 1000
 FRAME_STALL_MS = 2000
 FRAME_PRESENT_LIMIT_MS = GL_EXPOSE_LIMIT_MS
+# 0.4.10 background drain. mpv's video output (vo_libmpv) waits up to 200 ms per frame for a render: while the
+# compositor stops painting the window (minimised, covered by another window, screen off; on Wayland isExposed() may
+# stay True) audio kept playing at 1.0x, video fell behind and raced to catch up once the window came back. A frame
+# that no paintGL picked up DRAIN_GAP_MS after it was due starts the drain: every DRAIN_INTERVAL_MS the cores are
+# updated, their queued frame is consumed with SKIP_RENDERING and the swap is reported, so playback never falls
+# behind. The first real paint ends it; DRAIN_IDLE_MS without a wake (paused, ended) stops the timer.
+DRAIN_GAP_MS = 70
+DRAIN_INTERVAL_MS = 16
+DRAIN_IDLE_MS = 500
+# 0.4.10: a drain that could not run (no usable GL context) for RESYNC_GAP_S, or a drift above RESYNC_AVSYNC_S when the
+# window comes back, re-aligns the film with one exact seek to its current second instead of a fast-forward race.
+RESYNC_GAP_S = 1.0
+RESYNC_AVSYNC_S = 0.30
+# 0.4.10 frame pacing (50 / 59.94 / 60 fps): mpv hands a frame over ahead of its display time (MPV_RENDER_PARAM_
+# NEXT_FRAME_INFO target_time). Painting it at once let frames bunch up on one vsync and skip the next; the paint is
+# deferred to PACE_LEAD_MS before the target instead (never more than PACE_MAX_MS), without blocking the UI thread
+# the way BLOCK_FOR_TARGET_TIME would.
+FRAME_PACING = True
+PACE_LEAD_MS = 4.0
+PACE_MAX_MS = 60.0
 INTRO_VOLUME = 100
 FILM_VOLUME = 100
 BACKGROUND = QColor('#070b0e')
@@ -105,6 +125,12 @@ COMMON_OPTIONS = [
     ('vo', 'libmpv'), ('hwdec', 'auto-safe'), ('terminal', 'no'), ('config', 'no'), ('idle', 'yes'),
     ('ytdl', 'no'), ('load-scripts', 'no'), ('input-vo-keyboard', 'no'), ('audio-client-name', 'KINOSOTA Player'),
     ('sub-auto', 'no'), ('audio-display', 'no'), *default_audio_options(),
+    # 0.4.10: a decoder that falls behind (60 fps sports, a busy CPU, a window coming back) drops non-reference frames
+    # in the decoder as well as late frames at the output: audio never waits and video never races to catch up.
+    ('framedrop', 'decoder+vo'),
+    # 0.4.10: interlaced broadcasts (1080i50 sports / UFC TS) are deinterlaced, progressive films are left untouched.
+    # libmpv 0.35 (the Linux bundle) has no «auto»: CinemaSurface._auto_deinterlace does the same per film.
+    ('deinterlace', 'auto'),
 ]
 # The film core's OSC and track menu are mpv scripts drawn by mpv's own OSD (no widget over the film). The bundled
 # libmpv 0.35 has no select.lua and its OSC cannot rebind the track buttons, so the film core runs a copy of the
@@ -146,6 +172,11 @@ WINDOW_OPTIONS = {'geometry', 'fullscreen', 'fs', 'native-fs', 'autofit', 'autof
                   'input-ipc-server', 'idle', 'keep-open', 'vo', 'no-config', 'config', 'terminal', 'osd-level', 'osc'}
 # 0.4.9: per-launch options a reconnect sets (resume second, audio / subtitle track) start from mpv's defaults.
 FILM_LOAD_DEFAULTS = (('start', 'none'), ('aid', 'auto'), ('sid', 'auto'))
+# 0.4.10: the film core pushes these to us (mpv_observe_property) instead of being asked: the playback monitor, the
+# prestart and the resync read the last pushed value, so no synchronous mpv_get_property (which waits for the core's
+# lock, tens of ms during a seek or a 60 fps decode) ever runs on the UI thread that also paints the picture.
+FILM_OBSERVED = ('time-pos', 'duration', 'pause', 'paused-for-cache', 'aid', 'sid', 'idle-active', 'seeking',
+                 'demuxer-cache-duration', 'demuxer-cache-idle')
 
 _GL_ORPHANS = []  # See CinemaView._orphan_gl.
 
@@ -326,7 +357,7 @@ def wheel_volume_notches(angle_delta, inverted=False):
 
 # View -----------------------------------------------------------------------------------------------------------
 class _Layer:
-    __slots__ = ('name', 'player', 'fbo', 'alpha', 'armed', 'armed_at', 'has_frame')
+    __slots__ = ('name', 'player', 'fbo', 'alpha', 'armed', 'armed_at', 'has_frame', 'stale')
 
     def __init__(self, name, player, alpha):
         self.name, self.player, self.alpha = name, player, alpha
@@ -334,6 +365,7 @@ class _Layer:
         self.armed = False
         self.armed_at = None    # 0.2.5: monotonic time of arm(), for the composited-frame watch.
         self.has_frame = False
+        self.stale = False      # 0.4.10: the drain consumed frames the FBO never got: redraw on the next paint.
 
 
 class CinemaView(QOpenGLWidget):
@@ -347,6 +379,7 @@ class CinemaView(QOpenGLWidget):
     mouseDouble = Signal(str)
     volumeWheel = Signal(float)   # Signed wheel notches: the wheel is the volume control...
     menuWheel = Signal(str)       # ...except while the track menu is open: WHEEL_UP / WHEEL_DOWN scroll its list.
+    paintResumed = Signal(float, bool)  # 0.4.10: paints are back after a drain (seconds without paint, drained all along).
     _wake = Signal()
 
     ORDER = ('ad', 'intro', 'film')  # The intro dissolves over the ad, the film over both.
@@ -372,10 +405,28 @@ class CinemaView(QOpenGLWidget):
         self.paint_count = 0
         self.menu_open = False
         self._menu_wheel = 0
+        # 0.4.10 background drain (see DRAIN_GAP_MS) and frame pacing (FRAME_PACING).
+        self.draining = False
+        self.drain_frames = 0      # Frames consumed off-screen (diagnostics and tests).
+        self.drain_episodes = 0
+        self.drain_failures = 0    # Drain ticks without a usable GL context.
+        self.paced_paints = 0      # Paints deferred to their frame's display time.
+        self._wake_at = None       # When the paint for the first unanswered mpv wake was due (monotonic).
+        self._last_wake = None
+        self._drain_started = None
+        self._drain_blind = False  # This drain episode could not consume frames (context not current).
+        self.drain_timer = QTimer(self)
+        self.drain_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.drain_timer.setInterval(DRAIN_INTERVAL_MS)
+        self.drain_timer.timeout.connect(self._drain_tick)
+        self.pace_timer = QTimer(self)
+        self.pace_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.pace_timer.setSingleShot(True)
+        self.pace_timer.timeout.connect(self.update)
         # libmpv calls the update callback on its own threads: emitting a signal there posts a queued call to the
         # UI thread (thread-safe, coalesced by update()); a callback that arrives while a paint is pending is not lost
         # either, because paintGL asks every core for update_flags() on each paint.
-        self._wake.connect(self.update, Qt.ConnectionType.QueuedConnection)
+        self._wake.connect(self._woken, Qt.ConnectionType.QueuedConnection)
         self.frameSwapped.connect(self._swapped)
 
     # Layers -------------------------------------------------------------------------------------------------
@@ -406,6 +457,8 @@ class CinemaView(QOpenGLWidget):
         elif layer.fbo is not None:
             self._orphan_gl(layer.fbo)
         layer.fbo = None
+        if not self.layers:
+            self.stop_drain()
         self.update()
         return layer.player
 
@@ -559,6 +612,7 @@ class CinemaView(QOpenGLWidget):
             self._poster_dirty = True
         finally:
             self.initialized = False
+            self.stop_drain()
             if current:
                 self.doneCurrent()
 
@@ -591,6 +645,10 @@ class CinemaView(QOpenGLWidget):
     def paintGL(self):
         if not self.initialized:
             return
+        self.pace_timer.stop()
+        self._wake_at = None
+        if self.draining:
+            self._end_drain(resumed=True)
         gl = self.context().functions()
         width, height = self._device_size()
         fresh = []
@@ -602,8 +660,9 @@ class CinemaView(QOpenGLWidget):
             resized = layer.fbo is None or layer.fbo.size() != QSize(width, height)
             if resized:
                 layer.fbo = QOpenGLFramebufferObject(QSize(width, height))
-            if flags & libmpv.RENDER_UPDATE_FRAME or resized or (layer.armed and not layer.has_frame):
+            if flags & libmpv.RENDER_UPDATE_FRAME or resized or layer.stale or (layer.armed and not layer.has_frame):
                 layer.player.render(layer.fbo.handle(), width, height, flip=True)
+                layer.stale = False
                 self._restore_state(gl)
                 if layer.armed and not layer.has_frame:
                     layer.has_frame = True
@@ -659,6 +718,103 @@ class CinemaView(QOpenGLWidget):
     def _swapped(self):
         for layer in self.layers.values():
             layer.player.report_swap()
+
+    # 0.4.10: frame pacing and the background drain ------------------------------------------------------------
+    def _woken(self):
+        """An mpv core queued a frame (or wants a redraw): paint it at its display time, drain it when unpainted."""
+        now = time.monotonic()
+        self._last_wake = now
+        if not self.drain_timer.isActive():
+            self.drain_timer.start()
+        delay = None if self.draining else self._pace_delay()
+        if delay is None or delay < 1.0:
+            if self._wake_at is None:
+                self._wake_at = now
+            self.pace_timer.stop()
+            self.update()  # Also while draining: the compositor may come back at any moment.
+            return
+        if self._wake_at is None:
+            self._wake_at = now + delay / 1000.0  # The drain gap counts from the paint we asked for.
+        if not self.pace_timer.isActive() or self.pace_timer.remainingTime() > delay:
+            self.paced_paints += 1
+            self.pace_timer.start(int(delay))
+
+    def _pace_delay(self):
+        """Milliseconds to wait before painting (None: paint now)."""
+        if not FRAME_PACING:
+            return None
+        delay = None
+        for layer in self.layers.values():
+            if not layer.player.render_context or (layer.armed and not layer.has_frame):
+                continue
+            try:
+                ahead = layer.player.frame_delay_ms()
+            except Exception:  # A core going away: just paint.
+                return None
+            if ahead is None:
+                continue  # Nothing queued on this core.
+            delay = ahead if delay is None else min(delay, ahead)
+        if delay is None:
+            return None
+        return min(max(0.0, delay - PACE_LEAD_MS), PACE_MAX_MS)
+
+    def _drain_tick(self):
+        """Runs while mpv wakes us: when no paint followed a due frame for DRAIN_GAP_MS, consume it off-screen."""
+        now = time.monotonic()
+        if not self.layers:
+            self.stop_drain()
+            return
+        if self._wake_at is None:
+            if self._last_wake is None or (now - self._last_wake) * 1000.0 >= DRAIN_IDLE_MS:
+                self.drain_timer.stop()  # Paused / ended: the next wake starts it again (draining stays as it is).
+            return
+        if not self.draining:
+            if (now - self._wake_at) * 1000.0 < DRAIN_GAP_MS:
+                return  # paintGL may still come.
+            self.draining, self._drain_started, self._drain_blind = True, now, False
+            self.drain_episodes += 1
+            log.info('Cinema window is not being painted: video frames are consumed in the background')
+        live = [self.layers[name] for name in self.ORDER
+                if name in self.layers and self.layers[name].player.render_context]
+        if not live or not self._make_current():
+            self.drain_failures += 1
+            self._drain_blind = True
+            return
+        consumed = False
+        try:
+            for layer in live:
+                if not layer.player.update_flags() & libmpv.RENDER_UPDATE_FRAME:
+                    continue
+                fbo = layer.fbo
+                if fbo is not None:
+                    layer.player.render(fbo.handle(), fbo.width(), fbo.height(), flip=True, skip_rendering=True)
+                else:
+                    layer.player.render(0, 0, 0, flip=True, skip_rendering=True)
+                layer.player.report_swap()
+                layer.stale = consumed = True
+                self.drain_frames += 1
+            if consumed:
+                self._restore_state(self.context().functions())
+        finally:
+            self.doneCurrent()
+        self._wake_at = None
+
+    def _end_drain(self, resumed=False):
+        if not self.draining:
+            return
+        gap = max(0.0, time.monotonic() - (self._drain_started or time.monotonic()))
+        drained = not self._drain_blind
+        self.draining, self._drain_started, self._drain_blind = False, None, False
+        log.info('Cinema window is painted again after %.1f s (frames drained: %s)', gap, drained)
+        if resumed:
+            QTimer.singleShot(0, lambda: self.paintResumed.emit(gap, drained))
+
+    def stop_drain(self):
+        """reset() / release() / a lost context / the last layer gone: no timer may keep running."""
+        self.drain_timer.stop()
+        self.pace_timer.stop()
+        self.draining, self._drain_started, self._drain_blind = False, None, False
+        self._wake_at = None
 
     # Pointer ------------------------------------------------------------------------------------------------
     def _device_point(self, position):
@@ -744,6 +900,9 @@ class CinemaSurface(QObject):
         self.intro = intro              # IntroSource-like (current / refresh_async / quarantine); None: bundled only.
         self.intro_choice = BUNDLED     # What the launch on screen plays; fixed until the next present().
         self.handles = {}
+        self.film_props = {}  # 0.4.10: FILM_OBSERVED values pushed by the film core.
+        self.resyncs = 0      # 0.4.10: exact seeks after a window that was not painted (see _paint_resumed).
+        self._deinterlace_checked = False
         self.phase = 'idle'
         self.timeline = None
         self.failure = ''
@@ -807,6 +966,7 @@ class CinemaSurface(QObject):
         self.ad_timer.timeout.connect(self._ad_tick)
         self._events.connect(self._drain, Qt.ConnectionType.QueuedConnection)
         self.view.frameReady.connect(self._frame_ready)
+        self.view.paintResumed.connect(self._paint_resumed)
         self.view.glFailed.connect(self._fail)
         self.view.mouseMoved.connect(self._mouse_moved)
         self.view.mouseButton.connect(self._mouse_button)
@@ -820,6 +980,9 @@ class CinemaSurface(QObject):
         player.set_wakeup_callback(self._events.emit)
         if name == 'film':
             player.observe('fullscreen')  # mpv's f / Esc / double-click ask the window to change mode.
+            self.film_props = {}
+            for prop in FILM_OBSERVED:
+                player.observe(prop)
         self.handles[name] = player
         self.view.attach(name, player, 1.0 if name == 'intro' else 0.0)
         return player
@@ -994,15 +1157,15 @@ class CinemaSurface(QObject):
         film = self.handles.get('film')
         if film is None or self.film_frame_at is None:
             return False
-        cached = film.get('demuxer-cache-duration')
-        return (isinstance(cached, (int, float)) and cached >= PRESTART_CACHE_SECONDS) or film.get('demuxer-cache-idle') is True
+        cached = self.film_prop('demuxer-cache-duration')
+        return (isinstance(cached, (int, float)) and cached >= PRESTART_CACHE_SECONDS) or self.film_prop('demuxer-cache-idle') is True
 
     def _film_progressing(self):
         """Decoded and visibly filling its cache: a film that will be ready within a moment."""
         film = self.handles.get('film')
         if film is None or self.film_frame_at is None:
             return False
-        cached = film.get('demuxer-cache-duration')
+        cached = self.film_prop('demuxer-cache-duration')
         return isinstance(cached, (int, float)) and cached >= INTRO_GATE_PROGRESS_S
 
     def _decide_intro_gate(self):
@@ -1269,6 +1432,7 @@ class CinemaSurface(QObject):
         self._film_alive, self._film_exit, self._film_reason = True, None, None
         self.started.clear()
         self.film_loaded_at, self.film_frame_at, self.film_started_at = time.monotonic(), None, None
+        self._deinterlace_checked = False
         self.phase = 'warmup'
         self._loaded_core = film
         self._watch_frames()  # Also a reconnect from a playing film: its new first frame must reach the screen.
@@ -1342,6 +1506,65 @@ class CinemaSurface(QObject):
 
     def film_player(self):
         return self.handles.get('film')
+
+    def _auto_deinterlace(self, film):
+        """0.4.10: libmpv without --deinterlace=auto (0.35): look at the first decoded frame of each load once and
+        switch yadif on for an interlaced one (1080i broadcasts); progressive films keep their full resolution."""
+        if self._deinterlace_checked or 'deinterlace' not in (getattr(film, 'rejected', None) or ()):
+            return
+        self._deinterlace_checked = True
+        try:
+            interlaced = film.get('video-frame-info/interlaced')
+        except Exception:
+            return
+        if interlaced is True and film.try_set('deinterlace', 'yes'):
+            log.info('Interlaced film: deinterlacing switched on')
+
+    def film_prop(self, name):
+        """0.4.10: the film core's last pushed value of an observed property (FILM_OBSERVED), never a blocking call
+        once mpv pushed it; a core that never pushed it (fakes, a property mpv does not know) is asked directly."""
+        film = self.handles.get('film')
+        if film is None:
+            return None
+        if name in self.film_props:
+            return self.film_props[name]
+        try:
+            return film.get(name)
+        except Exception:
+            return None
+
+    def film_values(self, names):
+        """0.4.10: the playback monitor's sample, read from the pushed values (see FILM_OBSERVED)."""
+        return {name: self.film_prop(name) for name in names}
+
+    def _paint_resumed(self, gap, drained):
+        """0.4.10: the window is painted again after a background drain (CinemaView.paintResumed).
+
+        A drain that kept consuming frames leaves nothing to catch up; a drain without GL context (or a drift
+        above RESYNC_AVSYNC_S) is re-aligned with one exact seek to the current second, never a fast-forward race."""
+        film = self.handles.get('film')
+        if film is None or self.phase not in self.PLAYING or self.film_prop('pause') is True:
+            return
+        drift = None
+        if drained:
+            try:
+                drift = film.get('avsync')
+            except Exception:
+                drift = None
+            if not isinstance(drift, (int, float)) or abs(drift) <= RESYNC_AVSYNC_S:
+                return
+        elif gap < RESYNC_GAP_S:
+            return
+        position = self.film_prop('time-pos')
+        if not isinstance(position, (int, float)) or position < 0:
+            return
+        try:
+            film.command('seek', f'{position:.3f}', 'absolute+exact')
+        except libmpv.MpvError as error:
+            log.info('Film resync after %.1f s without paint failed: %s', gap, error)
+            return
+        self.resyncs += 1
+        log.info('Film re-aligned after %.1f s without paint (drained %s, drift %s)', gap, drained, drift)
 
     def accepts_input(self):
         return self.phase in self.PLAYING and 'film' in self.handles
@@ -1425,6 +1648,8 @@ class CinemaSurface(QObject):
             self.view.arm(name)
             if name == 'ad':
                 self._ad_warmed(player)
+            elif name == 'film':
+                self._auto_deinterlace(player)
         elif name == 'ad' and event.id == libmpv.EVENT_SHUTDOWN:
             self._close('ad')
             if self._ad is not None and self._ad['state'] in ('queued', 'playing'):
@@ -1432,6 +1657,8 @@ class CinemaSurface(QObject):
         elif name == 'ad' and event.id == libmpv.EVENT_END_FILE and event.reason == libmpv.END_ERROR:
             if self._ad is not None and self._ad['state'] in ('queued', 'playing'):
                 self._end_ad('error')  # A broken creative is skipped; the film is never blocked by it.
+        elif event.id == libmpv.EVENT_PROPERTY_CHANGE and name == 'film' and event.name in FILM_OBSERVED:
+            self.film_props[event.name] = event.value
         elif event.id == libmpv.EVENT_PROPERTY_CHANGE and event.name == 'fullscreen' and name == 'film':
             if isinstance(event.value, bool) and event.value != self._fullscreen and self.accepts_input():
                 self._fullscreen = event.value
@@ -1509,8 +1736,8 @@ class CinemaSurface(QObject):
         with_intro = self.intro_choice.enabled
         if self._intro_holds(now):
             return  # Film not ready at the 5 s mark: the intro plays to its end, never a black screen.
-        cached = film.get('demuxer-cache-duration')
-        idle = film.get('demuxer-cache-idle')
+        cached = self.film_prop('demuxer-cache-duration')
+        idle = self.film_prop('demuxer-cache-idle')
         held = (now - self.film_frame_at) * 1000
         hold_limit = PRESTART_MAX_HOLD_MS if with_intro else NO_INTRO_MAX_HOLD_MS
         if (isinstance(cached, (int, float)) and cached >= PRESTART_CACHE_SECONDS) or idle is True or held >= hold_limit:
@@ -1838,8 +2065,16 @@ class CinemaEngine:
     def property(self, name):
         if self._external is not None:
             return self._external.property(name)
+        if name in FILM_OBSERVED:
+            return self.surface.film_prop(name)  # 0.4.10: pushed by the core, no blocking read on the UI thread.
         player = self.surface.film_player()
         return player.get(name) if player is not None else None
+
+    def observed_values(self, names):
+        """0.4.10: resilience.read_engine's sample without a single synchronous mpv call (None: ask property())."""
+        if self._external is not None or self.surface.film_player() is None:
+            return None
+        return self.surface.film_values(names)
 
     def enable_osc(self):
         """The surface shows the OSC itself when the dissolve ends."""

@@ -951,8 +951,9 @@ class StubApi:
 
 class FakeInhibitor:
     def __init__(self): self.active, self.history = False, []
-    def set_active(self, wanted):
+    def set_active(self, wanted, display=False):
         self.active = bool(wanted)
+        self.display = bool(wanted and display)
         self.history.append(self.active)
     def release(self):
         self.active = False
