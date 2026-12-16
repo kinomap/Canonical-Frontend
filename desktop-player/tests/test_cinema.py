@@ -73,6 +73,7 @@ class FakeView(QWidget):
     mouseDouble = Signal(str)
     volumeWheel = Signal(float)
     menuWheel = Signal(str)
+    paintResumed = Signal(float, bool)
 
     def __init__(self):
         super().__init__()
@@ -170,7 +171,7 @@ def test_present_starts_the_intro_at_once_and_prepares_a_silent_paused_film_core
     assert intro.commands == [('loadfile', str(INTRO_VIDEO))]
     assert intro.options['keep-open'] == 'always' and intro.options['panscan'] == '1.0' and intro.options['vo'] == 'libmpv'
     assert film.options['pause'] == 'yes' and film.options['volume'] == '0' and film.commands == []
-    assert film.observed == ['fullscreen'] and surface.view.alpha('intro') == 1.0 and surface.view.alpha('film') == 0.0
+    assert film.observed == ['fullscreen', *cinema.FILM_OBSERVED] and surface.view.alpha('intro') == 1.0 and surface.view.alpha('film') == 0.0
     assert surface.present() is True and len(intro.commands) == 1  # Idempotent while on screen.
     surface.shutdown()
 

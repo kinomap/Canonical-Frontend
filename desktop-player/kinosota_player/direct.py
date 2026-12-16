@@ -23,6 +23,7 @@ from .resilience import (NORMAL_ENDS, PlaybackMonitor, RecoveryBudget, ResumePoi
                          engine_end_reason, log_close, read_engine, recovery_retryable, resume_args, stream_expired)
 from .torrents import audio_args, media_title_args
 from .ads import fetch_preroll, report as report_ad
+from .power import SleepInhibitor
 from .intro_source import target_for
 
 log = logging.getLogger('kinosota.direct')
@@ -878,6 +879,12 @@ class DirectPlayer(QObject):
         self.recovery_timer = QTimer(self)
         self.recovery_timer.setSingleShot(True)
         self.recovery_timer.timeout.connect(self._run_recovery)
+        # 0.4.10: a film playing (not paused) keeps the PC and its screen awake; pause / stop / quit let them sleep.
+        self.sleep = SleepInhibitor(why='Film playback')
+        self.awake_timer = QTimer(self)
+        self.awake_timer.setInterval(1000)
+        self.awake_timer.timeout.connect(self._sync_awake)
+        self.awake_timer.start()
         self.splash = self._make_splash() if show_splash else None
         if cinema is not None:
             self._watch_cinema(cinema)
@@ -1551,7 +1558,13 @@ class DirectPlayer(QObject):
             self.cancel_reported = True
             self.finished.emit(self.cancel_code)
 
+    def _sync_awake(self):
+        watching = not self.retired and self.monitor.watching()
+        self.sleep.set_active(watching, display=watching)
+
     def _stop_everything(self):
+        self.awake_timer.stop()
+        self.sleep.release()
         self.retired = True
         self.generation += 1  # warm_stream polls this and stops; late open_launch results are dropped.
         self.frame_token += 1

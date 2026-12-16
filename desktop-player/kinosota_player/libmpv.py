@@ -31,6 +31,16 @@ END_EOF, END_STOP, END_QUIT, END_ERROR, END_REDIRECT = 0, 2, 3, 4, 5
 # mpv_render_param_type
 RENDER_INVALID, RENDER_API_TYPE, RENDER_OPENGL_INIT_PARAMS, RENDER_OPENGL_FBO, RENDER_FLIP_Y = 0, 1, 2, 3, 4
 RENDER_BLOCK_FOR_TARGET_TIME = 12
+# 0.4.10: MPV_RENDER_PARAM_SKIP_RENDERING consumes the queued frame without drawing it (vo_libmpv still advances,
+# so a window the compositor stopped painting never stalls mpv's video output; see cinema.CinemaView._drain_tick).
+RENDER_SKIP_RENDERING = 13
+# 0.4.10: MPV_RENDER_PARAM_NEXT_FRAME_INFO (mpv_render_context_get_info): when the queued frame wants to be shown.
+RENDER_NEXT_FRAME_INFO = 11
+# MPV_RENDER_PARAM_ADVANCED_CONTROL (10) stays OFF on purpose: with it mpv may wait for the render thread (dr_helper),
+# and our render thread is the Qt UI thread, which also makes synchronous client calls (keys, volume, commands).
+# render.h forbids exactly that combination (deadlock), so the cinema never passes it.
+RENDER_ADVANCED_CONTROL = 10
+RENDER_FRAME_INFO_PRESENT, RENDER_FRAME_INFO_REDRAW, RENDER_FRAME_INFO_REPEAT = 1, 2, 4
 RENDER_UPDATE_FRAME = 1
 # Render API (mpv_render_context_*) exists since client API 1.28 (mpv 0.28).
 MIN_CLIENT_API = (1 << 16) | 28
@@ -91,6 +101,10 @@ GET_PROC_ADDRESS = CFUNCTYPE(c_void_p, c_void_p, c_char_p)
 
 class mpv_opengl_init_params(Structure):
     _fields_ = [('get_proc_address', GET_PROC_ADDRESS), ('get_proc_address_ctx', c_void_p), ('extra_exts', c_char_p)]
+
+
+class mpv_render_frame_info(Structure):
+    _fields_ = [('flags', c_uint64), ('target_time', c_int64)]
 
 
 class mpv_opengl_fbo(Structure):
@@ -154,6 +168,13 @@ def _declare(lib):
     lib.mpv_render_context_update.argtypes = [c_void_p]
     lib.mpv_render_context_update.restype = c_uint64
     lib.mpv_render_context_report_swap.argtypes = [c_void_p]
+    try:  # 0.4.10 frame pacing; optional: a libmpv without them simply paints as soon as a frame is queued.
+        lib.mpv_render_context_get_info.argtypes = [c_void_p, mpv_render_param]
+        lib.mpv_render_context_get_info.restype = c_int
+        lib.mpv_get_time_us.argtypes = [c_void_p]
+        lib.mpv_get_time_us.restype = c_int64
+    except AttributeError:
+        pass
     lib.mpv_render_context_free.argtypes = [c_void_p]
 
 
@@ -390,17 +411,62 @@ class Mpv:
     def update_flags(self):
         return int(self.lib.mpv_render_context_update(self.render_context)) if self.render_context else 0
 
-    def render(self, fbo, width, height, *, flip=True):
+    def render(self, fbo, width, height, *, flip=True, skip_rendering=False):
+        """Draw the queued (or current) frame into ``fbo``; never blocks for the frame's display time.
+
+        skip_rendering: 0.4.10 background drain. The frame is consumed (vo_libmpv moves on, audio and video stay
+        in sync) but nothing is drawn: the window is not being presented anyway."""
         if not self.render_context:
             return
         target = mpv_opengl_fbo(int(fbo), int(width), int(height), 0)
         flip_y = c_int(1 if flip else 0)
         block = c_int(0)  # Several players share one paintGL: never wait for a frame's display time.
-        params = (mpv_render_param * 4)(mpv_render_param(RENDER_OPENGL_FBO, cast(pointer(target), c_void_p)),
+        skip = c_int(1 if skip_rendering else 0)
+        params = (mpv_render_param * 5)(mpv_render_param(RENDER_OPENGL_FBO, cast(pointer(target), c_void_p)),
                                         mpv_render_param(RENDER_FLIP_Y, cast(pointer(flip_y), c_void_p)),
                                         mpv_render_param(RENDER_BLOCK_FOR_TARGET_TIME, cast(pointer(block), c_void_p)),
+                                        mpv_render_param(RENDER_SKIP_RENDERING, cast(pointer(skip), c_void_p)),
                                         mpv_render_param(RENDER_INVALID, None))
         self.lib.mpv_render_context_render(self.render_context, params)
+
+    def next_frame_info(self):
+        """0.4.10: (flags, target_time) of the frame mpv queued for display, or None (nothing queued / unknown)."""
+        get_info = getattr(self.lib, 'mpv_render_context_get_info', None)
+        if not self.render_context or get_info is None:
+            return None
+        info = mpv_render_frame_info(0, 0)
+        try:
+            code = get_info(self.render_context, mpv_render_param(RENDER_NEXT_FRAME_INFO, cast(pointer(info), c_void_p)))
+        except (ctypes.ArgumentError, OSError, TypeError):
+            return None
+        if not isinstance(code, int) or code < 0 or not int(info.flags) & RENDER_FRAME_INFO_PRESENT:
+            return None
+        return int(info.flags), int(info.target_time)
+
+    def time_us(self):
+        get_time = getattr(self.lib, 'mpv_get_time_us', None)
+        if not self.handle or get_time is None:
+            return None
+        value = get_time(self.handle)
+        return int(value) if isinstance(value, int) else None
+
+    def frame_delay_ms(self):
+        """0.4.10: ms until the queued frame is due; 0.0 paints at once (redraw, already due, unknown clock);
+        None when nothing is queued. target_time is documented in mpv_get_time_us() units; a value a thousand
+        times off (a build reporting the core's nanosecond clock) is converted."""
+        info = self.next_frame_info()
+        if info is None:
+            return None
+        flags, target = info
+        now = self.time_us()
+        if now is None or flags & RENDER_FRAME_INFO_REDRAW or target <= 0:
+            return 0.0
+        ahead = target - now
+        if abs(ahead) > 10_000_000 and abs(target // 1000 - now) <= 10_000_000:
+            ahead = target // 1000 - now
+        if abs(ahead) > 10_000_000:
+            return 0.0
+        return max(0.0, ahead / 1000.0)
 
     def report_swap(self):
         if self.render_context:

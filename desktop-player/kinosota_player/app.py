@@ -185,7 +185,7 @@ class Window(QMainWindow):
         self.series=SeriesPage(self.api,lambda *job:self.work(*job),self.show_error,self.language,self.title_language)
         self.series.playRequested.connect(self.play_episode);self.series.backdropChanged.connect(self.show_series_art);self.pages.addWidget(self.series)
         # 0.3.0: «ТВ» page (index 4): the local LAN HTTP bridge (off until the viewer turns it on), tray and sleep lock.
-        self.tv_bridge=TvBridge(self.api,self.preferences,intro=shared_intro());self.sleep=SleepInhibitor();self._quitting=False;self.tray=None;self._tray_told=False;self._in_tray=False
+        self.tv_bridge=TvBridge(self.api,self.preferences,intro=shared_intro());self.sleep=SleepInhibitor(why='Film / TV bridge playback');self._quitting=False;self.tray=None;self._tray_told=False;self._in_tray=False
         self.tv=TvSection(self.tv_bridge,self.language,run=lambda fn,done=None,fail=None:self.work(fn,done,fail or (lambda error:None)),auth_failed=self.show_error);self.tv.bridgeToggled.connect(self.on_tv_bridge_toggled);self.tv.tray_available=self.tray_available;self.pages.addWidget(self.tv)
     def page_changed(self,index):
         if index!=2:self.torrents.poll.stop()  # Detail progress polling only while it is on screen.
@@ -1114,15 +1114,21 @@ class Window(QMainWindow):
     def on_tv_bridge_toggled(self,running):
         if running:self.ensure_tray();self.update_tray_status()
         else:
-            self.sleep.release();self.hide_tray()
+            # 0.4.10: the bridge going off drops only its own share of the lock: a film playing on the desktop keeps
+            # the PC and the screen awake without the 1 s gap until the next sync_tv().
+            film=not self.closed and self.film_keeps_awake();self.sleep.set_active(film,display=film);self.hide_tray()
             if self._in_tray and not self.closed:self.show_from_tray()
     def stop_tv_bridge(self):
         self.tv_bridge.remember_enabled(False)  # «Остановить» in the tray is the viewer's choice: no autostart next time
         self.tv_bridge.stop();self.tv.refresh();self.on_tv_bridge_toggled(False)
+    def film_keeps_awake(self):
+        """0.4.10: a film playing (not paused) in the desktop player keeps the PC and its screen awake."""
+        monitor=getattr(self,'playback_monitor',None)
+        return bool(monitor is not None and monitor.watching())
     def sync_tv(self):
         """Once a second: the PC may sleep unless a TV is really playing; keep the TV page and the tray fresh."""
         if self.closed:return
-        self.sleep.set_active(self.tv_bridge.playing)
+        film=self.film_keeps_awake();self.sleep.set_active(self.tv_bridge.playing or film,display=film)  # 0.4.10: a desktop film too
         if self.pages.currentIndex()==TV_PAGE:self.tv.refresh()
         self.update_tray_status()
     def hide_to_tray(self):
