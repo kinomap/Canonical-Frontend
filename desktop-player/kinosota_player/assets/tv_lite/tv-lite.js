@@ -4584,7 +4584,7 @@
             st.pending = true; st.active = true; st.resumeAt = at;
             stopWatch();
             reportTvDiag('rec', String(reason) + '|at=' + at + '|n=' + st.attempts.length + '|d=' + delay + (refresh ? '|fresh' : ''));
-            playerMessage('Связь прервалась — переподключаемся…');
+            stageMessage('Связь прервалась — переподключаемся…', 'film_reconnect');
             st.timer = setTimeout(function () {
                 st.timer = null;
                 if (id !== player.loadId || !player.card) { st.pending = false; return; }
@@ -5558,7 +5558,10 @@
         var now = new Date().getTime();
         var allowed = false;
         if (!player.problem) {
-            if (player.phase === 'film' && player.firstFrame && player.ready) {
+            if (reason === 'film_reconnect') {
+                /* 0.4.9: StreamRecovery reopens the film after its first frame; never over the intro / pre-roll / a seam */
+                allowed = player.phase === 'film';
+            } else if (player.phase === 'film' && player.firstFrame && player.ready) {
                 allowed = reason === 'film_stall';
             } else if (player.filmWaitSince > 0 && player.phase !== 'ad' && !hasAdAhead() && !player.filmBytesReady && !player.firstFrame) {
                 allowed = now - player.filmWaitSince >= FILM_WAIT_LABEL_MS;
@@ -8094,7 +8097,7 @@
 
     function onPlaybackEnded() {
         /* 0.4.9: a premature 'ended' (the media connection dropped) is never a closed player */
-        if (player.phase === 'film' && StreamRecovery.ended()) return;
+        if (player.phase === 'film' && typeof StreamRecovery !== 'undefined' && StreamRecovery.ended()) return;
         if (player.phase === 'film') trackEpisodeProgress(true);
         if (player.phase === 'intro' || player.phase === 'ad') {
             advanceFromCommercial('ended');

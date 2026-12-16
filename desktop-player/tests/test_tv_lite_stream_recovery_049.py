@@ -63,6 +63,7 @@ var ctx = {
   restartFilmAt: function (stream, at) { log.push('restart:' + stream.url + '@' + at); ctx.player.loadId += 1; ctx.player.firstFrame = false; },
   playerProblem: function (kind) { log.push('problem:' + kind); },
   playerMessage: function (text) { log.push('msg:' + text); },
+  stageMessage: function (text, reason) { log.push('stage:' + reason + ':' + text); return true; },
   reportTvDiag: function (tag, detail) { log.push('diag:' + tag); },
   closePlayer: function () { log.push('close'); }
 };
@@ -184,3 +185,33 @@ def test_hooks_route_every_engine_end_error_and_stall_through_stream_recovery():
     assert re.search(r'function startStream\(\) \{[^}]*StreamRecovery\.reset\(\)', code)
     block = recovery_block()
     assert not re.search(r'=>|`|\b(?:let|const)\s+[A-Za-z_$\[{]|\bclass\s+[A-Za-z_$]', block)
+
+
+def test_reconnect_status_goes_through_the_stage_gate_and_never_over_the_commercials():
+    log = run('ended_early')['log']
+    assert 'stage:film_reconnect:Связь прервалась — переподключаемся…' in log
+    assert not any(line.startswith('msg:Связь') for line in log)
+    code = TV_LITE.read_text(encoding='utf-8')
+    gate = code[code.index('    function stageMessage(text, reason) {'):]
+    gate = gate[:gate.index('\n    }\n') + len('\n    }\n')]
+    harness = r'''
+var vm = require('vm');
+var shown = [];
+var ctx = { Date: Date, String: String, player: { problem: false, phase: 'intro', firstFrame: false, ready: false,
+            filmWaitSince: 0, filmBytesReady: false }, FILM_WAIT_LABEL_MS: 1500,
+            hasAdAhead: function () { return false; }, msgDiag: function () {},
+            playerMessage: function (t) { shown.push(t); } };
+vm.createContext(ctx);
+vm.runInContext(process.argv[1] + '\nthis.gate = stageMessage;', ctx);
+var out = {};
+out.intro = ctx.gate('R', 'film_reconnect');
+ctx.player.phase = 'ad'; out.ad = ctx.gate('R', 'film_reconnect');
+ctx.player.phase = 'film'; out.reopening = ctx.gate('R', 'film_reconnect');
+ctx.player.problem = true; out.problem = ctx.gate('R', 'film_reconnect');
+out.shown = shown;
+process.stdout.write(JSON.stringify(out));
+'''
+    result = subprocess.run([NODE, '-e', harness, gate], capture_output=True, text=True, timeout=30, check=True)
+    out = json.loads(result.stdout)
+    assert out['intro'] is False and out['ad'] is False and out['problem'] is False
+    assert out['reopening'] is True and out['shown'] == ['R']
