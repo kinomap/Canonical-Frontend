@@ -46,7 +46,7 @@ import { AD_PREPARE_WAIT_MS, AD_WATCHDOG_MS, adPlanPath, createTvAdPlan, type Tv
 import type { Cue } from '@/utils/adTimeline'
 import { installTvDebugConsole, tvDebugFatal, tvDebugLog } from './tvDebugConsole'
 import { endTvSession, formatUncleanSession, installTvCrashHandlers, startTvSession, tvCrumb, tvSessionAlive } from './tvCrashLog'
-import { StreamRecovery, isEarlyEnd, type RecoveryAttempt } from './tvRecovery'
+import { StreamRecovery, isFinalRecoveryError, type RecoveryAttempt, type RecoveryResult } from './tvRecovery'
 import { SeekHold, formatHudClock, fractionAt, timeAtFraction } from './tvSeekBar'
 import {
   audioMetaFromCatalog, audioMetaFromTorrent, audioParamOf, buildAudioOptions, supportsNodeAudio, switchableSources, withAudioParam,
@@ -521,7 +521,11 @@ async function freshStreamUrl(): Promise<string> {
     if (ticket.source_id) activeSourceId.value = ticket.source_id
     url = ticket.stream_url
   } else if (current.kind === 'movie') {
-    endLease()
+    // The old session ends BEFORE the new one starts (awaited, not a keepalive beacon): its slot is
+    // free when the backend counts concurrent streams, so the reopen never hits a false limit.
+    const previous = sessionId
+    endLease(false)
+    if (previous) await apiClient.stopPlayback(previous).catch(() => {})
     const res = await apiClient.startPlayback(current.id)
     if (!res.media_url) throw new Error('NO_MEDIA_URL')
     beginLease(res.session_id, res.heartbeat_interval_seconds)
@@ -563,7 +567,7 @@ async function switchSource(sourceId: string, position: number) {
   recoveryNote.value = ''
 }
 
-async function runRecovery(attempt: RecoveryAttempt): Promise<boolean> {
+async function runRecovery(attempt: RecoveryAttempt): Promise<RecoveryResult> {
   if (released || stage !== 'film') return true
   tvCrumb('recovery', { n: attempt.attempt, why: attempt.reason, pos: attempt.position, fresh: attempt.refresh, engine: activeEngine.value })
   tvDebugLog('warn', `recovery #${attempt.attempt} (${attempt.reason}) at ${Math.round(attempt.position)} s${attempt.refresh ? ' · fresh URL' : ''}`)
@@ -574,7 +578,8 @@ async function runRecovery(attempt: RecoveryAttempt): Promise<boolean> {
     return ok
   } catch (error) {
     tvCrumb('recovery_failed', { n: attempt.attempt, msg: error instanceof Error ? error.message : String(error) })
-    return false
+    // No access / gone: no retry can change that, the error screen shows at once.
+    return isFinalRecoveryError(error) ? 'final' : false
   }
 }
 
@@ -1240,8 +1245,9 @@ const engineCallbacks: NativePlayerCallbacks = {
     if (stage === 'intro') onIntroClipDone()
     else if (stage === 'film') {
       // A cut progressive stream «ends» long before the film does: reopen at that second instead of the credits.
+      // 0.4.9: also with an unknown duration (.ts, cut before the metadata) once the film played (no loop at the end).
       const position = recovery.position
-      if (isEarlyEnd(position, duration.value)) {
+      if (recovery.endedEarly(position, duration.value)) {
         tvCrumb('ended_early', { pos: position, dur: duration.value })
         if (recovery.trigger('ended_early')) { buffering.value = true; recoveryNote.value = 'Восстанавливаем поток…'; return }
       }
@@ -1272,13 +1278,22 @@ function beginLease(id: string, intervalSeconds?: number) {
   historyWriter = createHistoryWriter()
   clearInterval(heartbeatTimer)
   const every = Math.max(10, intervalSeconds ?? 30) * 1000
-  heartbeatTimer = setInterval(() => { void apiClient.heartbeatPlayback(id).catch(() => {}) }, every)
+  heartbeatTimer = setInterval(() => {
+    void apiClient.heartbeatPlayback(id).then((res) => {
+      // The backend dropped this session (lease expired / taken over): reopen with a fresh one from
+      // the same second instead of letting the Media Node cut the film later.
+      if (res && res.ok === false && sessionId === id && stage === 'film' && !released) {
+        tvCrumb('lease_lost', { pos: recovery.position })
+        if (recovery.trigger('lease_lost')) recoveryNote.value = 'Восстанавливаем поток…'
+      }
+    }).catch(() => { /* transient: the lease window absorbs it */ })
+  }, every)
 }
 
-function endLease() {
+function endLease(stop = true) {
   clearInterval(heartbeatTimer)
   heartbeatTimer = undefined
-  if (sessionId) void apiClient.stopPlayback(sessionId, { keepalive: true }).catch(() => {})
+  if (stop && sessionId) void apiClient.stopPlayback(sessionId, { keepalive: true }).catch(() => {})
   sessionId = ''
 }
 
