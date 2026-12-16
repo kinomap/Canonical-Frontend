@@ -185,7 +185,11 @@ def test_real_ts_with_a_damaged_section_plays_through_without_closing(ts_film, t
 
 def test_real_ts_cut_seen_as_an_end_of_file_is_an_early_eof_and_resumes_at_that_second(ts_film, tmp_path):
     """Without mpv's own reconnect the cut is an «end-of-file» at minute ~1 of 2.5: end_kind calls it early_eof and
-    the reopened film starts RESUME_REWIND_S before the last second, then plays to the real end."""
+    the reopened film starts RESUME_REWIND_S before the last second, then plays to the real end.
+
+    Some mpv / FFmpeg builds (the macOS and Windows CI runners) resume a short HTTP answer by themselves even with
+    reconnect=0: the cut never reaches the player and the single run ends as the real end. Either way the film is
+    never 'finished' before its end and goes on past the cut with a ranged request."""
     root, cert, key = ts_film
     server = _Server(root, cert, key, cut=0.5)
     try:
@@ -193,8 +197,10 @@ def test_real_ts_cut_seen_as_an_end_of_file_is_an_early_eof_and_resumes_at_that_
     finally:
         server.close()
     assert server.cut_done
-    assert kinds[0][0] == 'early_eof' and 20 < kinds[0][1] < FILM_S - resilience.EARLY_EOF_MARGIN_S, kinds
     assert kinds[-1][0] == 'finished' and reached >= FILM_S - 5, (reached, kinds)
     assert len(kinds) <= 3, kinds
+    for kind, position, _ in kinds[:-1]:  # Where the cut is an end-of-file (Linux mpv): early_eof at the cut second.
+        assert kind == 'early_eof' and 20 < position < FILM_S - resilience.EARLY_EOF_MARGIN_S, kinds
+    size = os.path.getsize(root / 'film.ts')
     resumed = [int(r[6:].split('-')[0]) for r in server.requests if r.startswith('bytes=')]
-    assert any(0 < offset < os.path.getsize(root / 'film.ts') * 0.9 for offset in resumed[2:]), server.requests
+    assert any(size * 0.3 < offset < size * 0.9 for offset in resumed), server.requests
