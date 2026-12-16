@@ -6,7 +6,7 @@ import AdPlaybackContainer from './AdPlaybackContainer.vue'
 import CinemaIntro from './CinemaIntro.vue'
 import { missingPicture, soundWatcher } from '@/lib/browserCodecs'
 import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, pausedFilmReady, prefersReducedMotion, probeFilmBytes, type IntroGate } from '@/lib/cinemaIntro'
-import { RESUME_REWIND_S, StreamRecovery, isFinalRecoveryError, recoverableMediaError, type RecoveryAttempt, type RecoveryReason, type RecoveryResult } from '@/lib/streamRecovery'
+import { StreamRecovery, isFinalRecoveryError, recoverableMediaError, resumeTarget, type RecoveryAttempt, type RecoveryReason, type RecoveryResult } from '@/lib/streamRecovery'
 import { computed, nextTick, ref, onMounted, onBeforeUnmount, watch } from 'vue'
 
 const props = withDefaults(defineProps<{
@@ -313,7 +313,7 @@ async function runRecovery(attempt: RecoveryAttempt): Promise<RecoveryResult> {
   }
   const v = videoRef.value
   if (!v || props.src !== source) return true
-  resumeAt = Math.max(0, attempt.position - RESUME_REWIND_S)
+  resumeAt = resumeTarget(attempt)  // 0.4.10: a stuck seek reopens exactly at its target
   const settled = new Promise<boolean>((resolve) => { settleAttempt = resolve })
   const limit = setTimeout(() => finishAttempt(false), RECOVERY_LOAD_LIMIT_MS)
   await nextTick()
@@ -453,7 +453,9 @@ function pause(){videoRef.value?.pause()}
 /** Continue in the browser after the incompatibility notice (no second report). */
 function resume(){silentReported=true;sound.finish();const played=videoRef.value?.play() as Promise<void>|undefined;played?.catch?.(()=>{})}
 defineExpose({pause,resume,primeIntro,cancelPrimedIntro,leaseLost})
-function handleSeeked(){if(videoRef.value&&!videoRef.value.ended)historyEnded=false;if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy)recovery.notePosition(videoRef.value.currentTime);void saveHistory()}
+function handleSeeked(){if(videoRef.value&&!videoRef.value.ended)historyEnded=false;if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy)recovery.noteSeeked(videoRef.value.currentTime);void saveHistory()}
+// 0.4.10: a seek starts its own stall clock: one that never lands reopens the stream at the target.
+function handleSeeking(){adsRef.value?.tick();if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy)recovery.noteSeeking(videoRef.value.currentTime)}
 function handleLoadedMetadata() {
   if (!videoRef.value) return
   duration.value = videoRef.value.duration
@@ -681,7 +683,7 @@ onBeforeUnmount(() => {
         @ended="handleEnded"
         @click="togglePlay"
         :autoplay="requested && !targetId && !introPlaying"
-        @seeking="adsRef?.tick()"
+        @seeking="handleSeeking"
         @seeked="handleSeeked"
       ></video>
       

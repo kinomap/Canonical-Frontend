@@ -1241,6 +1241,29 @@ def test_sleep_lock_only_while_a_tv_really_plays(window):
     assert not w.sleep.active
 
 
+def test_stopping_the_bridge_never_drops_the_lock_of_a_desktop_film(window):
+    """0.4.10: turning the TV bridge off (toggle or tray) keeps the sleep / screen lock of a film playing on the PC."""
+    make, qt = window
+    w = make('tok')
+    film = {'on': True}
+    w.film_keeps_awake = lambda: film['on']
+    w.tv.toggle.setChecked(True)
+    w.tv_bridge.touch_playback()
+    w.sync_tv()
+    assert w.sleep.active and w.sleep.display
+    w.tv.toggle.setChecked(False)
+    assert w.sleep.active and w.sleep.display and w.sleep.history[-1] is True  # never released, not even for 1 s
+    w.sync_tv()
+    assert w.sleep.active and w.sleep.display
+    w.tv.toggle.setChecked(True)
+    w.stop_tv_bridge()                                                      # «Остановить ТВ-мост» in the tray
+    assert not w.tv_bridge.running and w.sleep.active and w.sleep.display
+    film['on'] = False                                                      # paused / stopped film: the PC may sleep
+    w.tv.toggle.setChecked(True)
+    w.tv.toggle.setChecked(False)
+    assert not w.sleep.active
+
+
 def test_closing_the_window_releases_the_sleep_lock_and_stops_the_bridge(window):
     make, qt = window
     w = make()
@@ -2393,7 +2416,7 @@ def test_copy_tv_log_button_puts_a_clean_timeline_on_the_clipboard_and_in_the_lo
         w.tv.diag_button.click()
     text = QApplication.clipboard().text()
     lines = text.splitlines()
-    assert lines[0].startswith('KINOSOTA Player 0.4.9') and 'intro_open' in lines[1] and lines[2].split()[0] == '1480'
+    assert lines[0].startswith('KINOSOTA Player 0.4.10') and 'intro_open' in lines[1] and lines[2].split()[0] == '1480'
     assert 'veil_fade' in lines[3] and lines[3].split()[0] == '6600' and 'ms=650' in lines[3]
     assert 'SECRET' not in text and 'tg-node' not in text and 'abc' not in text
     assert '3' in w.tv.message.text() and 'SECRET' not in caplog.text and 'intro_ev7_frame' in caplog.text
@@ -2978,7 +3001,7 @@ def test_pre_roll_ends_at_duration_minus_quarter_second_and_pre_eos_is_scheduled
 def test_version_is_040_and_the_tv_lite_cache_busters_move():
     from kinosota_player import __version__
     html = (ASSETS / 'index.html').read_text(encoding='utf-8')
-    assert __version__ == '0.4.9'
+    assert __version__ == '0.4.10'
     assert 'tv-lite.js?v=43' in html and 'tv-lite.css?v=43' in html and 'v=42' not in html and 'v=41' not in html and 'v=16' not in html
 
 

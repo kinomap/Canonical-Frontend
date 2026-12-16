@@ -42,7 +42,7 @@ import TorrentPlaybackSubscription from './TorrentPlaybackSubscription.vue'
 import PlaybackCompatibility from './PlaybackCompatibility.vue'
 import { torrentPlaybackApi, type StreamChoice, type TorrentPlaybackStatus } from '@/api/torrents'
 import { codecList, containerRisk, missingPicture, soundWatcher, unsupportedCodecs, type CodecRisk, type CompatibilityIssue } from '@/lib/browserCodecs'
-import { RESUME_REWIND_S, StreamRecovery, isFinalRecoveryError, recoverableMediaError, type RecoveryAttempt, type RecoveryResult } from '@/lib/streamRecovery'
+import { StreamRecovery, isFinalRecoveryError, recoverableMediaError, resumeTarget, type RecoveryAttempt, type RecoveryResult } from '@/lib/streamRecovery'
 import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, fadeInFilm, firstFrameWatcher, holdWarm, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, prefersReducedMotion, type IntroGate } from '@/lib/cinemaIntro'
 const props = withDefaults(defineProps<{
   access: boolean | null
@@ -328,7 +328,7 @@ async function runRecovery(attempt: RecoveryAttempt): Promise<RecoveryResult> {
   }
   const v = video.value
   if (!v || id !== launchId) return true
-  resumeAt = Math.max(0, attempt.position - RESUME_REWIND_S)
+  resumeAt = resumeTarget(attempt)  // 0.4.10: a stuck seek reopens exactly at its target
   const settled = new Promise<boolean>((resolve) => { settleAttempt = resolve })
   const limit = setTimeout(() => finishAttempt(false), RECOVERY_LOAD_LIMIT_MS)
   await nextTick()
@@ -377,9 +377,14 @@ function onPlaying() {
 function onPause() {
   recovery.setExpectPlaying(false)
 }
+/** 0.4.10: a seek starts its own stall clock: one that never lands (cold torrent) reopens at the target. */
+function onSeeking() {
+  const v = video.value
+  if (v && filmPlayed && resumeAt === null && !recovery.busy) recovery.noteSeeking(v.currentTime)
+}
 function onSeeked() {
   const v = video.value
-  if (v && filmPlayed && resumeAt === null && !recovery.busy) recovery.notePosition(v.currentTime)
+  if (v && filmPlayed && resumeAt === null && !recovery.busy) recovery.noteSeeked(v.currentTime)
 }
 
 function onVideoError() {
@@ -680,6 +685,7 @@ defineExpose({ startPlayback, playInBrowser })
           @loadedmetadata="onMetadata"
           @playing="onPlaying"
           @pause="onPause"
+          @seeking="onSeeking"
           @seeked="onSeeked"
           @timeupdate="onTime"
         />

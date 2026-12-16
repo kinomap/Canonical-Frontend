@@ -14,7 +14,7 @@
  * Born as the TV player's tvRecovery (054); the TV app keeps its own tuning (see tvRecovery.ts).
  */
 
-export type RecoveryReason = 'error' | 'stall' | 'ended_early' | 'resume' | 'lease_lost'
+export type RecoveryReason = 'error' | 'stall' | 'ended_early' | 'resume' | 'lease_lost' | 'seek_stall'
 
 export interface RecoveryAttempt {
   /** 1-based attempt number inside the current window */
@@ -39,6 +39,8 @@ export interface RecoveryOptions {
   windowMs?: number
   /** playing without the position moving this long counts as a stall */
   stallMs?: number
+  /** 0.4.10: a seek that has not landed this long (cold torrent, abandoned Range) counts as a stall */
+  seekStallMs?: number
   /** steady progress this long forgets earlier attempts */
   healthyMs?: number
   /** attempt number from which a fresh URL is requested */
@@ -54,6 +56,7 @@ export const RECOVERY_DEFAULTS = {
   maxAttempts: 6,
   windowMs: 15 * 60_000,
   stallMs: 45_000,
+  seekStallMs: 20_000,
   healthyMs: 120_000,
   refreshFrom: 2,
 }
@@ -72,6 +75,14 @@ export const UNKNOWN_DURATION_MIN_PLAYED_S = 1
 export const RESUME_PROGRESS_S = 3
 /** The reopened film starts this much before the last good second (the viewer never misses a line). */
 export const RESUME_REWIND_S = 3
+/**
+ * 0.4.10: where a recovery reopens the film. A seek that never landed reopens exactly at its target (the
+ * viewer chose that second); anything else RESUME_REWIND_S before the last good second.
+ */
+export function resumeTarget(attempt: Pick<RecoveryAttempt, 'reason' | 'position'>): number {
+  return attempt.reason === 'seek_stall' ? Math.max(0, attempt.position) : Math.max(0, attempt.position - RESUME_REWIND_S)
+}
+
 /** HTTP answers that no retry can change: bad request, no auth / access, gone, unprocessable. */
 export const FINAL_RECOVERY_STATUSES: ReadonlySet<number> = new Set([400, 401, 403, 404, 410, 422])
 
@@ -122,6 +133,9 @@ export class StreamRecovery {
   private lastProgressAt: number
   private healthySince: number
   private expectPlaying = false
+  /** 0.4.10: a seek waiting to land (its target) and when it started. */
+  private seekTarget: number | null = null
+  private seekStartedAt = 0
   private disposed = false
   /** Bumped by reset / dispose: an attempt of an older film never reports back. */
   private generation = 0
@@ -132,6 +146,7 @@ export class StreamRecovery {
       maxAttempts: options.maxAttempts ?? RECOVERY_DEFAULTS.maxAttempts,
       windowMs: options.windowMs ?? RECOVERY_DEFAULTS.windowMs,
       stallMs: options.stallMs ?? RECOVERY_DEFAULTS.stallMs,
+      seekStallMs: options.seekStallMs ?? RECOVERY_DEFAULTS.seekStallMs,
       healthyMs: options.healthyMs ?? RECOVERY_DEFAULTS.healthyMs,
       refreshFrom: options.refreshFrom ?? RECOVERY_DEFAULTS.refreshFrom,
     }
@@ -168,6 +183,24 @@ export class StreamRecovery {
     this.lastProgressAt = this.now()
   }
 
+  /** 0.4.10: «seeking» from the engine: the target becomes the resume point and the seek clock starts. */
+  noteSeeking(target: number): void {
+    if (!Number.isFinite(target) || target < 0) return
+    this.seekTarget = target
+    this.seekStartedAt = this.now()
+    this.lastPosition = target
+    this.lastProgressAt = this.now()
+  }
+
+  /** 0.4.10: «seeked»: the seek landed. */
+  noteSeeked(position?: number): void {
+    this.seekTarget = null
+    if (position !== undefined) this.notePosition(position)
+  }
+
+  /** A seek is waiting to land. */
+  get seeking(): boolean { return this.seekTarget !== null }
+
   /** timeupdate from the engine. */
   noteProgress(position: number): void {
     if (!Number.isFinite(position) || position < 0) return
@@ -182,6 +215,8 @@ export class StreamRecovery {
   /** Periodic check (watchdog): a playing film whose position froze is reopened. */
   check(): boolean {
     if (!this.expectPlaying || this.busy || this.disposed) return false
+    // 0.4.10: a seek that never lands is a stall on its own, shorter clock (it used to hang forever).
+    if (this.seekTarget !== null && this.now() - this.seekStartedAt >= this.opts.seekStallMs) return this.trigger('seek_stall')
     if (this.now() - this.lastProgressAt < this.opts.stallMs) return false
     return this.trigger('stall')
   }
@@ -195,7 +230,8 @@ export class StreamRecovery {
     this.attempts.push(this.now())
     const attempt = this.attempts.length
     const delay = this.opts.backoffMs[Math.min(attempt - 1, this.opts.backoffMs.length - 1)]
-    const position = this.lastPosition
+    const position = reason === 'seek_stall' && this.seekTarget !== null ? this.seekTarget : this.lastPosition
+    if (reason === 'seek_stall') this.seekTarget = null  // The reopen lands it (or fails and retries from there).
     const refresh = attempt >= this.opts.refreshFrom || REFRESH_AT_ONCE.has(reason)
     this.recoveredFrom = position
     this.pending = this.schedule(() => { void this.execute({ attempt, reason, position, refresh }) }, delay)
@@ -233,6 +269,7 @@ export class StreamRecovery {
     this.running = false
     this.attempts = []
     this.lastPosition = position
+    this.seekTarget = null
     this.recoveredFrom = null
     this.lastProgressAt = this.now()
     this.healthySince = this.now()

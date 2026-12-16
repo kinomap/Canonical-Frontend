@@ -1114,7 +1114,9 @@ class Window(QMainWindow):
     def on_tv_bridge_toggled(self,running):
         if running:self.ensure_tray();self.update_tray_status()
         else:
-            self.sleep.release();self.hide_tray()
+            # 0.4.10: the bridge going off drops only its own share of the lock: a film playing on the desktop keeps
+            # the PC and the screen awake without the 1 s gap until the next sync_tv().
+            film=not self.closed and self.film_keeps_awake();self.sleep.set_active(film,display=film);self.hide_tray()
             if self._in_tray and not self.closed:self.show_from_tray()
     def stop_tv_bridge(self):
         self.tv_bridge.remember_enabled(False)  # «Остановить» in the tray is the viewer's choice: no autostart next time

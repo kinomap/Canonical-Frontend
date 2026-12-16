@@ -47,7 +47,7 @@ def _css_block(css, selector):
 
 
 def test_version_is_042():
-    assert __version__ == '0.4.9'
+    assert __version__ == '0.4.10'
 
 
 # ------------------------------------------------------------- 1. audio popup --------------------------------
