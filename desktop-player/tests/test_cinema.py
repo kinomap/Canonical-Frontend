@@ -601,7 +601,10 @@ def test_a_retry_after_a_failed_stream_keeps_the_intro_and_reloads_the_film():
     worker.run()
     push(surface, 'film', libmpv.EVENT_END_FILE, reason=libmpv.END_ERROR)
     worker.run()  # The first-frame wait ends with 'exited'.
-    direct._watch()  # Exit code 2: reconnect.
+    direct._watch()  # Exit code 2: reconnect after the first backoff step (0.4.9).
+    assert direct.recovery_timer.isActive() and direct.recovery_timer.interval() == 1000
+    direct.recovery_timer.stop()
+    direct._run_recovery()
     assert direct.attempt == 1 and 'intro' in surface.handles
     worker.run()
     assert surface.phase == 'warmup' and surface.film_alive() and codes == []

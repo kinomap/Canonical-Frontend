@@ -139,8 +139,11 @@ describe('tvRecovery (054): reopen instead of the error screen', () => {
   it('an «ended» long before the duration is a cut stream', () => {
     expect(isEarlyEnd(700, 5400)).toBe(true)
     expect(isEarlyEnd(5380, 5400)).toBe(false)
-    expect(isEarlyEnd(700, 0)).toBe(false)
-    expect(isEarlyEnd(700, Infinity)).toBe(false)
+    // 0.4.9: a stream cut before its duration is known (.ts, no metadata yet) is no pass to the credits
+    expect(isEarlyEnd(700, 0)).toBe(true)
+    expect(isEarlyEnd(700, Infinity)).toBe(true)
+    expect(isEarlyEnd(0.2, 0)).toBe(false)
+    expect(isEarlyEnd(700, 0, 1)).toBe(false)   // a reconnect of that spot brought nothing new: the end
   })
 })
 

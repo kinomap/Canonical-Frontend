@@ -4467,9 +4467,173 @@
         player.sessionId = stream.sessionId;
         var every = (stream.heartbeat > 0 ? stream.heartbeat : 30) * 1000;
         player.heartbeat = setInterval(function () {
-            if (player.sessionId) api.heartbeat(player.sessionId)['catch'](function () {});
+            /* 0.4.9: a lapsed lease is renewed by the next reconnect (a fresh ticket at once), never a closed film */
+            if (player.sessionId) api.heartbeat(player.sessionId).then(function (result) {
+                if (result && result.ok === false) StreamRecovery.leaseLost();
+            }, function () {});
         }, every);
     }
+
+    /* 0.4.9 (TZ playback-resilience-all-players): StreamRecovery, the film never closes silently in the middle.
+       Every engine (HTML5 <video>, Tizen AVPlay, webOS, Orsay SEF / plugin, NetCast) reports a dropped media
+       connection as a premature 'ended', an error or a frozen clock.  After the first frame of the film:
+       - a premature end (ended_early: more than STREAM_RECOVERY_MARGIN_S before the known duration) never calls
+         closePlayer();
+       - errors and stalls (clock frozen STREAM_RECOVERY_STALL_MS while not paused / seeking) reopen the film at
+         the same second with the same voice through restartFilmAt(); from the 2nd attempt (or after a lapsed
+         lease) the old lease is finished first and a fresh ticket / lease is asked;
+       - backoff 1-2-4-8-15-30 s, at most 6 attempts per 15 min, a fresh budget after 2 min of healthy play;
+       - a damaged spot that fails again and again is stepped over (+10 s) instead of looping on it.
+       Before the first frame of a viewer's launch the existing start rescue (engine fallback) stays in charge. */
+    var STREAM_RECOVERY_MARGIN_S = 45;
+    var STREAM_RECOVERY_STALL_MS = 45000;
+    var STREAM_RECOVERY_TICK_MS = 2000;
+    var STREAM_RECOVERY_MAX = 6;
+    var STREAM_RECOVERY_WINDOW_MS = 900000;
+    var STREAM_RECOVERY_HEALTHY_MS = 120000;
+    var STREAM_RECOVERY_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000, 30000];
+    var StreamRecovery = (function () {
+        var st = { attempts: [], timer: null, watch: null, pending: false, active: false, lastPos: -1, movedAt: 0,
+                   armedAt: 0, resumeAt: -1, stuck: 0, leaseLost: false, giveUp: false };
+        function now() { return new Date().getTime(); }
+        function clock() {
+            var t = Number(player.engineTime);
+            if (!(t >= 0)) t = Number(player.currentTime) || 0;
+            return t;
+        }
+        function stopWatch() { if (st.watch) { clearInterval(st.watch); st.watch = null; } }
+        function reset() {
+            if (st.timer) { clearTimeout(st.timer); st.timer = null; }
+            stopWatch();
+            st.attempts = []; st.pending = false; st.active = false; st.lastPos = -1; st.movedAt = 0; st.armedAt = 0;
+            st.resumeAt = -1; st.stuck = 0; st.leaseLost = false; st.giveUp = false;
+        }
+        function endedEarly() {
+            var d = Number(player.duration) || 0, t = Number(player.currentTime) || 0;
+            if (d > 0) return t < d - STREAM_RECOVERY_MARGIN_S;
+            return t >= 1;
+        }
+        function nextDelay() {
+            var t = now(), kept = [], i;
+            for (i = 0; i < st.attempts.length; i++) if (t - st.attempts[i] < STREAM_RECOVERY_WINDOW_MS) kept.push(st.attempts[i]);
+            st.attempts = kept;
+            if (kept.length >= STREAM_RECOVERY_MAX) return -1;
+            var delay = STREAM_RECOVERY_BACKOFF_MS[Math.min(kept.length, STREAM_RECOVERY_BACKOFF_MS.length - 1)];
+            st.attempts.push(t);
+            return delay;
+        }
+        function resumePoint() {
+            var at = Number(player.currentTime) || 0;
+            if (at < 1 && st.active && st.resumeAt >= 0) at = st.resumeAt;   /* failed before the reopened film's first frame */
+            var target = Math.max(0, at - 3);
+            if (st.resumeAt > 0 && Math.abs(at - st.resumeAt) <= 5) {
+                st.stuck += 1;   /* the last reconnect did not get past this spot */
+                if (st.stuck >= 2) target = st.resumeAt + 10;
+            } else {
+                st.stuck = 0;
+            }
+            var d = Number(player.duration) || 0;
+            if (d > 0 && target > d - 1) target = Math.max(0, d - 1);
+            return Math.floor(target);
+        }
+        function voice(stream, done) {
+            var ordinal = player.audioOrdinal;
+            if (!(ordinal > 0) || !audioVariantCapable()) { done(stream); return; }
+            var mediaId = BRIDGE ? bridgeMediaId(stream.url) : null;
+            if (mediaId) {
+                api.bridgeMediaVariant(mediaId, ordinal).then(function (data) {
+                    done(data && data.video_url ? { url: data.video_url, sessionId: stream.sessionId, heartbeat: stream.heartbeat } : stream);
+                }, function () { done(stream); });
+                return;
+            }
+            done({ url: withAudioParam(stream.url, ordinal), sessionId: stream.sessionId, heartbeat: stream.heartbeat });
+        }
+        function obtain(refresh, ok, fail) {
+            if (!refresh && player.stream && player.stream.url) { ok(player.stream); return; }
+            var card = player.card, old = player.sessionId;
+            function ask() {
+                resolveStream(card.play).then(function (stream) {
+                    if (!stream || !stream.url) { fail(new Error('no stream')); return; }
+                    player.baseStreamUrl = stream.url;
+                    adoptStreamSession(stream);
+                    st.leaseLost = false;
+                    voice(stream, ok);
+                }, fail);
+            }
+            if (old) {
+                /* finish the old lease first: the server never counts the reconnect as a second stream */
+                clearInterval(player.heartbeat);
+                player.sessionId = null;
+                api.stopPlayback(old).then(ask, ask);
+            } else {
+                ask();
+            }
+        }
+        function recover(reason) {
+            if (!player.card || player.phase !== 'film') return false;
+            if (st.giveUp) return false;   /* the viewer sees the problem screen; «Повторить» starts afresh */
+            if (!player.firstFrame && !st.active) return false;   /* a viewer's launch: the start rescue decides */
+            if (st.pending) return true;
+            var delay = nextDelay();
+            if (delay < 0) {
+                reportTvDiag('rec_give_up', String(reason) + '|n=' + st.attempts.length);
+                st.active = false; st.giveUp = true;
+                return false;
+            }
+            var at = resumePoint(), id = player.loadId, refresh = st.attempts.length >= 2 || st.leaseLost;
+            st.pending = true; st.active = true; st.resumeAt = at;
+            stopWatch();
+            reportTvDiag('rec', String(reason) + '|at=' + at + '|n=' + st.attempts.length + '|d=' + delay + (refresh ? '|fresh' : ''));
+            stageMessage('Связь прервалась — переподключаемся…', 'film_reconnect');
+            st.timer = setTimeout(function () {
+                st.timer = null;
+                if (id !== player.loadId || !player.card) { st.pending = false; return; }
+                obtain(refresh, function (stream) {
+                    st.pending = false;
+                    if (id !== player.loadId || !player.card) return;
+                    player.stream = stream;
+                    restartFilmAt(stream, at);
+                }, function (err) {
+                    st.pending = false;
+                    if (id !== player.loadId || !player.card) return;
+                    reportTvDiag('rec_fail', String(err && (err.status || err.message) || err));
+                    var status = err && err.status;
+                    if (status === 400 || status === 401 || status === 403 || status === 404 || status === 410 || status === 422) {
+                        st.active = false; st.giveUp = true;   /* signed out / no access / gone: no point retrying */
+                    }
+                    if (!recover('reconnect_failed')) playerProblem('error', err);
+                });
+            }, delay);
+            return true;
+        }
+        function tick() {
+            if (!player.card || player.phase !== 'film' || !player.firstFrame) { stopWatch(); return; }
+            var t = now(), pos = clock();
+            if (st.armedAt && t - st.armedAt >= STREAM_RECOVERY_HEALTHY_MS && st.attempts.length) { st.attempts = []; st.stuck = 0; st.active = false; }
+            if (player.paused || player.audioSwitching || st.pending || (typeof seekCtl !== 'undefined' && (seekCtl.busy || (seekCtl.holdTarget >= 0 && t < seekCtl.holdUntil)))) {
+                st.movedAt = t; st.lastPos = pos; return;
+            }
+            if (st.lastPos < 0 || Math.abs(pos - st.lastPos) > 0.3) { st.movedAt = t; st.lastPos = pos; return; }
+            if (t - st.movedAt >= STREAM_RECOVERY_STALL_MS) recover('stall');
+        }
+        function armed() {
+            /* the film (or a reconnect of it) shows its first frame */
+            stopWatch();
+            st.armedAt = now(); st.movedAt = st.armedAt; st.lastPos = -1;
+            st.watch = setInterval(tick, STREAM_RECOVERY_TICK_MS);
+        }
+        return {
+            reset: reset,
+            armed: armed,
+            tick: tick,
+            recover: recover,
+            endedEarly: endedEarly,
+            leaseLost: function () { st.leaseLost = true; },
+            ended: function () { return player.firstFrame && endedEarly() ? recover('ended_early') : false; },
+            problem: function (kind) { return recover(kind || 'error'); },
+            state: function () { return st; }
+        };
+    })();
 
     function restartFilmAt(stream, at) {
         if (!player.card || !stream || !stream.url) return;
@@ -5394,7 +5558,10 @@
         var now = new Date().getTime();
         var allowed = false;
         if (!player.problem) {
-            if (player.phase === 'film' && player.firstFrame && player.ready) {
+            if (reason === 'film_reconnect') {
+                /* 0.4.9: StreamRecovery reopens the film after its first frame; never over the intro / pre-roll / a seam */
+                allowed = player.phase === 'film';
+            } else if (player.phase === 'film' && player.firstFrame && player.ready) {
                 allowed = reason === 'film_stall';
             } else if (player.filmWaitSince > 0 && player.phase !== 'ad' && !hasAdAhead() && !player.filmBytesReady && !player.firstFrame) {
                 allowed = now - player.filmWaitSince >= FILM_WAIT_LABEL_MS;
@@ -5744,6 +5911,7 @@
         var okKey = orsayEngineKeyOf(nativeSession.kind);
         if (okKey) orsayProvenEngine = okKey;
         clearStall();
+        if (player.phase === 'film') StreamRecovery.armed();   /* 0.4.9: watch the film for a frozen clock */
         clearTimeout(player.filmNoticeTimer);
         player.filmNoticeTimer = null;
         if (player.phase === 'intro') {
@@ -5838,6 +6006,8 @@
             advanceFromCommercial('error');
             return;
         }
+        /* 0.4.9: an error / stall of the playing film (or of its reconnect) reopens it at the same second */
+        if (player.phase === 'film' && StreamRecovery.problem(kind)) return;
         audioRestore('problem');
         var card = player.card;
         debugLog('error', 'playback ' + kind + ' · engine ' + prevKind + (nativeErr ? ' (' + nativeErr + ')' : ''));
@@ -7926,6 +8096,8 @@
     }
 
     function onPlaybackEnded() {
+        /* 0.4.9: a premature 'ended' (the media connection dropped) is never a closed player */
+        if (player.phase === 'film' && typeof StreamRecovery !== 'undefined' && StreamRecovery.ended()) return;
         if (player.phase === 'film') trackEpisodeProgress(true);
         if (player.phase === 'intro' || player.phase === 'ad') {
             advanceFromCommercial('ended');
@@ -8153,6 +8325,7 @@
         var card = player.card;
         if (!card) return;
         var id = ++player.loadId;
+        StreamRecovery.reset();   /* 0.4.9: a viewer's launch / «Повторить» starts a fresh reconnect budget */
         endSession();
         detachVideo();
         clearStall();
@@ -8351,6 +8524,7 @@
 
     function closePlayer() {
         player.loadId += 1;
+        StreamRecovery.reset();
         /* v15: «Назад» during the intro aborts the film first-bytes probe and every hand-over timer. */
         cancelFilmProbe();
         bridgeWarmClear();

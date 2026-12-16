@@ -262,7 +262,13 @@ function beginSessionLease(sessionId: string, intervalSeconds?: number) {
     const id = playbackSessionId.value
     if (!id) return
     apiClient.heartbeatPlayback(id)
-      .then(res => { if (!res.ok) endSessionLease() })
+      .then(res => {
+        if (res.ok || playbackSessionId.value !== id) return
+        endSessionLease()
+        // The backend dropped the session: the player reopens the film from the same second with a
+        // fresh one (refreshStream) instead of letting the Media Node cut it later.
+        videoPlayer.value?.leaseLost?.()
+      })
       .catch(() => { /* transient failure: the lease window absorbs it */ })
   }, periodMs)
 }
@@ -295,6 +301,31 @@ async function selectPart(sourceId: string) {
   shouldPlay.value = false
   streamUrl.value = null
   await handlePlay()
+}
+
+/**
+ * Stream recovery (0.4.9): a fresh session of the same film and part for the player, which reopens it
+ * at the second the viewer was at. The old session ends FIRST (awaited) so its slot is free when the
+ * backend counts concurrent streams. The page's `streamUrl` stays as it is: the player swaps the
+ * source on its element only, so the intro and the pre-roll never run again.
+ */
+async function refreshStream(): Promise<string> {
+  const previous = playbackSessionId.value
+  endSessionLease()
+  playbackSessionId.value = null
+  if (previous) await apiClient.stopPlayback(previous).catch(() => {})
+  const res = selectedSourceId.value
+    ? await apiClient.startPlayback(movieId.value, selectedSourceId.value)
+    : await apiClient.startPlayback(movieId.value)
+  if (disposed || !shouldPlay.value) {
+    void apiClient.stopPlayback(res.session_id, { keepalive: true }).catch(() => {})
+    throw new Error('PLAYBACK_CLOSED')
+  }
+  if (!res.media_url) throw new Error('No media_url returned from backend')
+  trafficId.value = res.traffic_id || trafficId.value
+  historySessionId.value = res.session_id
+  beginSessionLease(res.session_id, res.heartbeat_interval_seconds)
+  return res.media_url
 }
 
 function handlePlaybackEnded() {
@@ -402,7 +433,7 @@ onMounted(() => {
         </div>
       </div>
       <PlaybackSubscription v-if="subscriptionRequired" :poster="movie.backdrop || movie.poster || undefined" />
-      <VideoPlayer ref="videoPlayer" :key="selectedSourceId || movieId" :history-session-id="historySessionId" :initial-position="resumePosition" :traffic-id="trafficId" :target-id="isAuthenticated?movie?.id:undefined" target-type="movie" v-show="shouldPlay" :requested="shouldPlay" :src="streamUrl||''" :poster="movie.backdrop || movie.poster || undefined" :title="movie.title" @ended="handlePlaybackEnded" @media-error="handleMediaError" @codec-issue="onCodecIssue">
+      <VideoPlayer ref="videoPlayer" :key="selectedSourceId || movieId" :history-session-id="historySessionId" :initial-position="resumePosition" :traffic-id="trafficId" :target-id="isAuthenticated?movie?.id:undefined" target-type="movie" v-show="shouldPlay" :requested="shouldPlay" :src="streamUrl||''" :poster="movie.backdrop || movie.poster || undefined" :title="movie.title" :refresh-stream="refreshStream" @ended="handlePlaybackEnded" @media-error="handleMediaError" @codec-issue="onCodecIssue">
         <template #overlay>
           <PlaybackCompatibility v-if="codecIssue" overlay can-browse :issue="codecIssue" :busy="handoff.busy" :status="handoff.status" :error="handoff.error" :pro="handoff.pro" @desktop="openInPlayer" @browser="continueInBrowser" @close="dismissCompatibility" />
         </template>

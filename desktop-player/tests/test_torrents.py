@@ -596,7 +596,15 @@ def test_warm_stream_waits_for_a_cold_torrent_without_the_session_token():
     assert len(busy) == 3 and pauses == [1.0, 1.6, 1.0]
 
 
-def test_cold_stream_is_warmed_and_reopened_twice_before_giving_up():
+def _fire_recovery(w):
+    """The reconnect waits its backoff on a single-shot timer; tests fire it at once."""
+    assert w.recovery_timer.isActive()
+    w.recovery_timer.stop()
+    w._run_recovery()
+
+
+def test_cold_stream_is_warmed_and_reconnected_with_backoff_until_the_budget_is_spent():
+    from kinosota_player.resilience import BACKOFF_S, MAX_ATTEMPTS
     app = QApplication.instance() or QApplication([])
     api, engine = WarmApi(), DroppedEngine()
     w = window_for(api, engine)
@@ -606,25 +614,33 @@ def test_cold_stream_is_warmed_and_reopened_twice_before_giving_up():
               'season': None, 'episode': None}
     w.play_torrent(choice)
     assert len(engine.started) == 1 and w.torrent_playing and w.message.text() == 'Воспроизводится: Тёмный рыцарь'
-    w.check_process()
-    w.check_process()
-    assert len(engine.started) == 3 and w.torrent_attempt == 2 and w.torrent_playing
-    assert [text for _, text in api.warmed] == ['Открываем фильм…', 'Переподключаемся…', 'Переподключаемся…']
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        w.check_process()
+        # 0.4.9: never closed: the reconnect waits its exponential backoff under the splash.
+        assert not w.torrent_playing and w.recovery_timer.interval() == int(BACKOFF_S[attempt - 1] * 1000)
+        assert w.message.text().startswith('Связь с медиапотоком прервалась')
+        _fire_recovery(w)
+        assert len(engine.started) == attempt + 1 and w.torrent_attempt == attempt and w.torrent_playing
+    assert [text for _, text in api.warmed] == ['Открываем фильм…'] + ['Переподключаемся…'] * MAX_ATTEMPTS
     assert all(url == STREAM for url, _ in api.warmed)
-    assert api.calls.count(('ticket', 'movie', 155, A, None, None)) == 3  # A fresh ticket for every attempt.
+    assert api.calls.count(('ticket', 'movie', 155, A, None, None)) == MAX_ATTEMPTS + 1  # A fresh ticket each time.
     w.check_process()
-    assert len(engine.started) == 3 and not w.torrent_playing
+    assert len(engine.started) == MAX_ATTEMPTS + 1 and not w.torrent_playing and not w.recovery_timer.isActive()
     assert w.message.text().startswith('Не удалось воспроизвести видео')
-    # A title that already played for two minutes is not reopened behind the viewer's back.
+    # 0.4.9: no «120 s since the start» window anymore: a film that broke after an hour is reconnected too,
+    # with a fresh budget for the viewer's new launch.
     w.play_torrent(choice)
-    w.torrent_started -= 121
+    w.torrent_started -= 3600
     w.check_process()
-    assert len(engine.started) == 4 and w.message.text().startswith('Не удалось воспроизвести видео')
+    assert w.recovery_timer.isActive() and w.recovery_timer.interval() == int(BACKOFF_S[0] * 1000)
+    _fire_recovery(w)
+    assert len(engine.started) == MAX_ATTEMPTS + 3 and w.torrent_playing
     w.close()
     app.processEvents()
 
 
-def test_direct_window_stream_retries_the_same_stream_without_requesting_a_ticket():
+def test_direct_window_stream_reconnects_the_same_stream_without_requesting_a_ticket():
+    from kinosota_player.resilience import MAX_ATTEMPTS
     app = QApplication.instance() or QApplication([])
     api, engine = FakeApi(), DroppedEngine()
     w = window_for(api, engine)
@@ -632,10 +648,11 @@ def test_direct_window_stream_retries_the_same_stream_without_requesting_a_ticke
             'stream_url': 'https://torrent-01.scenrix.com/stream/88888888-8888-4888-8888-888888888888'}
     w.launch_opened(meta)
     assert len(engine.started) == 1 and w.torrent_playing
-    w.check_process();w.check_process()
-    assert len(engine.started) == 3 and w.torrent_attempt == 2 and w.torrent_playing
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        w.check_process();_fire_recovery(w)
+        assert len(engine.started) == attempt + 1 and w.torrent_attempt == attempt and w.torrent_playing
     assert all(url == meta['stream_url'] for url, _ in engine.started)
-    assert not any(call[0] == 'ticket' for call in api.calls)
+    assert not any(call[0] == 'ticket' for call in api.calls)  # Not signed in: the launch ticket is all it has.
     w.check_process()
     assert not w.torrent_playing and w.message.text().startswith('Не удалось воспроизвести видео')
     w.close();app.processEvents()

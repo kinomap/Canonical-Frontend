@@ -6,7 +6,8 @@ import AdPlaybackContainer from './AdPlaybackContainer.vue'
 import CinemaIntro from './CinemaIntro.vue'
 import { missingPicture, soundWatcher } from '@/lib/browserCodecs'
 import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, pausedFilmReady, prefersReducedMotion, probeFilmBytes, type IntroGate } from '@/lib/cinemaIntro'
-import { computed, ref, onMounted, onBeforeUnmount, watch } from 'vue'
+import { RESUME_REWIND_S, StreamRecovery, isFinalRecoveryError, recoverableMediaError, type RecoveryAttempt, type RecoveryReason, type RecoveryResult } from '@/lib/streamRecovery'
+import { computed, nextTick, ref, onMounted, onBeforeUnmount, watch } from 'vue'
 
 const props = withDefaults(defineProps<{
   src: string;
@@ -18,7 +19,13 @@ const props = withDefaults(defineProps<{
   targetType?: 'movie' | 'episode';
   poster?: string;
   title?: string;
-}>(), { requested: true })
+  /**
+   * A fresh URL of the same film (new playback session) for the stream recovery. Without it the
+   * player reopens the current URL. A rejection with a final HTTP status (no access, gone) ends the
+   * recovery at once; any other rejection is retried with backoff.
+   */
+  refreshStream?: (reason: RecoveryReason) => Promise<string>;
+}>(), { requested: true, refreshStream: undefined })
 
 // 'codec-issue': the browser silently plays without picture ('video') or sound ('audio').
 const emit = defineEmits(['close', 'ended', 'media-error', 'codec-issue'])
@@ -220,7 +227,16 @@ function guardFilmStart() {
   }, 1500)
 }
 function onFilmError() {
-  emit('media-error', videoRef.value?.error?.code || 0)
+  const code = videoRef.value?.error?.code || 0
+  // A reopen in progress failed: the controller retries with backoff.
+  if (settleAttempt) { lastErrorCode = code; finishAttempt(false); return }
+  if (recovery.busy) return
+  if (recoverableMediaError(code, filmPlayed)) {
+    lastErrorCode = code
+    logRecovery('stream dropped', { reason: 'error', code, position: Math.round(recovery.position) })
+    if (recovery.trigger('error')) { reconnecting.value = true; return }
+  }
+  emit('media-error', code)
   if (introPlaying.value && introShown.value) finishIntro(true)
 }
 function introStarted(result: string) { if (result === 'blocked') finishIntro() }
@@ -248,6 +264,91 @@ watch([() => props.src, () => props.requested], ([src, requested]) => {
   startIntroFor(src)
 }, { immediate: true })
 onBeforeUnmount(() => { clearIntroTimers(); resetProbe(); clearTimeout(primeTimer) })
+/**
+ * Stream recovery (0.4.9): a film that already played is never closed by a broken stream. An engine
+ * error, a premature «ended» (the browser's view of a cut connection), a frozen position while
+ * playing or a lost session lease reopen the film at the last good second (minus RESUME_REWIND_S)
+ * with backoff; from the 2nd attempt (at once for a lost lease) with a fresh URL from the owner.
+ * Only a spent budget or a final refusal reaches the owner, as an explicit `media-error`.
+ * The fresh URL replaces `src` on the element only: intro and pre-roll never run again.
+ */
+const recoverySrc = ref<string | null>(null)
+const filmSrc = computed(() => (props.src ? recoverySrc.value || props.src : '') || undefined)
+const reconnecting = ref(false)
+/** The film really played (moving frames, no ad on): from now on a broken stream is reopened. */
+let filmPlayed = false
+/** Position to restore once the reopened stream has its metadata. */
+let resumeAt: number | null = null
+let lastErrorCode = 0
+/** Longest duration the film announced: a browser shrinks it to the cut point on a dropped stream. */
+let knownDuration = 0
+let settleAttempt: ((ok: boolean) => void) | null = null
+/** One reopen gets this long to play again before it counts as failed. */
+const RECOVERY_LOAD_LIMIT_MS = 30_000
+function finishAttempt(ok: boolean) {
+  const settle = settleAttempt
+  settleAttempt = null
+  if (ok) reconnecting.value = false
+  settle?.(ok)
+}
+function logRecovery(event: string, detail: Record<string, unknown>) {
+  // Never the URL: it carries the stream token.
+  console.warn(`[player] ${event}`, detail)
+}
+async function runRecovery(attempt: RecoveryAttempt): Promise<RecoveryResult> {
+  const source = props.src
+  if (!source || props.requested !== true || !videoRef.value) return true
+  reconnecting.value = true
+  logRecovery('stream recovery', { attempt: attempt.attempt, reason: attempt.reason, position: Math.round(attempt.position), fresh: attempt.refresh })
+  if (attempt.refresh && props.refreshStream) {
+    try {
+      const fresh = await props.refreshStream(attempt.reason)
+      if (props.src !== source) return true
+      if (fresh) recoverySrc.value = fresh
+    } catch (error) {
+      if (props.src !== source) return true
+      logRecovery('stream refresh failed', { attempt: attempt.attempt, status: (error as { status?: number } | null)?.status ?? 0 })
+      return isFinalRecoveryError(error) ? 'final' : false
+    }
+  }
+  const v = videoRef.value
+  if (!v || props.src !== source) return true
+  resumeAt = Math.max(0, attempt.position - RESUME_REWIND_S)
+  const settled = new Promise<boolean>((resolve) => { settleAttempt = resolve })
+  const limit = setTimeout(() => finishAttempt(false), RECOVERY_LOAD_LIMIT_MS)
+  await nextTick()
+  try { v.load() } catch { /* jsdom */ }
+  const ok = await settled
+  clearTimeout(limit)
+  return ok
+}
+function giveUpRecovery(attempt: RecoveryAttempt) {
+  reconnecting.value = false
+  resumeAt = null
+  logRecovery('stream recovery gave up', { attempts: attempt.attempt, reason: attempt.reason, position: Math.round(attempt.position) })
+  // Explicit, never silent: the owner shows its «could not load» message.
+  emit('media-error', lastErrorCode || 2)
+}
+const recovery = new StreamRecovery(runRecovery)
+recovery.onGiveUp = giveUpRecovery
+function resetRecovery() {
+  recovery.reset(0)
+  finishAttempt(false)
+  recoverySrc.value = null
+  reconnecting.value = false
+  filmPlayed = false
+  resumeAt = null
+  lastErrorCode = 0
+  knownDuration = 0
+}
+watch([() => props.src, () => props.requested], resetRecovery)
+/** The owner's heartbeat says the session is gone: reopen with a fresh one. false: nothing to recover yet. */
+function leaseLost(): boolean {
+  if (!filmPlayed || !props.src) return false
+  if (recovery.trigger('lease_lost')) reconnecting.value = true
+  return true
+}
+onBeforeUnmount(() => { recovery.dispose(); finishAttempt(false) })
 const isPlaying = ref(false)
 const currentTime = ref(0)
 const duration = ref(0)
@@ -324,6 +425,8 @@ function handleTimeUpdate() {
   if (!videoRef.value || isDragging.value) return
   adsRef.value?.tick()
   currentTime.value = videoRef.value.currentTime
+  if (filmPlayed && resumeAt === null && !recovery.busy && !adsRef.value?.busy) recovery.noteProgress(videoRef.value.currentTime)
+  if (settleAttempt && resumeAt === null && !videoRef.value.paused && videoRef.value.readyState >= 3) finishAttempt(true)
   if (!silentReported && !adsRef.value?.busy && sound.check(videoRef.value)) { silentReported = true; emit('codec-issue', 'audio') }
   
   if (videoRef.value.buffered.length > 0) {
@@ -349,11 +452,23 @@ const sound=soundWatcher(4)
 function pause(){videoRef.value?.pause()}
 /** Continue in the browser after the incompatibility notice (no second report). */
 function resume(){silentReported=true;sound.finish();const played=videoRef.value?.play() as Promise<void>|undefined;played?.catch?.(()=>{})}
-defineExpose({pause,resume,primeIntro,cancelPrimedIntro})
-function handleSeeked(){if(videoRef.value&&!videoRef.value.ended)historyEnded=false;void saveHistory()}
+defineExpose({pause,resume,primeIntro,cancelPrimedIntro,leaseLost})
+function handleSeeked(){if(videoRef.value&&!videoRef.value.ended)historyEnded=false;if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy)recovery.notePosition(videoRef.value.currentTime);void saveHistory()}
 function handleLoadedMetadata() {
   if (!videoRef.value) return
   duration.value = videoRef.value.duration
+  if (Number.isFinite(duration.value) && duration.value > knownDuration) knownDuration = duration.value
+  if (resumeAt !== null) {
+    // The reopened stream: back to the second the viewer was at, playing again (never through the intro).
+    const v = videoRef.value, at = resumeAt
+    resumeAt = null
+    try { v.currentTime = Number.isFinite(v.duration) && v.duration > 0 ? Math.min(at, Math.max(0, v.duration - 0.1)) : at } catch { /* not seekable yet */ }
+    currentTime.value = v.currentTime
+    recovery.notePosition(at)
+    if (adsRef.value?.busy) finishAttempt(true)
+    else resilientPlay(v)
+    return
+  }
   if (!silentReported && props.src && missingPicture(videoRef.value)) { silentReported = true; emit('codec-issue', 'video') }
   if(!resumeApplied&&Number.isFinite(duration.value)&&duration.value>0){
    resumeApplied=true
@@ -370,6 +485,9 @@ function handlePlaying() {
   if(adsRef.value?.busy){videoRef.value?.pause();return}
   isBuffering.value = false
   isPlaying.value = true
+  if (!introPlaying.value) filmPlayed = true
+  recovery.setExpectPlaying(true)
+  if (settleAttempt && resumeAt === null) finishAttempt(true)
   mainPlayed=true;historyEnded=false;void saveHistory()
 }
 
@@ -380,9 +498,24 @@ function handleCanPlay() {
 function handlePause() {
   void saveHistory()
   isPlaying.value = false
+  recovery.setExpectPlaying(false)
 }
 
 async function handleEnded() {
+  const v = videoRef.value
+  recovery.setExpectPlaying(false)
+  if (settleAttempt) { finishAttempt(false); return }
+  if (v && filmPlayed && !adsRef.value?.busy) {
+    // «ended» long before the announced duration: the connection was cut, the film is not over.
+    const position = Math.max(recovery.position, Number.isFinite(v.currentTime) ? v.currentTime : 0)
+    if (recovery.busy) return
+    if (recovery.endedEarly(position, knownDuration)) {
+      logRecovery('stream dropped', { reason: 'ended_early', position: Math.round(position), duration: Math.round(knownDuration) })
+      if (recovery.trigger('ended_early')) { reconnecting.value = true; return }
+      giveUpRecovery({ attempt: recovery.attemptsInWindow, reason: 'ended_early', position, refresh: false })
+      return
+    }
+  }
   historyEnded=true;void saveHistory(true)
   await adsRef.value?.end()
   isPlaying.value = false
@@ -497,7 +630,7 @@ function onHistoryVisibility(){if(document.visibilityState==='hidden')void saveH
 onMounted(() => {
   // Fresh admin intro targets before «Смотреть»: the player mounts with the details page, long before the stream URL.
   void loadIntroConfig()
-  trafficTimer=setInterval(()=>{if((isPlaying.value||historySaveError.value)&&!adsRef.value?.busy&&Date.now()-lastHistorySave>=5000)void saveHistory();sampleTraffic();if(++trafficTick%15===0)void sendTraffic()},1000)
+  trafficTimer=setInterval(()=>{if(trafficTick%2===0&&filmPlayed&&!adsRef.value?.busy&&recovery.check()){reconnecting.value=true;logRecovery('stream dropped',{reason:'stall',position:Math.round(recovery.position)})}if((isPlaying.value||historySaveError.value)&&!adsRef.value?.busy&&Date.now()-lastHistorySave>=5000)void saveHistory();sampleTraffic();if(++trafficTick%15===0)void sendTraffic()},1000)
   window.addEventListener('pagehide',onTrafficPageHide)
   document.addEventListener('visibilitychange',onHistoryVisibility)
   document.addEventListener('fullscreenchange', () => {
@@ -533,7 +666,7 @@ onBeforeUnmount(() => {
     <div class="video-wrap">
       <video 
         ref="videoRef"
-        :src="src||undefined"
+        :src="filmSrc"
         :poster="poster"
         preload="auto"
         playsinline
@@ -559,9 +692,10 @@ onBeforeUnmount(() => {
       </div>
       <slot name="overlay" />
       <!-- Buffering overlay -->
-      <div class="buf-overlay" :class="{ show: isBuffering }">
+      <div class="buf-overlay" :class="{ show: isBuffering || reconnecting }">
         <div class="spinner"></div>
       </div>
+      <p v-if="reconnecting" class="reconnect-notice" role="status" data-testid="player-reconnecting">{{ tr('Связь прервалась — восстанавливаем воспроизведение…', 'Connection lost — resuming playback…') }}</p>
 
       <!-- Top gradient & title -->
       <transition name="fade-slide-down">
@@ -829,4 +963,4 @@ input[type="range"].vol-slider::-webkit-slider-thumb {
 }
 </style>
 
-<style scoped>.history-save-notice{position:absolute;top:8px;left:8px;right:8px;z-index:30;background:#181818e6;color:#fff;padding:8px 12px;font-size:12px;border:1px solid #313131;border-radius:8px;pointer-events:none}</style>
+<style scoped>.reconnect-notice{position:absolute;left:50%;bottom:96px;transform:translateX(-50%);z-index:31;background:#181818e6;color:#fff;padding:8px 14px;font-size:13px;border:1px solid #313131;border-radius:8px;pointer-events:none;white-space:nowrap;max-width:calc(100% - 24px);overflow:hidden;text-overflow:ellipsis}.history-save-notice{position:absolute;top:8px;left:8px;right:8px;z-index:30;background:#181818e6;color:#fff;padding:8px 12px;font-size:12px;border:1px solid #313131;border-radius:8px;pointer-events:none}</style>

@@ -32,7 +32,7 @@
  * frames, then dissolves straight into it. No «Загрузка рекламы…» caption under the intro.
  * A 403 on the ticket (torrents for PRO only) opens the PRO checkout.
  */
-import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { routerKey } from 'vue-router'
 import { ApiError } from '@/api/client'
 import { Globe } from 'lucide-vue-next'
@@ -42,6 +42,7 @@ import TorrentPlaybackSubscription from './TorrentPlaybackSubscription.vue'
 import PlaybackCompatibility from './PlaybackCompatibility.vue'
 import { torrentPlaybackApi, type StreamChoice, type TorrentPlaybackStatus } from '@/api/torrents'
 import { codecList, containerRisk, missingPicture, soundWatcher, unsupportedCodecs, type CodecRisk, type CompatibilityIssue } from '@/lib/browserCodecs'
+import { RESUME_REWIND_S, StreamRecovery, isFinalRecoveryError, recoverableMediaError, type RecoveryAttempt, type RecoveryResult } from '@/lib/streamRecovery'
 import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, fadeInFilm, firstFrameWatcher, holdWarm, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, prefersReducedMotion, type IntroGate } from '@/lib/cinemaIntro'
 const props = withDefaults(defineProps<{
   access: boolean | null
@@ -218,6 +219,8 @@ async function startPlayback(force = false) {
     sound.reset()
     frames.reset()
     ignoreSilent = false
+    resetRecovery()
+    playingSourceId = ticket.source_id ?? null
     streamUrl.value = ticket.stream_url
   } catch (e) {
     if (id !== launchId) return
@@ -241,6 +244,7 @@ async function startPlayback(force = false) {
 
 function stopPlayback() {
   launchId++
+  resetRecovery()
   clearTimeout(soundGuard)
   clearTimeout(adWait)
   clearTimeout(adReveal)
@@ -276,8 +280,117 @@ async function playInBrowser() {
   await startPlayback(true)
 }
 
+/**
+ * Stream recovery (0.4.9): a film that already played is never closed by a broken stream. An engine
+ * error, a premature «ended» (a cut connection) or a frozen position while playing reopen the stream
+ * at the last good second (minus RESUME_REWIND_S) with backoff; from the 2nd attempt with a fresh
+ * ticket of the same release (source_id pinned: the voice-over never changes). Intro and pre-roll
+ * never run again. Only a spent budget or a final refusal shows the «interrupted» message.
+ */
+const reconnecting = ref(false)
+/** The film really plays (intro / pre-roll handed over, frames moving): from now on it is recovered. */
+let filmPlayed = false
+let resumeAt: number | null = null
+/** Longest duration the film announced: a browser shrinks it to the cut point on a dropped stream. */
+let knownDuration = 0
+let playingSourceId: string | null = null
+let settleAttempt: ((ok: boolean) => void) | null = null
+let stallTimer: ReturnType<typeof setInterval> | undefined
+/** One reopen gets this long to play again before it counts as failed. */
+const RECOVERY_LOAD_LIMIT_MS = 30_000
+const STALL_CHECK_MS = 2000
+function finishAttempt(ok: boolean) {
+  const settle = settleAttempt
+  settleAttempt = null
+  if (ok) reconnecting.value = false
+  settle?.(ok)
+}
+function logRecovery(event: string, detail: Record<string, unknown>) {
+  // Never the URL: it carries the stream token.
+  console.warn(`[torrent-player] ${event}`, detail)
+}
+async function runRecovery(attempt: RecoveryAttempt): Promise<RecoveryResult> {
+  const id = launchId
+  if (!streamUrl.value || !video.value || !props.tmdbId) return true
+  reconnecting.value = true
+  logRecovery('stream recovery', { attempt: attempt.attempt, reason: attempt.reason, position: Math.round(attempt.position), fresh: attempt.refresh })
+  if (attempt.refresh) {
+    try {
+      const choice = { ...(props.choice ?? {}), ...(playingSourceId ? { source_id: playingSourceId } : {}) }
+      const ticket = await torrentPlaybackApi.playbackTicket(props.kind, props.tmdbId, choice)
+      if (id !== launchId) return true
+      streamUrl.value = ticket.stream_url
+    } catch (error) {
+      if (id !== launchId) return true
+      logRecovery('stream refresh failed', { attempt: attempt.attempt, status: (error as { status?: number } | null)?.status ?? 0 })
+      return isFinalRecoveryError(error) ? 'final' : false
+    }
+  }
+  const v = video.value
+  if (!v || id !== launchId) return true
+  resumeAt = Math.max(0, attempt.position - RESUME_REWIND_S)
+  const settled = new Promise<boolean>((resolve) => { settleAttempt = resolve })
+  const limit = setTimeout(() => finishAttempt(false), RECOVERY_LOAD_LIMIT_MS)
+  await nextTick()
+  try { v.load() } catch { /* jsdom */ }
+  const ok = await settled
+  clearTimeout(limit)
+  return ok
+}
+function giveUpRecovery(attempt: RecoveryAttempt) {
+  logRecovery('stream recovery gave up', { attempts: attempt.attempt, reason: attempt.reason, position: Math.round(attempt.position) })
+  // Explicit, never silent: the viewer sees why the film stopped and can start it again.
+  stopPlayback()
+  streamError.value = 'Воспроизведение прервалось. Проверьте соединение и повторите попытку.'
+}
+const recovery = new StreamRecovery(runRecovery)
+recovery.onGiveUp = giveUpRecovery
+function resetRecovery() {
+  recovery.reset(0)
+  finishAttempt(false)
+  clearInterval(stallTimer); stallTimer = undefined
+  reconnecting.value = false
+  filmPlayed = false
+  resumeAt = null
+  knownDuration = 0
+}
+/** The film plays for real: start watching it (once per start). */
+function markFilmPlaying(v: HTMLVideoElement) {
+  if (launching.value || v.paused || adsRef.value?.busy) return
+  recovery.setExpectPlaying(true)
+  if (filmPlayed) return
+  filmPlayed = true
+  recovery.notePosition(v.currentTime)
+  stallTimer = setInterval(() => {
+    if (!filmPlayed || adsRef.value?.busy || !recovery.check()) return
+    reconnecting.value = true
+    logRecovery('stream dropped', { reason: 'stall', position: Math.round(recovery.position) })
+  }, STALL_CHECK_MS)
+}
+function onPlaying() {
+  const v = video.value
+  onProgress()
+  if (!v) return
+  markFilmPlaying(v)
+  if (settleAttempt && resumeAt === null) finishAttempt(true)
+}
+function onPause() {
+  recovery.setExpectPlaying(false)
+}
+function onSeeked() {
+  const v = video.value
+  if (v && filmPlayed && resumeAt === null && !recovery.busy) recovery.notePosition(v.currentTime)
+}
+
 function onVideoError() {
   const code = video.value?.error?.code ?? 0
+  // A reopen in progress failed: the controller retries with backoff.
+  if (settleAttempt) { finishAttempt(false); return }
+  if (recovery.busy) return
+  if (recoverableMediaError(code, filmPlayed)) {
+    logRecovery('stream dropped', { reason: 'error', code, position: Math.round(recovery.position) })
+    if (recovery.trigger('error')) { reconnecting.value = true; return }
+  }
   stopPlayback()
   // 3 = decode, 4 = format / codecs not supported; anything else is the connection.
   if (code === 3 || code === 4) issue.value = { kind: risks.value.length || code === 3 ? 'codec' : 'container', stopped: true }
@@ -336,6 +449,17 @@ function unmuteFilm(v: HTMLVideoElement) {
 function onMetadata() {
   const v = video.value
   if (!v) return
+  if (Number.isFinite(v.duration) && v.duration > knownDuration) knownDuration = v.duration
+  if (resumeAt !== null) {
+    // The reopened stream: back to the second the viewer was at, with sound (never through the intro).
+    const at = resumeAt
+    resumeAt = null
+    try { v.currentTime = Number.isFinite(v.duration) && v.duration > 0 ? Math.min(at, Math.max(0, v.duration - 0.1)) : at } catch { /* not seekable yet */ }
+    recovery.notePosition(at)
+    if (adsRef.value?.busy) { finishAttempt(true); return }
+    playFilm(v, () => { v.muted = true; filmMuted.value = true; soundLocked.value = true; playFilm(v) })
+    return
+  }
   if (!ignoreSilent && missingPicture(v)) return silent('video')
   if (!launching.value) return
   // Silent under the intro until the dissolve brings the sound in; started explicitly next to `autoplay`.
@@ -466,11 +590,28 @@ function enableSound() {
 function onTime() {
   const v = video.value
   onProgress()
+  if (v) markFilmPlaying(v)
+  if (v && filmPlayed && resumeAt === null && !recovery.busy && !adsRef.value?.busy) recovery.noteProgress(v.currentTime)
+  if (v && settleAttempt && resumeAt === null && !v.paused && v.readyState >= 3) finishAttempt(true)
   adsRef.value?.tick()
   if (v && !ignoreSilent && !issue.value && sound.check(v)) silent('audio')
 }
 /** Post-roll (when planned) before the player closes. */
 async function onEnded() {
+  const v = video.value
+  recovery.setExpectPlaying(false)
+  if (settleAttempt) { finishAttempt(false); return }
+  if (v && filmPlayed && !adsRef.value?.busy) {
+    if (recovery.busy) return
+    // «ended» long before the announced duration: the connection was cut, the film is not over.
+    const position = Math.max(recovery.position, Number.isFinite(v.currentTime) ? v.currentTime : 0)
+    if (recovery.endedEarly(position, knownDuration)) {
+      logRecovery('stream dropped', { reason: 'ended_early', position: Math.round(position), duration: Math.round(knownDuration) })
+      if (recovery.trigger('ended_early')) { reconnecting.value = true; return }
+      giveUpRecovery({ attempt: recovery.attemptsInWindow, reason: 'ended_early', position, refresh: false })
+      return
+    }
+  }
   try { await adsRef.value?.end() } catch { /* ads never block closing */ }
   stopPlayback()
 }
@@ -513,7 +654,7 @@ watch(() => props.audioRisk ?? '', () => {
   if (watching) void startPlayback()
 })
 watch(isPlayable, (ready) => { if (!ready) reset() })
-onBeforeUnmount(() => { clearTimeout(soundGuard); clearTimeout(adWait); clearTimeout(adReveal); clearTimeout(introHold); releaseHold() })
+onBeforeUnmount(() => { clearTimeout(soundGuard); clearTimeout(adWait); clearTimeout(adReveal); clearTimeout(introHold); releaseHold(); clearInterval(stallTimer); recovery.dispose(); finishAttempt(false) })
 defineExpose({ startPlayback, playInBrowser })
 </script>
 <template>
@@ -537,7 +678,9 @@ defineExpose({ startPlayback, playInBrowser })
           @ended="onEnded"
           @error="onVideoError"
           @loadedmetadata="onMetadata"
-          @playing="onProgress"
+          @playing="onPlaying"
+          @pause="onPause"
+          @seeked="onSeeked"
           @timeupdate="onTime"
         />
         <div class="launch-overlay" :class="{ 'is-hidden': !launching || introGone }" :style="{ transitionDuration: DISSOLVE_MS + 'ms' }" role="status" aria-live="polite" :aria-hidden="launching && !introGone ? undefined : 'true'" data-testid="launch-overlay">
@@ -545,6 +688,7 @@ defineExpose({ startPlayback, playInBrowser })
           <div v-if="waitingFilm && !introGone" class="launch-wait" data-testid="launch-wait"><span class="launch-wait__dot"></span>Загружаем фильм…</div>
         </div>
         <button v-if="soundLocked && !issue && !launching" type="button" class="sound-btn" @click="enableSound">Включить звук</button>
+        <p v-if="reconnecting && !issue" class="reconnect-notice" role="status" data-testid="torrent-reconnecting">Связь прервалась — восстанавливаем воспроизведение…</p>
         <AdPlaybackContainer v-if="tmdbId" :key="adKey" ref="adsRef" :main="video" :source="streamUrl || ''" :requested="adsRequested || (!launching && !!streamUrl)" :covered="launching && !introGone" host-starts surface="torrent_browser" :torrent-kind="kind" :tmdb-id="tmdbId" :season="adSeason" :episode="adEpisode" @settled="onAdsSettled" />
         <button v-if="!issue" type="button" class="stop-btn" @click="stopPlayback">✕ Закрыть плеер</button>
         <PlaybackCompatibility v-else overlay can-browse :issue="issue.kind" :busy="launchBusy" :status="launchMessage" :error="launchError" @desktop="emit('desktop')" @browser="browseAnyway" @close="closeNotice" />

@@ -21,6 +21,8 @@ const series = ref<SeriesDetail | null>(null)
 const selectedSeason = ref<SeriesSeason | null>(null)
 const selectedEpisode = ref<SeriesEpisode | null>(null)
 const streamUrl = ref<string | null>(null)
+/** Episode whose stream the player plays now (the selection may already point elsewhere). */
+let playingEpisodeId = ''
 const trafficId = ref('')
 const shouldPlay = ref(false)
 const videoPlayer = ref<InstanceType<typeof VideoPlayer> | null>(null)
@@ -147,6 +149,7 @@ async function startEpisodePlayback(episodeId: string): Promise<boolean> {
     }
     trafficId.value = res.traffic_id || ''
     streamUrl.value = res.media_url
+    playingEpisodeId = episodeId
     return true
   } catch (err: any) {
     if (err?.status !== 401) {
@@ -195,6 +198,19 @@ async function switchPlayingEpisode(episode: SeriesEpisode | null) {
     shouldPlay.value = false
     streamUrl.value = null
   }
+}
+
+/**
+ * Stream recovery (0.4.9): a fresh stream URL of the episode being watched; the player reopens it at
+ * the second the viewer was at. `streamUrl` stays: the intro and the pre-roll never run again.
+ */
+async function refreshStream(): Promise<string> {
+  const episodeId = playingEpisodeId
+  if (!episodeId || !shouldPlay.value) throw new Error('PLAYBACK_CLOSED')
+  const res = await apiClient.startSeriesPlayback(episodeId)
+  if (!res.media_url) throw new Error('No media_url returned from backend')
+  trafficId.value = res.traffic_id || trafficId.value
+  return res.media_url
 }
 
 function handlePlaybackEnded() {
@@ -300,6 +316,7 @@ onMounted(() => {
           :src="shouldPlay ? (streamUrl || '') : ''"
           :poster="series.backdrop_url || series.poster_url || undefined"
           :title="series.title + ' — ' + playingEpisodeTitle"
+          :refresh-stream="refreshStream"
           @ended="handlePlaybackEnded"
           @media-error="handleMediaError"
         />

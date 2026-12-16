@@ -118,6 +118,11 @@ OPT_LINUX_MPV=Path('/opt/kinosota-player/mpv/mpv')
 WHEEL_VOLUME_STEP=5
 WHEEL_INPUT_CONF=(f'WHEEL_UP add volume {WHEEL_VOLUME_STEP}\nWHEEL_DOWN add volume -{WHEEL_VOLUME_STEP}\n'
                   'WHEEL_LEFT ignore\nWHEEL_RIGHT ignore\n')
+# 0.4.9: the viewer's own quit leaves the external window with VIEWER_QUIT_EXIT_CODE. mpv exits with 0 both on
+# «q» and on an end-of-file, and a dropped media connection is reported as an end-of-file: only this code tells
+# «the viewer closed the window» from «the stream broke in the middle of the film» (which is reconnected).
+VIEWER_QUIT_EXIT_CODE=10
+QUIT_INPUT_CONF=''.join(f'{key} quit {VIEWER_QUIT_EXIT_CODE}\n' for key in ('q','Q','CLOSE_WIN','STOP','POWER'))
 @contextmanager
 def native_loader():
     """Do not pass PyInstaller's DLL search directory to the mpv child."""
@@ -190,10 +195,11 @@ class Mpv:
                 '--terminal=no','--autofit=88%x88%','--autofit-larger=88%x88%','--title=KINOSOTA Player',
                 '--input-ipc-server='+self.endpoint,*self._input_args(),*extra_args]
     def _input_args(self):
-        """The external fallback window gets the same wheel = volume bindings as the in-window cinema."""
+        """The external fallback window gets the same wheel = volume bindings as the in-window cinema,
+        and quits by the viewer with VIEWER_QUIT_EXIT_CODE (0.4.9)."""
         if not self.directory:return []
         path=Path(self.directory.name)/'input.conf'
-        path.write_text(WHEEL_INPUT_CONF,encoding='utf-8')
+        path.write_text(WHEEL_INPUT_CONF+QUIT_INPUT_CONF,encoding='utf-8')
         return ['--input-conf='+str(path)]
     def prewarm(self,*,extra_args=()):
         """Spawn mpv in --idle=yes mode under the splash while the launch ticket is being fetched."""
@@ -299,7 +305,20 @@ class Mpv:
             if self.directory:self.directory.cleanup();self.directory=None
     def alive(self):return bool(self.process and self.process.poll() is None)
 
-    def exit_code(self):return self.process.poll() if self.process else None
+    def exit_code(self):
+        """mpv's exit code; the viewer's quit (VIEWER_QUIT_EXIT_CODE) reads as 0, a normal end (see end_reason)."""
+        code=self.process.poll() if self.process else None
+        return 0 if code==VIEWER_QUIT_EXIT_CODE else code
+
+    def end_reason(self):
+        """0.4.9: why the window closed: 'quit' (viewer), 'eof' (end-of-file, maybe a dropped stream),
+        'signal' (terminated), 'error' or None while it runs / was never started."""
+        code=self.process.poll() if self.process else None
+        if code is None:return None
+        if code==VIEWER_QUIT_EXIT_CODE:return 'quit'
+        if code==0:return 'eof'
+        if code==4:return 'signal'
+        return 'error'
 
     def property(self,name):
         """One mpv property over JSON IPC; None while mpv has no value yet ("property unavailable")."""
