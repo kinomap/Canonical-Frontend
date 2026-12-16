@@ -144,6 +144,8 @@ FILM_OPTIONS = [*COMMON_OPTIONS, ('keep-open', 'no'), ('pause', 'yes'), ('volume
 # engine.Mpv window flags have no meaning here: the surface is the window.
 WINDOW_OPTIONS = {'geometry', 'fullscreen', 'fs', 'native-fs', 'autofit', 'autofit-larger', 'force-window', 'title',
                   'input-ipc-server', 'idle', 'keep-open', 'vo', 'no-config', 'config', 'terminal', 'osd-level', 'osc'}
+# 0.4.9: per-launch options a reconnect sets (resume second, audio / subtitle track) start from mpv's defaults.
+FILM_LOAD_DEFAULTS = (('start', 'none'), ('aid', 'auto'), ('sid', 'auto'))
 
 _GL_ORPHANS = []  # See CinemaView._orphan_gl.
 
@@ -757,6 +759,7 @@ class CinemaSurface(QObject):
         self.film_started_at = None
         self._film_alive = False
         self._film_exit = None
+        self._film_reason = None        # 0.4.9: 'eof' / 'quit' / 'error' of the last film end (see film_end_reason).
         self._fullscreen = None
         self.menu_open = False          # The OSD track menu (kinosota_tracks.lua) is on screen.
         self.intro_target = None        # intro_source.target_for(launch): player_telegram / player_torrents.
@@ -1249,6 +1252,10 @@ class CinemaSurface(QObject):
             self.view.set_alpha('intro', 1.0)
         else:
             self.view.set_poster(self._rest_poster())  # A reconnect after a played intro: its logo still; no intro: plain splash.
+        # 0.4.9: a reconnect resumes with --start / --aid / --sid; the core keeps options between loads, so every
+        # load starts from the defaults and only this launch's own flags apply (never a previous film's position).
+        for name, value in FILM_LOAD_DEFAULTS:
+            film.try_set(name, value)
         for name, value in options:
             if not film.try_set(name, value):
                 log.debug('mpv option %s was not accepted', name)
@@ -1259,7 +1266,7 @@ class CinemaSurface(QObject):
             self._film_script('kinosota_tracks', 'close')
             self._osc_visibility('never')  # A new core starts hidden by FILM_SCRIPT_OPTS.
         film.try_set('osd-level', 0)
-        self._film_alive, self._film_exit = True, None
+        self._film_alive, self._film_exit, self._film_reason = True, None, None
         self.started.clear()
         self.film_loaded_at, self.film_frame_at, self.film_started_at = time.monotonic(), None, None
         self.phase = 'warmup'
@@ -1278,7 +1285,7 @@ class CinemaSurface(QObject):
                 film.command('stop')
             except libmpv.MpvError:
                 pass
-        self._film_alive, self._film_exit = False, None
+        self._film_alive, self._film_exit, self._film_reason = False, None, None
         self._set_menu_open(False)
         self.started.set()
         self.view.disarm('film')
@@ -1303,7 +1310,7 @@ class CinemaSurface(QObject):
         self._ad = None
         for name in list(self.handles):
             self._close(name)
-        self._film_alive, self._film_exit = False, None
+        self._film_alive, self._film_exit, self._film_reason = False, None, None
         self.started.set()
         if self.phase != 'unavailable':
             self.phase = 'idle'
@@ -1327,6 +1334,11 @@ class CinemaSurface(QObject):
 
     def film_exit_code(self):
         return self._film_exit
+
+    def film_end_reason(self):
+        """0.4.9: why the last film ended: 'eof' (end-of-file: the end, or a dropped stream), 'quit' (the
+        viewer's «q»), 'error' (the stream failed) or None (still playing / stopped by the player)."""
+        return self._film_reason
 
     def film_player(self):
         return self.handles.get('film')
@@ -1425,17 +1437,19 @@ class CinemaSurface(QObject):
                 self._fullscreen = event.value
                 self.fullscreenRequested.emit(event.value)
         elif name == 'film' and event.id == libmpv.EVENT_END_FILE:
-            if event.reason in (libmpv.END_EOF, libmpv.END_QUIT):
-                self._film_finished(0)
+            if event.reason == libmpv.END_EOF:
+                self._film_finished(0, 'eof')
+            elif event.reason == libmpv.END_QUIT:
+                self._film_finished(0, 'quit')
             elif event.reason == libmpv.END_ERROR:
-                self._film_finished(2)
+                self._film_finished(2, 'error')
         elif name == 'film' and event.id == libmpv.EVENT_CLIENT_MESSAGE:
             self._client_message(getattr(event, 'args', None) or [])
         elif name == 'film' and event.id == libmpv.EVENT_SHUTDOWN:
             # «q» in the film: mpv's core is gone, the next launch opens a new one.
             self._close('film')
             if self._film_alive:
-                self._film_finished(0)
+                self._film_finished(0, 'quit')
         elif name == 'intro' and event.id == libmpv.EVENT_SHUTDOWN:
             self._close('intro')
         elif name == 'intro' and event.id == libmpv.EVENT_END_FILE and event.reason == libmpv.END_ERROR:
@@ -1446,12 +1460,12 @@ class CinemaSurface(QObject):
         if len(args) >= 2 and args[0] == MENU_STATE_MESSAGE:
             self._set_menu_open(args[1] == 'open' and self.accepts_input())
 
-    def _film_finished(self, code):
+    def _film_finished(self, code, reason=None):
         if not self._film_alive:
             return
         was_playing = self.phase in self.PLAYING
         self.ready_timer.stop()
-        self._film_alive, self._film_exit = False, code
+        self._film_alive, self._film_exit, self._film_reason = False, code, reason
         self.started.set()
         if was_playing:
             if self.dissolve.state() == QVariantAnimation.State.Running:
@@ -1664,6 +1678,7 @@ class CinemaSurface(QObject):
         self.reset()
         self.phase = 'unavailable'
         self._film_alive, self._film_exit = False, (2 if film_was_loading else None)
+        self._film_reason = 'error' if film_was_loading else None
         self.failed.emit(self.failure)
 
 
@@ -1784,6 +1799,18 @@ class CinemaEngine:
         if self._external is not None:
             return self._external.exit_code()
         return self.surface.film_exit_code()
+
+    def end_reason(self):
+        """0.4.9: 'eof' / 'quit' / 'error' / 'signal' of the film that ended (see resilience.end_kind)."""
+        if self._external is not None:
+            reason = getattr(self._external, 'end_reason', None)
+            return reason() if callable(reason) else None
+        return self.surface.film_end_reason()
+
+    def samples_inline(self):
+        """0.4.9: property reads of the in-window core are instant and must stay on the UI thread (the core may
+        be destroyed there); the external window answers over IPC and is sampled from a worker."""
+        return self._external is None
 
     def command(self, command):
         """The JSON-IPC style command list of engine.Mpv, applied to the film core."""

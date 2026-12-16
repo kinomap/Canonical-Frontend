@@ -290,7 +290,34 @@ NODE_STREAM_PATH_RE = re.compile(r'/stream/[^/?#]+/?$')
 MEDIA_VARIANT_MAX_TRACK = 32
 # 0.4.7: a far jump of the TV re-opens the film with a cold Range; a torrent can need longer than the default
 # 30 s read timeout for the first bytes of an unseeded piece (connect stays 10 s).
-MEDIA_READ_TIMEOUT = 90.0
+# 0.4.9 (TZ playback-resilience-all-players): above the torrent node's own 120 s piece-stall window, so the bridge
+# never cuts a stream the node is still waiting for.
+MEDIA_READ_TIMEOUT = 135.0
+# 0.4.9: when the node connection breaks in the middle of a body, the rest is asked with Range and spliced into
+# the same TV answer (only an exact continuation of the same file: start byte, total size and ETag must match).
+MEDIA_RESUME_ATTEMPTS = 4
+MEDIA_RESUME_BACKOFF_S = (0.5, 1.0, 2.0, 4.0)
+MEDIA_RESUME_WINDOW_S = 300.0             # Per TV request, after the last progress.
+MEDIA_RESUME_PROGRESS = 8 * 1024 * 1024   # This many bytes after a resume: its attempts are given back.
+CONTENT_RANGE_RE = re.compile(r'^bytes (\d+)-(\d+)/(\d+|\*)$')
+
+
+def _body_span(status, headers):
+    """(first byte, last byte, total or None) the node promised in its answer; None when the length is unknown."""
+    if status == 206:
+        match = CONTENT_RANGE_RE.match((headers.get('content-range') or '').strip())
+        if not match:
+            return None
+        first, last = int(match.group(1)), int(match.group(2))
+        total = None if match.group(3) == '*' else int(match.group(3))
+        return (first, last, total) if last >= first else None
+    if status == 200:
+        try:
+            length = int(headers.get('content-length'))
+        except (TypeError, ValueError):
+            return None
+        return (0, length - 1, length) if length > 0 else None
+    return None
 
 
 def media_audio_variant(url, ordinal):
@@ -414,6 +441,7 @@ class TvBridge:
         self._key = ''
         self._lock = threading.RLock()
         self._streams = set()
+        self._drop_epoch = 0   # 0.4.9: bumped by drop_streams(); a deliberately dropped body is never resumed.
         self._images = set()  # open transfers that are pictures: cancellable and counted, but never "playing"
         self._stream_sockets = {}
         self._requests = 0
@@ -558,6 +586,7 @@ class TvBridge:
         """Cancel every running media transfer and free the RAM pre-fetch (sign-out, key reset, stop)."""
         self.buffer.clear()
         with self._lock:
+            self._drop_epoch += 1
             streams = list(self._streams)
         for response in streams:
             self._close_stream(response, abort=True)
@@ -1377,16 +1406,85 @@ def _make_handler(bridge):
                     match = re.match(r'^bytes (\d+)-', response.headers.get('content-range', ''))
                     if match and int(match.group(1)) != position:
                         return current   # never splice foreign bytes into the promised body
-                    for chunk in _body_chunks(response):
-                        wanted = end - current + 1
-                        if wanted <= 0:
-                            break
-                        self.wfile.write(chunk[:wanted])
-                        current += min(len(chunk), wanted)
-                    return current
+                    # 0.4.9: a break after the first byte is resumed with Range as well (same file only).
+                    return self._pump_resumable(response, url, current, end, total, response.headers.get('etag'),
+                                                entry=entry)
                 finally:
                     bridge._close_stream(response)
             return current
+
+        def _pump_resumable(self, response, url, start, end, total, etag, entry=None):
+            """Write node bytes ``start..end`` to the TV from ``response``. When the node connection breaks before
+            ``end`` (timeout, reset, short body) the rest is asked with Range and spliced into the same answer;
+            the TV never sees a silent cut. Returns the first byte not delivered (``end + 1`` when complete).
+            A TV that went away raises OSError to the caller as before."""
+            current, resumes, resumed_at = start, 0, start
+            epoch = bridge._drop_epoch
+            deadline = time.monotonic() + MEDIA_RESUME_WINDOW_S
+            source = response
+            try:
+                while True:
+                    broke = 'short'
+                    try:
+                        for chunk in _body_chunks(source):
+                            wanted = end - current + 1
+                            if wanted <= 0:
+                                break
+                            piece = chunk if len(chunk) <= wanted else chunk[:wanted]
+                            self.wfile.write(piece)
+                            self.wfile.flush()
+                            current += len(piece)
+                            if resumes and current - resumed_at >= MEDIA_RESUME_PROGRESS:
+                                resumes, resumed_at = 0, current   # it plays on: the attempts are given back
+                                deadline = time.monotonic() + MEDIA_RESUME_WINDOW_S
+                    except (httpx.HTTPError, httpx.StreamError) as exc:
+                        broke = type(exc).__name__
+                    if current > end:
+                        return current
+                    following = None
+                    while following is None:
+                        if (epoch != bridge._drop_epoch or bridge._http is None or resumes >= MEDIA_RESUME_ATTEMPTS
+                                or time.monotonic() >= deadline or (entry is not None and entry.cancelled.is_set())):
+                            bridge.diag.note('media_resume', 'gave_up|%s|at=%d|resumes=%d' % (broke, current, resumes))
+                            return current
+                        time.sleep(MEDIA_RESUME_BACKOFF_S[min(resumes, len(MEDIA_RESUME_BACKOFF_S) - 1)])
+                        resumes += 1
+                        if epoch != bridge._drop_epoch:
+                            return current
+                        following = self._open_continuation(url, current, end, total, etag)
+                    if source is not response:
+                        bridge._close_stream(source)
+                    source, resumed_at = following, current
+                    bridge.diag.note('media_resume', 'ok|%s|at=%d|attempt=%d' % (broke, current, resumes))
+            finally:
+                if source is not response:
+                    bridge._close_stream(source)
+
+        def _open_continuation(self, url, current, end, total, etag):
+            """The node answer for bytes ``current..end`` when it is the exact continuation of the same file."""
+            http = bridge._http
+            if http is None:
+                return None
+            headers = {'Accept-Encoding': 'identity', 'Range': 'bytes=%d-%d' % (current, end)}
+            if etag and len(etag) < 200:
+                headers['If-Range'] = etag   # a changed file answers 200 (whole file) and is refused below
+            try:
+                request = http.build_request('GET', url, headers=headers,
+                                             timeout=httpx.Timeout(30.0, connect=10.0, read=MEDIA_READ_TIMEOUT))
+                following = http.send(request, stream=True)
+            except httpx.HTTPError:
+                return None
+            bridge._open_stream(following, sock=self.connection)
+            match = CONTENT_RANGE_RE.match((following.headers.get('content-range') or '').strip())
+            same = (following.status_code == 206 and match is not None and int(match.group(1)) == current
+                    and (total is None or match.group(3) == '*' or int(match.group(3)) == total))
+            new_etag = following.headers.get('etag')
+            if same and etag and new_etag and new_etag != etag:
+                same = False   # never splice bytes of another version of the file
+            if not same:
+                bridge._close_stream(following)
+                return None
+            return following
 
         def _media(self, media_id):
             role = bridge.media_role(media_id)
@@ -1468,9 +1566,16 @@ def _make_handler(bridge):
                     return
                 if not is_image:
                     bridge.touch_playback()  # posters never wake the sleep lock; only video / audio does
-                for chunk in _body_chunks(response):
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
+                span = _body_span(status, response.headers) if not is_image and self.command == 'GET' else None
+                if span is None:
+                    for chunk in _body_chunks(response):
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                else:
+                    # 0.4.9: a node connection that breaks mid-film is resumed with Range in the same answer.
+                    first, last, total = span
+                    if self._pump_resumable(response, url, first, last, total, response.headers.get('etag')) <= last:
+                        self.close_connection = True   # the promised length was not delivered
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
                 self.close_connection = True  # the TV went away or drop_streams() aborted the socket
             except (httpx.HTTPError, httpx.StreamError):

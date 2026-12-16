@@ -19,6 +19,8 @@ from .cinema import CHROME_HIDE_MS, INTRO_STILL, CinemaEngine, CinemaRecovery, c
 from .deeplink import parse_launch, parse_mode
 from .engine import FIRST_FRAME_TIMEOUT, Mpv
 from .fallback import FallbackResult, play_with_fallback_prestart
+from .resilience import (NORMAL_ENDS, PlaybackMonitor, RecoveryBudget, ResumePoint, Snapshot, end_kind,
+                         engine_end_reason, log_close, read_engine, recovery_retryable, resume_args, stream_expired)
 from .torrents import audio_args, media_title_args
 from .ads import fetch_preroll, report as report_ad
 from .intro_source import target_for
@@ -868,6 +870,14 @@ class DirectPlayer(QObject):
         self._lease_grant = ''
         self.lease_timer = QTimer(self)
         self.lease_timer.timeout.connect(self._heartbeat)
+        # 0.4.9 (TZ playback-resilience-all-players): a film that breaks in the middle reconnects at the same second.
+        self.monitor = PlaybackMonitor()
+        self.budget = RecoveryBudget()
+        self.resume = None
+        self._recovery_job = None
+        self.recovery_timer = QTimer(self)
+        self.recovery_timer.setSingleShot(True)
+        self.recovery_timer.timeout.connect(self._run_recovery)
         self.splash = self._make_splash() if show_splash else None
         if cinema is not None:
             self._watch_cinema(cinema)
@@ -965,6 +975,7 @@ class DirectPlayer(QObject):
         self._release_lease()
         self._close_api()
         self.meta, self.url, self.attempt, self.playing = None, '', 0, False
+        self._reset_recovery()
         self._skip_fallback_commercial = False
         self._ensure_cinema()
         self._refresh_intro()
@@ -1073,7 +1084,15 @@ class DirectPlayer(QObject):
         if not sid or api is None:
             self.lease_timer.stop()
             return
-        self.work(lambda: api.heartbeat(sid), lambda _value: None, lambda _error: None)
+
+        def done(result):
+            # 0.4.9: the server ended the lease (e.g. it lapsed during a network gap): renew it at the same
+            # second instead of streaming on a revoked URL until the film silently breaks.
+            if sid == self.session_id and isinstance(result, dict) and result.get('ok') is False and self.playing:
+                self._ended(None, None, forced='lease')
+
+        # A lost heartbeat (network, 5xx) never closes the film: the next beat retries.
+        self.work(lambda: api.heartbeat(sid), done, lambda _error: None)
 
     def _stop_lease(self, sid, grant):
         """End a lease on its own short-lived client: the launch client may be closed right after."""
@@ -1151,7 +1170,9 @@ class DirectPlayer(QObject):
             return
         self.attempt = attempt
         self.playing = False
+        self.monitor.reset()
         meta, url, api = dict(self.meta), self.url, self.api
+        film_args = [*launch_args(meta), *resume_args(self.resume if attempt else None)]
         self._status(RECONNECTING if attempt else CONNECTING)
         # The splash geometry is read on the UI thread; the worker only reads the ready list.
         self.window = self._window_args()
@@ -1178,7 +1199,7 @@ class DirectPlayer(QObject):
                         api,
                         meta,
                         resolve_film,
-                        film_args=launch_args(meta),
+                        film_args=film_args,
                         win_args=self.window,
                         ad_api=ad_api,
                         cancelled=lambda: generation != self.generation,
@@ -1202,7 +1223,7 @@ class DirectPlayer(QObject):
                 api.warm_stream(url, lambda: generation != self.generation)
             if generation != self.generation:
                 return False
-            self.engine.start(url, extra_args=[*launch_args(meta), *self.window])
+            self.engine.start(url, extra_args=[*film_args, *self.window])
             if generation != self.generation:  # Cancelled while mpv was spawning: do not leave it behind.
                 self.engine.stop()
                 return False
@@ -1225,6 +1246,8 @@ class DirectPlayer(QObject):
         def fail(error):
             if generation == self.generation:
                 self.timer.stop()
+                if attempt and self._recovery_failed(error):
+                    return
                 self._error(self._explain(error))
 
         self.work(start, done, fail)
@@ -1258,6 +1281,7 @@ class DirectPlayer(QObject):
 
     def _playback_started(self):
         self.playing = True
+        self._arm_monitor()
         # Give mpv's window ~180 ms to actually appear on screen before dissolving
         # the splash. Without this delay the splash fades out while mpv's window is
         # still painting its first frame, leaving a black rectangle for 3–5 s.
@@ -1287,20 +1311,205 @@ class DirectPlayer(QObject):
 
     def _watch(self):
         if self.engine.alive():
+            self._watch_playback()
             return
+        # 0.4.9: no «120 s since start» window and no trust in a plain end-of-file: mpv reports a dropped media
+        # connection as EOF, so the last known position decides between the end of the film and a reconnect.
+        self._ended(self.engine.exit_code(), engine_end_reason(self.engine))
+
+    # ---- 0.4.9: playback resilience (TZ playback-resilience-all-players) ----
+    def _reset_recovery(self):
+        self.recovery_timer.stop()
+        self._recovery_job = None
+        self.budget.reset()
+        self.monitor.reset()
+        self.resume = None
+
+    def _arm_monitor(self):
+        """The film is on screen: watch it for a stall; a reconnect restores the viewer's pause."""
+        resume = self.resume if self.attempt else None
+        self.monitor.arm(resumed_from=resume.position if resume is not None else None)
+        command = getattr(self.engine, 'command', None)
+        if resume is not None and resume.paused and callable(command) and self.engine.alive():
+            self.work(lambda: command(['set_property', 'pause', True]), lambda _value: None, lambda _error: None)
+
+    def _watch_playback(self):
+        """While the film plays: sample the engine, reconnect a stalled stream, notice an idle external window."""
+        monitor = self.monitor
+        if not monitor.armed:
+            return
+        self.budget.healthy(monitor.played_for())
+        if monitor.stalled():
+            self._ended(None, None, forced='stall')
+            return
+        if monitor.snapshot.idle and monitor.snapshot.position is not None:
+            self._ended(0, 'eof', forced='idle')
+            return
+        if not monitor.due():
+            return
+        engine, generation = self.engine, self.generation
+        inline = getattr(engine, 'samples_inline', None)
+        if callable(inline) and inline():
+            monitor.update(read_engine(engine))
+            return
+        monitor.busy = True
+
+        def done(values):
+            monitor.busy = False
+            if generation == self.generation and monitor.armed and isinstance(values, dict):
+                monitor.update(values)
+
+        def fail(_error):
+            monitor.busy = False
+
+        self.work(lambda: read_engine(engine), done, fail)
+
+    def _mode(self):
+        return 'movie' if (self.session_id or catalog_movie_id(self.meta)) else 'stream'
+
+    def _ended(self, code, reason, forced=None):
+        """The film stopped (or stalled): a real end closes, a broken stream reconnects at the same second."""
+        monitor, budget = self.monitor, self.budget
+        snapshot = monitor.snapshot
+        kind = end_kind(code, reason, snapshot, progress=monitor.progress(), stalled=forced == 'stall')
+        if forced == 'idle' and kind == 'early_eof':
+            kind = 'idle'
+        if forced == 'lease':
+            kind = 'lease_lost'
         self.timer.stop()
-        self.frame_token += 1  # A pending first-frame wait belongs to the dead process.
-        code = self.engine.exit_code()
-        if code in (None, 0):
+        self.frame_token += 1  # A pending first-frame wait belongs to the closed stream.
+        recoverable = kind not in NORMAL_ENDS and bool(self.meta) and self.api is not None and not self.retired
+        delay = budget.next_delay() if recoverable else None
+        if kind in NORMAL_ENDS:
+            log_close(self._mode(), kind, code=code, reason=reason, snapshot=snapshot, attempt=budget.used,
+                      limit=budget.max_attempts, action='close')
+            if self.engine.alive():
+                self.engine.stop()
+            self.monitor.reset()
             self._hide_splash()
             self._release_lease()
             self._close_api()
             self.finished.emit(0)
             return
-        if code != 4 and self.attempt < 2 and time.monotonic() - self.started_at < 120:
-            self._start_attempt(self.generation, self.attempt + 1)
+        if delay is None:
+            log_close(self._mode(), kind, code=code, reason=reason, snapshot=snapshot, attempt=budget.used,
+                      limit=budget.max_attempts, action='give_up')
+            if self.engine.alive():
+                self.engine.stop()
+            self.monitor.reset()
+            self._error('Не удалось воспроизвести видео. Проверьте соединение и нажмите ✕.')
             return
-        self._error('Не удалось воспроизвести видео. Проверьте соединение и нажмите ✕.')
+        resume = ResumePoint.after(snapshot, self.resume)
+        log_close(self._mode(), kind, code=code, reason=reason, snapshot=snapshot, attempt=budget.used,
+                  limit=budget.max_attempts, action='reconnect')
+        self._schedule_recovery(resume, delay, refresh=budget.refresh() or kind == 'lease_lost')
+
+    def _schedule_recovery(self, resume, delay, *, refresh=False):
+        if self.engine.alive():
+            self.engine.stop()  # A stalled / idle window goes; the reconnect opens the film again.
+        self.monitor.reset()
+        self.playing = False
+        self.resume = resume
+        self._status(RECONNECTING)
+        generation, attempt = self.generation, max(1, self.budget.used)
+
+        def fire():
+            if generation != self.generation or self.api is None or not self.meta or self.retired:
+                return
+            if refresh or stream_expired(self.meta):
+                self._refresh_source(generation, attempt)
+            else:
+                self._start_attempt(generation, attempt)
+
+        self._recovery_job = fire
+        self.recovery_timer.start(max(0, int(delay * 1000)))
+
+    def _run_recovery(self):
+        job, self._recovery_job = self._recovery_job, None
+        if callable(job):
+            job()
+
+    def _recovery_failed(self, error):
+        """A reconnect could not even start (network, node, 5xx, a slot still held): it counts, the next one follows."""
+        if not recovery_retryable(error) or self.retired:
+            return False
+        delay = self.budget.next_delay()
+        if delay is None:
+            return False
+        log_close(self._mode(), 'reconnect_failed', snapshot=Snapshot(position=getattr(self.resume, 'position', None)),
+                  attempt=self.budget.used, limit=self.budget.max_attempts, action='reconnect',
+                  detail=type(error).__name__ + ' ' + str(getattr(error, 'status', '') or ''))
+        self._schedule_recovery(self.resume, delay, refresh=True)
+        return True
+
+    def _refresh_source(self, generation, attempt):
+        """A fresh media URL for the reconnect: a new film lease (the old one is finished first, so the server
+        never counts it as a second stream) or a new torrent ticket for the same choice. Without a way to renew
+        (no grant), the launch URL is tried again."""
+        meta, api = dict(self.meta), self.api
+        grant = str(meta.get('access_token') or '').strip()
+        movie_id = catalog_movie_id(meta)
+        old_sid = self.session_id if movie_id else ''
+        if movie_id:
+            self.lease_timer.stop()
+            self.session_id = ''
+        torrent = type(meta.get('tmdb_id')) is int and meta.get('kind') in ('movie', 'tv')
+        if not movie_id and not (torrent and (grant or getattr(api, 'token', ''))):
+            self._start_attempt(generation, attempt)
+            return
+
+        def fetch():
+            if generation != self.generation:
+                raise RuntimeError('Cancelled')
+            if grant and not getattr(api, 'token', ''):
+                api.token = grant
+            if movie_id:
+                if old_sid:
+                    try:
+                        api.stop(old_sid)
+                    except Exception:  # Lapsed / already gone: the new lease is all that matters.
+                        pass
+                return 'movie', api.start(movie_id)
+            return 'torrent', api.torrent_ticket(meta.get('kind'), meta.get('tmdb_id'), meta.get('source_id'),
+                                                 meta.get('season'), meta.get('episode'))
+
+        def done(value):
+            if generation != self.generation or self.api is not api:
+                if isinstance(value, tuple) and value[0] == 'movie' and isinstance(value[1], dict):
+                    self._stop_lease(str(value[1].get('session_id') or ''), grant)
+                return
+            kind, data = value
+            data = data if isinstance(data, dict) else {}
+            if kind == 'movie':
+                sid, url = str(data.get('session_id') or ''), lease_url(data)
+                if not sid or not url:
+                    self._stop_lease(sid, grant)
+                    self._start_attempt(generation, attempt)
+                    return
+                self.session_id, self._lease_grant, self.url = sid, grant, url
+                try:
+                    interval = max(5, int(data.get('heartbeat_interval_seconds') or 20))
+                except (TypeError, ValueError):
+                    interval = 20
+                self.lease_timer.start(interval * 1000)
+            else:
+                url = data.get('stream_url')
+                if isinstance(url, str) and url.startswith('https://'):
+                    self.url = url
+                    self.meta = {**self.meta, 'stream_url': url, 'stream_expires_at': data.get('expires_at')}
+            self._start_attempt(generation, attempt)
+
+        def fail(error):
+            if generation != self.generation:
+                return
+            if self._recovery_failed(error):
+                return
+            if not recovery_retryable(error) and self.url and not movie_id:
+                self._start_attempt(generation, attempt)  # Cannot renew (e.g. the grant expired): try the old URL.
+                return
+            self._error(self._explain(error))
+
+        self.work(fetch, done, fail)
 
     @staticmethod
     def _explain(error):
@@ -1347,6 +1556,8 @@ class DirectPlayer(QObject):
         self.generation += 1  # warm_stream polls this and stops; late open_launch results are dropped.
         self.frame_token += 1
         self.timer.stop()
+        self.recovery_timer.stop()
+        self._recovery_job = None
         self.engine.stop()
         self._release_lease()
         self._close_api()  # Closing the httpx clients aborts a request that is still in flight.

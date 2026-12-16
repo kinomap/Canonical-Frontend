@@ -27,6 +27,8 @@ from .direct import BUFFERING, DirectLaunchSplash, DirectPlayer, geometry_text, 
 from . import cinema as cinema_module
 from .cinema import CinemaEngine, CinemaRecovery, create_surface, retire_surface
 from .fallback import FallbackResult, play_with_fallback_prestart
+from .resilience import (NORMAL_ENDS, PlaybackMonitor, RecoveryBudget, ResumePoint, Snapshot, end_kind,
+                         engine_end_reason, log_close, read_engine, recovery_retryable, resume_args, stream_expired)
 from .ads import fetch_preroll, report as report_ad
 from .browser import open_url
 from .intro_source import target_for, shared as shared_intro
@@ -139,6 +141,9 @@ class Window(QMainWindow):
         self.process_timer=QTimer(self);self.process_timer.setInterval(1000);self.process_timer.timeout.connect(self.check_process);self.process_timer.start()
         self.tv_timer=QTimer(self);self.tv_timer.setInterval(1000);self.tv_timer.timeout.connect(self.sync_tv);self.tv_timer.start()
         self.start_timer=QTimer(self);self.start_timer.setSingleShot(True);self.start_timer.setInterval(3000);self.start_timer.timeout.connect(self.slow_start)
+        # 0.4.9 (TZ playback-resilience-all-players): reconnect a film that breaks in the middle, at the same second.
+        self.playback_monitor=PlaybackMonitor();self.recovery_budget=RecoveryBudget();self.resume_point=None;self._recovery_job=None
+        self.recovery_timer=QTimer(self);self.recovery_timer.setSingleShot(True);self.recovery_timer.timeout.connect(self._run_recovery)
         self.remember.setChecked(self.preferences.get_remember_session() and self.vault_persistent())
         # 0.4.3: this PC's stable id (the account's single PC slot) and a vault kept in step
         # with every silent renewal of the 365-day session.
@@ -546,17 +551,130 @@ class Window(QMainWindow):
     def _await_splash_first_frame(self,generation):
         wait=getattr(self.engine,'wait_playback_started',None)
         if not callable(wait):
+            self._arm_playback_monitor(generation)
             if self.splash.isVisible():self.splash.fade_out()
             return
         if self.splash.isVisible():self.splash.set_status(BUFFERING)
         def current():return not self.closed and generation==self.play_generation
         def done(result):
+            if current():self._arm_playback_monitor(generation)
             if current() and result in ('playing','eof','timeout') and self.splash.isVisible():
                 QTimer.singleShot(0, lambda: self.splash.fade_out() if current() and self.splash.isVisible() else None)
         def fail(_error):
+            if current():self._arm_playback_monitor(generation)
             if current() and self.engine.alive() and self.splash.isVisible():
                 QTimer.singleShot(0, lambda: self.splash.fade_out() if current() and self.splash.isVisible() else None)
         self.work(lambda:wait(cancelled=lambda:not current()),done,fail)
+    # ---- 0.4.9: playback resilience (TZ playback-resilience-all-players) ----
+    def _begin_launch(self,attempt,resume):
+        """A viewer's launch starts a fresh reconnect budget; a reconnect keeps it and remembers where it resumes."""
+        if not attempt:self.recovery_budget.reset();self.resume_point=None
+        else:self.resume_point=resume if isinstance(resume,ResumePoint) else self.resume_point
+    def _arm_playback_monitor(self,generation):
+        """The film is on screen: watch it for a stall; a reconnect restores the viewer's pause."""
+        if self.closed or generation!=self.play_generation:return
+        resume=self.resume_point
+        self.playback_monitor.arm(resumed_from=resume.position if resume is not None else None)
+        if resume is not None and resume.paused and self.engine.alive():
+            engine=self.engine
+            self.work(lambda:engine.command(['set_property','pause',True]),fail=lambda e:None)
+    def _watch_playback(self):
+        """While the film plays: sample the engine, reconnect a stalled stream, notice an idle external window."""
+        monitor=self.playback_monitor
+        if not monitor.armed:return
+        self.recovery_budget.healthy(monitor.played_for())
+        if monitor.stalled():self._playback_ended(None,None,forced='stall');return
+        if monitor.snapshot.idle and monitor.snapshot.position is not None:self._playback_ended(0,'eof',forced='idle');return
+        if not monitor.due():return
+        engine=self.engine;generation=self.play_generation
+        inline=getattr(engine,'samples_inline',None)
+        if callable(inline) and inline():monitor.update(read_engine(engine));return
+        monitor.busy=True
+        def done(values):
+            monitor.busy=False
+            if generation==self.play_generation and monitor.armed and isinstance(values,dict):monitor.update(values)
+        def fail(_error):monitor.busy=False
+        self.work(lambda:read_engine(engine),done,fail)
+    def _playback_target(self):
+        """What is playing now, enough to open it again: (mode, launch data) or None."""
+        if self.session and isinstance(self.movie_choice,dict) and self.movie_choice.get('id'):return ('movie',dict(self.movie_choice))
+        if not self.torrent_playing:return None
+        if self.direct_meta:return ('stream',dict(self.direct_meta))
+        if self.episode_choice:return ('episode',dict(self.episode_choice))
+        if self.torrent_choice:return ('torrent',dict(self.torrent_choice))
+        return None
+    def _playback_ended(self,code,reason,forced=None):
+        """The film stopped (or stalled): a real end closes, a broken stream reconnects at the same second."""
+        monitor=self.playback_monitor;snapshot=monitor.snapshot;budget=self.recovery_budget
+        kind=end_kind(code,reason,snapshot,progress=monitor.progress(),stalled=forced=='stall')
+        if forced=='idle' and kind=='early_eof':kind='idle'
+        if forced=='lease':kind='lease_lost'  # The server ended the film's lease: a fresh one, same second.
+        target=self._playback_target();mode=target[0] if target else 'unknown'
+        if kind not in NORMAL_ENDS and target is not None:
+            delay=budget.next_delay()
+            if delay is not None:
+                resume=ResumePoint.after(snapshot,self.resume_point)
+                log_close(mode,kind,code=code,reason=reason,snapshot=snapshot,attempt=budget.used,limit=budget.max_attempts,action='reconnect')
+                self.stop(keep_splash=True)
+                self._schedule_recovery(target,resume,delay,refresh=budget.refresh());return
+            log_close(mode,kind,code=code,reason=reason,snapshot=snapshot,attempt=budget.used,limit=budget.max_attempts,action='give_up')
+        else:
+            log_close(mode,kind,code=code,reason=reason,snapshot=snapshot,attempt=budget.used,limit=budget.max_attempts,action='close')
+        movie=self.playing_movie
+        self.stop()
+        self._finish_playback(target,kind not in NORMAL_ENDS,movie)
+    def _finish_playback(self,target,failed,movie=''):
+        if not failed:self.message.setText('Воспроизведение завершено.');return
+        if movie:  # A KINOSOTA film that could not be played (again): was it removed from the site?
+            self.message.setText('Проверяем доступность фильма…')
+            generation=self.play_generation
+            def done(result):
+                if generation!=self.play_generation:return
+                self.message.setText('Фильм больше недоступен на сайте. Попробуйте позднее — возможно, он появится снова.' if result.get('state')=='unavailable' else 'Не удалось воспроизвести видео. Проверьте соединение и повторите позднее.')
+            def fail(error):
+                if generation==self.play_generation:self.show_error(error)
+            self.work(lambda:self.api.request('POST','/playback/diagnose',{'movie_id':movie}),done,fail);return
+        if target is not None and target[0]=='stream':self.surface()
+        self.message.setText('Не удалось воспроизвести видео. Проверьте соединение и повторите позднее.')
+    def _schedule_recovery(self,target,resume,delay,refresh=False):
+        self.resume_point=resume
+        self.message.setText('Связь с медиапотоком прервалась — переподключаемся…')
+        if hasattr(self,'splash'):self._present_playback_splash('Переподключаем медиапоток…')
+        generation=self.play_generation;attempt=max(1,self.recovery_budget.used)
+        def fire():
+            if not self.closed and generation==self.play_generation:self._resume_target(target,attempt,resume,refresh)
+        self._recovery_job=fire;self.recovery_timer.start(max(0,int(delay*1000)))
+    def _run_recovery(self):
+        job=self._recovery_job;self._recovery_job=None
+        if callable(job):job()
+    def _fresh_stream_target(self,meta):
+        """A site launch ticket that failed again: ask for a fresh one (torrent ticket / film lease) when signed in."""
+        if not getattr(self.api,'token',''):return None
+        if meta.get('kind') in ('movie','tv') and type(meta.get('tmdb_id')) is int:
+            prefs={key:meta.get(key) for key in ('source_id','season','episode','audio_lang','audio_track')}
+            return ('torrent',{'kind':meta['kind'],'tmdb_id':meta['tmdb_id'],**prefs,'title':str(meta.get('title') or 'KINOSOTA')})
+        movie_id=meta.get('movie_id')
+        if meta.get('kind')=='movie' and isinstance(movie_id,str) and movie_id.strip():
+            return ('movie',{'id':movie_id.strip(),**{key:meta.get(key) for key in ('title','original_title','title_en','year','poster')}})
+        return None
+    def _resume_target(self,target,attempt,resume,refresh=False):
+        mode,item=target
+        if mode=='stream' and (refresh or stream_expired(item)):  # The launch ticket lives two hours.
+            fresh=self._fresh_stream_target(item)
+            if fresh is not None:mode,item=fresh
+        if mode=='movie':self.start_movie(item,force=True,attempt=attempt,resume=resume)
+        elif mode=='episode':self.play_episode(item,attempt=attempt,resume=resume)
+        elif mode=='torrent':self.play_torrent(item,force=True,attempt=attempt,resume=resume)
+        elif mode=='stream':self.play_stream(item,attempt,resume=resume)
+    def _recovery_failed(self,error,target,resume):
+        """A reconnect could not even start (network, node, 5xx, a slot still held): it counts, the next one follows."""
+        if not recovery_retryable(error):return False
+        budget=self.recovery_budget;delay=budget.next_delay()
+        if delay is None:return False
+        log_close(target[0],'reconnect_failed',snapshot=Snapshot(position=getattr(resume,'position',None)),attempt=budget.used,
+                  limit=budget.max_attempts,action='reconnect',detail=type(error).__name__+' '+str(getattr(error,'status','') or ''))
+        self.stop(keep_splash=True)
+        self._schedule_recovery(target,resume,delay,refresh=True);return True
     def cancel_splash_playback(self):
         self.pending_launch=''
         self.splash.hide_now()
@@ -644,16 +762,22 @@ class Window(QMainWindow):
         item=args[0] if args and isinstance(args[0],QListWidgetItem) else self.results.currentItem()
         if not item or self.busy:return
         self.results.setCurrentItem(item);self.start_movie(item.data(Qt.ItemDataRole.UserRole))
-    def start_movie(self,movie,force=False,recover_cinema=True,force_commercial=True):
-        """KINOSOTA film (catalogue card or website launch): lease → mpv → heartbeat."""
+    def start_movie(self,movie,force=False,recover_cinema=True,force_commercial=True,attempt=0,resume=None):
+        """KINOSOTA film (catalogue card or website launch): lease → mpv → heartbeat.
+
+        0.4.9: ``attempt`` > 0 is a reconnect after the stream broke: the old lease is finished first (no false
+        CONCURRENT_STREAM_LIMIT), a fresh lease / media URL is taken, and the film resumes at ``resume`` without
+        intro or Pre-roll in the window it already has."""
         if self.busy and not force:return
-        self.stop(release=False,keep_splash=True);self.busy=True;self.play_button.setEnabled(False);self.message.setText('Открываем фильм…')
-        if recover_cinema:self._ensure_cinema()
+        self.stop(release=False,keep_splash=True);self.busy=True;self.play_button.setEnabled(False);self.message.setText('Переподключаемся…' if attempt else 'Открываем фильм…')
+        self._begin_launch(attempt,resume)
+        if recover_cinema and not attempt:self._ensure_cinema()
         ad_meta={'kind':'movie','movie_id':movie.get('id')}  # A KINOSOTA catalogue film is a Telegram stream.
         self._target_intro(ad_meta)
-        win_args=self._present_playback_splash('Подготовка фильма…')
-        self._prepare_preroll(ad_meta)
+        win_args=self._present_playback_splash('Переподключаем медиапоток…' if attempt else 'Подготовка фильма…')
+        if not attempt:self._prepare_preroll(ad_meta)  # A reconnect never replays the ad.
         epoch=self.epoch;generation=self.play_generation
+        film_args=resume_args(self.resume_point if attempt else None)
         def resolve():
             # Finish our previous lease before asking for another stream slot.
             self.release_pending()
@@ -663,7 +787,7 @@ class Window(QMainWindow):
         def start():
             return self._start_fallback_or_direct(
                 generation,epoch,ad_meta,resolve,
-                win_args=win_args,attempt=0,force_commercial=force_commercial,
+                film_args=film_args,win_args=win_args,attempt=attempt,force_commercial=force_commercial and not attempt,
                 on_cleanup_film=lambda sess:self._stop_lease_safe((sess or {}).get('session_id')),
             )
         def done(result):
@@ -679,7 +803,9 @@ class Window(QMainWindow):
             self.busy=False;self.play_button.setEnabled(True);self.session=session['session_id'];self.playing_movie=movie['id'];self.movie_choice=dict(movie);self.lease_timer.start(max(5,session.get('heartbeat_interval_seconds',20))*1000);self.message.setText('Воспроизводится: '+movie_title(movie,self.title_language))
             self._await_splash_first_frame(generation)
         def fail(e):
-            if generation==self.play_generation:self.busy=False;self.play_button.setEnabled(True);self.splash.hide_now();self.show_error(e)
+            if generation!=self.play_generation:return
+            if attempt and self._recovery_failed(e,('movie',dict(movie)),self.resume_point):return
+            self.busy=False;self.play_button.setEnabled(True);self.splash.hide_now();self.show_error(e)
         self.work(start,done,fail)
     def pause(self):
         if self.engine.alive():self.work(lambda:self.engine.command(['cycle','pause']))
@@ -693,6 +819,7 @@ class Window(QMainWindow):
         if hasattr(self,'series'):self.series.set_busy(False)
         self.play_generation+=1;self._cinema_relaunch=False;self.busy=False;self.torrent_playing=False;self.torrent_starting=False;self.direct_meta=None;self.start_timer.stop();self.play_button.setEnabled(bool(self.results.currentItem()));self.pending_beat=False
         self.lease_timer.stop();sid=self.session;self.session='';self.playing_movie='';self.engine.stop()
+        if hasattr(self,'playback_monitor'):self.playback_monitor.reset();self.recovery_timer.stop();self._recovery_job=None
         if not keep_splash and hasattr(self,'splash') and self.splash.isVisible() and not self.splash.fading():self.splash.hide_now()
         if sid:self.pending_stops.append(sid)
         if release and self.pending_stops:self.work(self.release_pending,fail=lambda e:None)
@@ -701,37 +828,24 @@ class Window(QMainWindow):
         self.pending_beat=True;sid=self.session
         def done(result):
             self.pending_beat=False
-            if self.session==sid and not result.get('ok'):self.stop();self.message.setText('Сессия завершена. Откройте фильм снова.')
+            # 0.4.9: a lapsed lease (e.g. after a network gap) is renewed at the same second, never a closed film.
+            if self.session==sid and not result.get('ok'):self._playback_ended(None,None,forced='lease')
         def fail(e):
             self.pending_beat=False
-            if self.session==sid:self.stop();self.show_error(e)
+            if self.session!=sid:return
+            # 0.4.9: one lost heartbeat (network, 5xx, 429) never closes the film: the next beat retries, and a
+            # lease that lapsed meanwhile is renewed by the answer above or by the stream reconnect.
+            if recovery_retryable(e):log.warning('Playback heartbeat failed (%s); the film keeps playing',type(e).__name__);return
+            self.stop();self.show_error(e)
         self.work(lambda:self.api.heartbeat(sid),done,fail)
     def check_process(self):
         if self._cinema_relaunch and (self.torrent_playing or self.session) and not self.engine.alive():
             self._cinema_relaunch=False;self._relaunch_externally();return
-        if self.torrent_playing and not self.session and not self.engine.alive():
-            code=self.engine.exit_code();choice,attempt,started=self.torrent_choice,self.torrent_attempt,self.torrent_started;meta=self.direct_meta;episode=self.episode_choice;self.stop()
-            # Cold streams may drop mpv's first connection; reuse the same scoped URL at most twice.
-            if code not in (None,0,4) and attempt<2 and time.monotonic()-started<120:
-                if meta:self.play_stream(meta,attempt+1)
-                elif episode:self.play_episode(episode,attempt=attempt+1)
-                elif choice:self.play_torrent(choice,force=True,attempt=attempt+1)
-                else:self.message.setText('Не удалось воспроизвести видео. Проверьте соединение и повторите позднее.')
-                return
-            if meta and code not in (None,0):self.surface()
-            self.message.setText('Воспроизведение завершено.' if code in (None,0) else 'Не удалось воспроизвести видео. Проверьте соединение и повторите позднее.');return
-        if self.session and not self.engine.alive():
-            code=self.engine.exit_code();movie=self.playing_movie
-            self.stop()
-            if code in (None,0):self.message.setText('Воспроизведение завершено.');return
-            self.message.setText('Проверяем доступность фильма…')
-            generation=self.play_generation
-            def done(result):
-                if generation!=self.play_generation:return
-                self.message.setText('Фильм больше недоступен на сайте. Попробуйте позднее — возможно, он появится снова.' if result.get('state')=='unavailable' else 'Не удалось воспроизвести видео. Проверьте соединение и повторите позднее.')
-            def fail(error):
-                if generation==self.play_generation:self.show_error(error)
-            self.work(lambda:self.api.request('POST','/playback/diagnose',{'movie_id':movie}),done,fail)
+        if not (self.torrent_playing or self.session):return
+        # 0.4.9: no «120 s since start» window and no trust in a plain end-of-file: mpv reports a dropped media
+        # connection as EOF, so the last known position decides between the end of the film and a reconnect.
+        if self.engine.alive():self._watch_playback();return
+        self._playback_ended(self.engine.exit_code(),engine_end_reason(self.engine))
     def show_error(self,error):
         if isinstance(error,ApiError):
             self.message.setText(str(error))
@@ -773,10 +887,11 @@ class Window(QMainWindow):
                 self.work(self.api.access,self.signed_in)
         def fail(e):self.pending_poll=False;self.pair_timer.stop();self.show_error(e)
         self.work((lambda:self.api.pair_exchange(code)) if hasattr(self.api,'pair_exchange') else (lambda:self.api.request('POST','/desktop/pairing/exchange',{'device_code':code})),done,fail)
-    def play_torrent(self,choice,force=False,attempt=0,recover_cinema=True,force_commercial=False):
+    def play_torrent(self,choice,force=False,attempt=0,recover_cinema=True,force_commercial=False,resume=None):
         """Torrent title from the «Торренты» page or a website launch: ticket → mpv (--alang)."""
         if self.busy and not force:return
         self.stop(release=False,keep_splash=True);self.busy=True;self.play_button.setEnabled(False)
+        self._begin_launch(attempt,resume)
         title=str(choice.get('title') or 'KINOSOTA');self.message.setText('Переподключаемся…' if attempt else 'Открываем фильм…')
         if not attempt and recover_cinema:self._ensure_cinema()  # A reconnect keeps the window it has.
         self._target_intro(choice)
@@ -785,7 +900,7 @@ class Window(QMainWindow):
         self.torrent_starting=True;self.start_timer.start()
         epoch=self.epoch;generation=self.play_generation
         def cancelled():return self.closed or epoch!=self.epoch or generation!=self.play_generation
-        film_args=[*audio_args(choice.get('audio_lang'),choice.get('audio_track')),*media_title_args(title)]
+        film_args=[*audio_args(choice.get('audio_lang'),choice.get('audio_track')),*media_title_args(title),*resume_args(self.resume_point if attempt else None)]
         def resolve():
             self.release_pending()
             if cancelled():raise RuntimeError('Cancelled')
@@ -811,9 +926,11 @@ class Window(QMainWindow):
             self.message.setText('Воспроизводится: '+title+episode)
             self._await_splash_first_frame(generation)
         def fail(error):
-            if generation==self.play_generation:self.busy=False;self.torrent_starting=False;self.start_timer.stop();self.play_button.setEnabled(bool(self.results.currentItem()));self.splash.hide_now();self.show_error(error)
+            if generation!=self.play_generation:return
+            if attempt and self._recovery_failed(error,('torrent',dict(choice)),self.resume_point):return
+            self.busy=False;self.torrent_starting=False;self.start_timer.stop();self.play_button.setEnabled(bool(self.results.currentItem()));self.splash.hide_now();self.show_error(error)
         self.work(start,done,fail)
-    def play_episode(self,choice,attempt=0,recover_cinema=True,force_commercial=False):
+    def play_episode(self,choice,attempt=0,recover_cinema=True,force_commercial=False,resume=None):
         """0.2.3: KINOSOTA Telegram series episode → /series_playback/start → mpv, with the intro and
         Pre-roll prestart of a KINOSOTA film. The series flow has no lease; a dropped first connection is
         retried with a fresh URL like a torrent stream (check_process)."""
@@ -821,6 +938,7 @@ class Window(QMainWindow):
         if not episode.get('id'):return
         if self.busy and not attempt:return
         self.stop(release=False,keep_splash=True);self.busy=True;self.play_button.setEnabled(False);self.series.set_busy(True)
+        self._begin_launch(attempt,resume)
         name=movie_title(series,self.title_language) if series else 'KINOSOTA'
         season=choice.get('season');number=episode.get('episode_number')
         mark=f" · S{season:02d}E{number:02d}" if type(season) is int and type(number) is int else ''
@@ -834,7 +952,7 @@ class Window(QMainWindow):
         self.torrent_starting=True;self.start_timer.start()
         epoch=self.epoch;generation=self.play_generation
         def cancelled():return self.closed or epoch!=self.epoch or generation!=self.play_generation
-        film_args=media_title_args(f'{title} — {label}' if label else title)
+        film_args=[*media_title_args(f'{title} — {label}' if label else title),*resume_args(self.resume_point if attempt else None)]
         def resolve():
             if cancelled():raise RuntimeError('Cancelled')
             data=self.api.start_series_playback(episode['id'])
@@ -855,17 +973,19 @@ class Window(QMainWindow):
             self._await_splash_first_frame(generation)
         def fail(error):
             if generation==self.play_generation:
+                if attempt and self._recovery_failed(error,('episode',dict(choice)),self.resume_point):return
                 self.busy=False;self.torrent_starting=False;self.start_timer.stop();self.play_button.setEnabled(bool(self.results.currentItem()));self.series.set_busy(False)
                 self.splash.hide_now();self.show_error(error)
         self.work(start,done,fail)
     def slow_start(self):
         if self.torrent_starting:self.message.setText('Подготавливаем поток… Первый запуск может занять до минуты.')
-    def play_stream(self,meta,attempt=0,recover_cinema=True,force_commercial=False):
+    def play_stream(self,meta,attempt=0,recover_cinema=True,force_commercial=False,resume=None):
         """Start the ticket returned by /desktop-launch/{id}/open without signing in or requesting another ticket."""
         url=stream_of(meta)
         if not url:
             self.launch_opened(meta);return
         self.stop(release=False,keep_splash=True);self.busy=True;self.play_button.setEnabled(False)
+        self._begin_launch(attempt,resume)
         title=str(meta.get('title') or 'KINOSOTA')
         self.message.setText('Переподключаемся…' if attempt else 'Открываем фильм…')
         if not attempt and recover_cinema:self._ensure_cinema()
@@ -875,7 +995,7 @@ class Window(QMainWindow):
         self.torrent_starting=True;self.start_timer.start()
         epoch=self.epoch;generation=self.play_generation
         def cancelled():return self.closed or epoch!=self.epoch or generation!=self.play_generation
-        film_args=launch_args(meta)
+        film_args=[*launch_args(meta),*resume_args(self.resume_point if attempt else None)]
         def resolve():
             if hasattr(self.api,'warm_stream') and not self._warm_in_surface(attempt):self.api.warm_stream(url,cancelled)
             if cancelled():raise RuntimeError('Cancelled')
@@ -895,6 +1015,7 @@ class Window(QMainWindow):
             self._await_splash_first_frame(generation)
         def fail(error):
             if generation==self.play_generation:
+                if attempt and self._recovery_failed(error,('stream',dict(meta)),self.resume_point):return
                 self.busy=False;self.torrent_starting=False;self.start_timer.stop();self.play_button.setEnabled(bool(self.results.currentItem()))
                 self.splash.hide_now()
                 self.direct_meta=None;self.surface();self.message.setText(DirectPlayer._explain(error))

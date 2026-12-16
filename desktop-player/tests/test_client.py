@@ -213,8 +213,12 @@ def test_the_external_mpv_window_binds_the_wheel_to_volume_and_never_seeks(tmp_p
         assert len(conf) == 1 and Path(conf[0]).parent == Path(mpv.directory.name)
         bindings = dict(line.split(' ', 1) for line in Path(conf[0]).read_text(encoding='utf-8').splitlines())
         step = engine.WHEEL_VOLUME_STEP
+        quit_code = f'quit {engine.VIEWER_QUIT_EXIT_CODE}'
         assert bindings == {'WHEEL_UP': f'add volume {step}', 'WHEEL_DOWN': f'add volume -{step}',
-                            'WHEEL_LEFT': 'ignore', 'WHEEL_RIGHT': 'ignore'}
+                            'WHEEL_LEFT': 'ignore', 'WHEEL_RIGHT': 'ignore',
+                            # 0.4.9: the viewer's quit is told apart from an end-of-file of a dropped stream.
+                            'q': quit_code, 'Q': quit_code, 'CLOSE_WIN': quit_code, 'STOP': quit_code,
+                            'POWER': quit_code}
         assert not any('seek' in command for command in bindings.values())
     finally:
         mpv.directory.cleanup()
