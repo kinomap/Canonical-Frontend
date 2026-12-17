@@ -9,6 +9,7 @@ import { onBeforeUnmount, reactive, ref } from 'vue'
 import { apiClient } from '@/api/client'
 import type { DesktopLaunch } from '@/api/torrents'
 import { LAUNCH_PHASE_TEXT, driveLaunch, openDeepLink, reusableLaunch } from '@/lib/desktopLaunch'
+import { isMobileBrowser } from '@/lib/browserCodecs'
 import { hideCinemaPrestart, isCinemaPrestartCompact, showCinemaPrestart } from '@/composables/useCinemaPrestart'
 
 export const HANDOFF_OPENED = 'Фильм открыт в KINOSOTA Player'
@@ -36,6 +37,8 @@ export function useDesktopHandoff(create: (signal?: AbortSignal) => Promise<Desk
   }
 
   async function launch(reuse = false): Promise<boolean> {
+    // A phone has no desktop player: never `kinosota://`, never the install/«silent» modal.
+    if (isMobileBrowser()) return false
     if (busy.value) return false
     controller?.abort()
     const ctl = new AbortController()

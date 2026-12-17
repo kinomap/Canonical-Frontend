@@ -41,7 +41,7 @@ import AdPlaybackContainer from './AdPlaybackContainer.vue'
 import TorrentPlaybackSubscription from './TorrentPlaybackSubscription.vue'
 import PlaybackCompatibility from './PlaybackCompatibility.vue'
 import { torrentPlaybackApi, type StreamChoice, type TorrentPlaybackStatus } from '@/api/torrents'
-import { codecList, containerRisk, missingPicture, soundWatcher, unsupportedCodecs, type CodecRisk, type CompatibilityIssue } from '@/lib/browserCodecs'
+import { codecList, containerRisk, isMobileBrowser, missingPicture, soundWatcher, unsupportedCodecs, type CodecRisk, type CompatibilityIssue } from '@/lib/browserCodecs'
 import { StreamRecovery, isFinalRecoveryError, recoverableMediaError, resumeTarget, type RecoveryAttempt, type RecoveryResult } from '@/lib/streamRecovery'
 import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, fadeInFilm, firstFrameWatcher, holdWarm, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, prefersReducedMotion, type IntroGate } from '@/lib/cinemaIntro'
 const props = withDefaults(defineProps<{
@@ -54,6 +54,11 @@ const props = withDefaults(defineProps<{
   /** Selected source is prepared (wins over torrentStatus when given). */
   ready?: boolean
   choice?: StreamChoice
+  /**
+   * Mobile `?a=N`: 1-based audio track the node leads the stream with (BrowserPlan.audioOrdinal).
+   * null/1 leave the ticket URL untouched, so PC and Smart TV streams never change.
+   */
+  audioOrdinal?: number | null
   /** Release name of the selected source: the codecs it names are checked against this browser. */
   sourceTitle?: string
   /**
@@ -78,6 +83,34 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{retry: []; desktop: []; silent: [kind: 'audio']}>()
 
 const streamUrl = ref<string | null>(null)
+/** Phone/tablet: no «KINOSOTA Player» prompts (there is no desktop player on a phone). */
+const mobile = isMobileBrowser()
+/** The ticket URL with `a=N` for a non-first voice (mobile only, see props.audioOrdinal). */
+function withAudio(url: string, ordinal: number | null | undefined = props.audioOrdinal): string {
+  let parsed: URL
+  try { parsed = new URL(url, window.location.href) } catch { return url }
+  const had = parsed.searchParams.get('a')
+  const want = ordinal && ordinal > 1 ? String(ordinal) : null
+  if (had === want) return url
+  if (want) parsed.searchParams.set('a', want)
+  else parsed.searchParams.delete('a')
+  return parsed.toString()
+}
+watch(() => props.audioOrdinal ?? null, (ordinal) => {
+  // Mobile only (PC/TV always pass null): a new voice reloads the same ticket at the same second.
+  const el = video.value
+  const current = streamUrl.value
+  if (!el || !current) return
+  const next = withAudio(current, ordinal)
+  if (next === current) return
+  const at = el.currentTime
+  const resume = () => {
+    if (at > 0) { try { el.currentTime = at } catch { /* not seekable yet */ } }
+    void el.play().catch(() => {})
+  }
+  el.addEventListener('loadedmetadata', resume, { once: true })
+  streamUrl.value = next
+})
 /** Background read-ahead of the held film (holdFilm), aborted on play / reset / unmount. */
 let holdAbort: AbortController | null = null
 const streamError = ref('')
@@ -157,6 +190,27 @@ const frames = firstFrameWatcher()
 const filmMuted = ref(true)
 /** The browser paused the film for turning audible on its own: it plays on muted, one tap brings the sound. */
 const soundLocked = ref(false)
+/**
+ * Phones (TZ §2 п.1): the player box with the film <video> and the ad <video> appears at the Play tap,
+ * before any network answer, so both elements can be unlocked inside that tap (unlockMedia).
+ */
+const starting = ref(false)
+/**
+ * Called from the Play tap on phones, before startPlayback awaits anything: right after Vue mounts the
+ * player box (same task, the tap's microtask checkpoint) `load()` under the user gesture lifts the
+ * «gesture required» restriction of the film and the ad elements (WebKit, Android WebView), so the
+ * pre-roll and the dissolve into the film later start with sound from a timer.
+ */
+/** A fresh ad plan per start (the keyed container is created anew). */
+function resetAds() {
+  adsSettled.value = false
+  adsRequested.value = false
+  adKey.value++
+}
+function unlockMedia() {
+  try { video.value?.load() } catch { /* jsdom */ }
+  adsRef.value?.unlock?.()
+}
 /** WebKit pauses an autoplayed video that turns audible without a user gesture within a moment. */
 const SOUND_GUARD_MS = 250
 let soundGuard: ReturnType<typeof setTimeout> | undefined
@@ -170,6 +224,9 @@ async function startPlayback(force = false) {
   issue.value = null
   streamError.value = ''
   streamLoading.value = true
+  // Phones: the box (film + ad elements) mounts at the tap with a fresh ad plan and is unlocked in it;
+  // desktop keeps its order (fresh plan once launching, below).
+  if (mobile) { resetAds(); starting.value = true; void nextTick(unlockMedia) }
   // A known «on» starts the intro at once (the Play click keeps its user gesture); only a cached «off» waits
   // for the fresh admin answer, so a stale tab still sees a newly enabled intro and never reads it half loaded.
   const configured = loadIntroConfig().catch(() => {})
@@ -178,6 +235,7 @@ async function startPlayback(force = false) {
     await configured
     if (id !== launchId) return
   }
+  starting.value = false
   introOn = introEnabledFor(introConfig.value, 'browser_torrents')
   refusedReady = false
   launching.value = true
@@ -196,9 +254,7 @@ async function startPlayback(force = false) {
   clearTimeout(soundGuard)
   clearTimeout(adWait)
   clearTimeout(adReveal)
-  adsSettled.value = false
-  adsRequested.value = false
-  adKey.value++
+  if (!mobile) resetAds()
   // The mark decides: the gate latches "film ready or not" exactly at MIN_INTRO_MS.
   if (introOn) introHold = setTimeout(() => { introHold = undefined; handoff() }, MIN_INTRO_MS)
   // The admin switched the intro off meanwhile (fresh answer after a cached «on»): it gives way as if it were off.
@@ -221,10 +277,11 @@ async function startPlayback(force = false) {
     ignoreSilent = false
     resetRecovery()
     playingSourceId = ticket.source_id ?? null
-    streamUrl.value = ticket.stream_url
+    streamUrl.value = withAudio(ticket.stream_url)
   } catch (e) {
     if (id !== launchId) return
     launching.value = false
+    starting.value = false
     if (e instanceof ApiError && e.status === 403) {
       // Torrents for PRO subscribers only: straight to the PRO checkout.
       streamError.value = 'Просмотр торрентов доступен по подписке PRO.'
@@ -261,6 +318,7 @@ function stopPlayback() {
   streamError.value = ''
   streamLoading.value = false
   launching.value = false
+  starting.value = false
 }
 
 function reset() {
@@ -319,7 +377,7 @@ async function runRecovery(attempt: RecoveryAttempt): Promise<RecoveryResult> {
       const choice = { ...(props.choice ?? {}), ...(playingSourceId ? { source_id: playingSourceId } : {}) }
       const ticket = await torrentPlaybackApi.playbackTicket(props.kind, props.tmdbId, choice)
       if (id !== launchId) return true
-      streamUrl.value = ticket.stream_url
+      streamUrl.value = withAudio(ticket.stream_url)
     } catch (error) {
       if (id !== launchId) return true
       logRecovery('stream refresh failed', { attempt: attempt.attempt, status: (error as { status?: number } | null)?.status ?? 0 })
@@ -668,13 +726,14 @@ defineExpose({ startPlayback, playInBrowser })
     <div v-else-if="accessError" class="torrent-player-state" role="alert"><h2>Не удалось проверить доступ к просмотру</h2><p>Каталог и описание доступны. Повторите проверку перед воспроизведением.</p><button type="button" @click="$emit('retry')">Повторить проверку</button></div>
     <div v-else-if="access===null" class="torrent-player-state is-compact" role="status"><p>Проверяем доступ к просмотру…</p></div>
     <template v-else>
-      <div v-if="streamUrl || launching" class="torrent-video-wrap" :class="{ 'has-notice': issue }" :aria-busy="launching" data-testid="torrent-video-wrap">
+      <div v-if="streamUrl || launching || starting" class="torrent-video-wrap" :class="{ 'has-notice': issue }" :aria-busy="launching || starting" data-testid="torrent-video-wrap">
+        <!-- Phones: the element exists source-less from the tap on (unlockMedia); desktop only with a stream. -->
         <video
-          v-if="streamUrl"
+          v-if="streamUrl || (mobile && (starting || launching))"
           ref="video"
           :muted="filmMuted"
-          :src="streamUrl"
-          controls
+          :src="streamUrl || undefined"
+          :controls="Boolean(streamUrl)"
           autoplay
           playsinline
           preload="auto"
@@ -695,8 +754,8 @@ defineExpose({ startPlayback, playInBrowser })
         </div>
         <button v-if="soundLocked && !issue && !launching" type="button" class="sound-btn" @click="enableSound">Включить звук</button>
         <p v-if="reconnecting && !issue" class="reconnect-notice" role="status" data-testid="torrent-reconnecting">Связь прервалась — восстанавливаем воспроизведение…</p>
-        <AdPlaybackContainer v-if="tmdbId" :key="adKey" ref="adsRef" :main="video" :source="streamUrl || ''" :requested="adsRequested || (!launching && !!streamUrl)" :covered="launching && !introGone" host-starts surface="torrent_browser" :torrent-kind="kind" :tmdb-id="tmdbId" :season="adSeason" :episode="adEpisode" @settled="onAdsSettled" />
-        <button v-if="!issue" type="button" class="stop-btn" @click="stopPlayback">✕ Закрыть плеер</button>
+        <AdPlaybackContainer v-if="tmdbId" :key="adKey" ref="adsRef" :main="video" :source="streamUrl || ''" :requested="adsRequested || (!launching && !starting && !!streamUrl)" :covered="launching && !introGone" host-starts surface="torrent_browser" :torrent-kind="kind" :tmdb-id="tmdbId" :season="adSeason" :episode="adEpisode" @settled="onAdsSettled" />
+        <button v-if="!issue" type="button" class="stop-btn" aria-label="Закрыть плеер" @click="stopPlayback">✕<span class="stop-label"> Закрыть плеер</span></button>
         <PlaybackCompatibility v-else overlay can-browse :issue="issue.kind" :busy="launchBusy" :status="launchMessage" :error="launchError" @desktop="emit('desktop')" @browser="browseAnyway" @close="closeNotice" />
       </div>
       <PlaybackCompatibility v-else-if="issue || warnBefore" :poster="poster" :codecs="issue ? '' : riskText" :voice="issue ? '' : noticeVoice?.wanted" :playing="issue ? '' : noticeVoice?.playing" :issue="issue ? issue.kind : null" can-browse :busy="launchBusy" :status="launchMessage" :error="launchError" @desktop="emit('desktop')" @browser="browseAnyway" @close="closeNotice" />
@@ -709,13 +768,13 @@ defineExpose({ startPlayback, playInBrowser })
             {{ streamLoading ? 'Подготовка…' : '▶ Смотреть в браузере' }}
           </button>
           <p v-if="browserNote" class="player-note" data-testid="browser-note">{{ browserNote }}</p>
-          <p class="player-note">Максимальное качество и все аудиодорожки — в приложении KINOSOTA Player.</p>
+          <p v-if="!mobile" class="player-note">Максимальное качество и все аудиодорожки — в приложении KINOSOTA Player.</p>
         </div>
       </div>
       <div v-if="voiceNotice && !issue" class="voice-banner" role="status" data-testid="voice-banner">
-        <p v-if="voiceNotice.browser" class="voice-banner-text">В браузере звучит: <b>«{{ voiceNotice.playing }}»</b><span class="voice-banner-globe" title="Звучит в браузере" data-testid="voice-banner-globe"><Globe :size="14" aria-hidden="true" /></span>. Чтобы слушать выбранную озвучку <b>«{{ voiceNotice.wanted }}»</b>, откройте в KINOSOTA Player</p>
-        <p v-else class="voice-banner-text" data-testid="voice-banner-silent">В браузере звучит только дорожка <b>«{{ voiceNotice.playing }}»</b>, и звук этой раздачи браузер не гарантирует. Чтобы слушать выбранную озвучку <b>«{{ voiceNotice.wanted }}»</b>, откройте в KINOSOTA Player</p>
-        <button type="button" class="voice-banner-desktop" data-testid="voice-banner-desktop" :disabled="launchBusy" @click="emit('desktop')">Продолжить в KINOSOTA Player</button>
+        <p v-if="voiceNotice.browser" class="voice-banner-text">В браузере звучит: <b>«{{ voiceNotice.playing }}»</b><span class="voice-banner-globe" title="Звучит в браузере" data-testid="voice-banner-globe"><Globe :size="14" aria-hidden="true" /></span>. <template v-if="mobile">Выбранная озвучка <b>«{{ voiceNotice.wanted }}»</b> в браузере телефона недоступна — выберите другую раздачу.</template><template v-else>Чтобы слушать выбранную озвучку <b>«{{ voiceNotice.wanted }}»</b>, откройте в KINOSOTA Player</template></p>
+        <p v-else class="voice-banner-text" data-testid="voice-banner-silent">В браузере звучит только дорожка <b>«{{ voiceNotice.playing }}»</b>, и звук этой раздачи браузер не гарантирует. <template v-if="mobile">Выбранная озвучка <b>«{{ voiceNotice.wanted }}»</b> в браузере телефона недоступна — выберите другую раздачу.</template><template v-else>Чтобы слушать выбранную озвучку <b>«{{ voiceNotice.wanted }}»</b>, откройте в KINOSOTA Player</template></p>
+        <button v-if="!mobile" type="button" class="voice-banner-desktop" data-testid="voice-banner-desktop" :disabled="launchBusy" @click="emit('desktop')">Продолжить в KINOSOTA Player</button>
       </div>
     </template>
   </section>
@@ -744,6 +803,11 @@ defineExpose({ startPlayback, playInBrowser })
 .stop-btn{z-index:32;position:absolute;top:12px;right:12px;background:rgba(0,0,0,.7);color:#fff;border:1px solid rgba(255,255,255,.3);border-radius:8px;padding:6px 12px;min-height:36px;cursor:pointer;font-size:13px}
 .sound-btn{z-index:3;position:absolute;top:12px;left:12px;background:rgba(0,0,0,.7);color:#fff;border:1px solid rgba(255,255,255,.3);border-radius:8px;padding:6px 12px;min-height:36px;cursor:pointer;font-size:13px}
 .stop-btn:focus-visible,.sound-btn:focus-visible{outline:2px solid #fff;outline-offset:2px}
+/* The ad's «Включить звук» (top-right of the ad layer) sits under ✕, never beneath it. */
+.torrent-video-wrap :deep(.ad-sound){top:56px;right:12px}
+/* Phones (<= 480px, a ~160 px tall frame): one top row — ad label, compact «🔊 звук», ✕ alone (its label stays
+   for screen readers via aria-label) — so nothing reaches the ad actions at the bottom. */
+@media (max-width:480px){.stop-btn{min-width:36px;padding:6px 10px}.stop-btn .stop-label{display:none}.torrent-video-wrap :deep(.ad-sound){top:12px;right:56px}}
 .voice-banner{display:flex;align-items:center;justify-content:space-between;gap:12px 16px;flex-wrap:wrap;padding:12px 16px;border-top:1px solid #313131;background:#10141c;color:#e8ecf4}
 .voice-banner-text{margin:0;flex:1 1 320px;font-size:14px;line-height:20px}
 .voice-banner-globe{display:inline-grid;place-items:center;vertical-align:-4px;width:26px;height:20px;margin-left:6px;box-sizing:border-box;border-radius:6px;background:rgba(127,216,168,.1);border:1px solid rgba(127,216,168,.32);color:#8fdcb4}
@@ -752,7 +816,9 @@ defineExpose({ startPlayback, playInBrowser })
 .voice-banner-desktop:focus-visible{outline:2px solid #fff;outline-offset:3px}
 .status-hint{font-size:14px;color:#9ce8d7;margin:0 0 8px}
 .stream-error{color:#ff6b6b;font-size:14px;margin:0 0 8px}
-@media(max-width:600px){.torrent-player-state{aspect-ratio:auto;min-height:400px;padding:24px 16px}}
+@media(max-width:600px){.torrent-player-state{aspect-ratio:auto;min-height:56.25vw;padding:20px 14px}}
+/* Phones/tablets in portrait: a true 16:9 frame (the 360 px floor letterboxed the film on a 390 px screen). */
+@media(max-width:767px){.torrent-video-wrap{min-height:0}}
 .torrent-player-state.is-compact{aspect-ratio:auto;min-height:96px;padding:24px}
 .torrent-player-ready{position:relative;overflow:hidden;isolation:isolate}
 .player-backdrop{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:-2;opacity:.45}

@@ -167,7 +167,7 @@ describe('KINOSOTA web intro', () => {
     await vi.waitFor(() => expect(pause).toHaveBeenCalled()) // The fade-out settles before the next test.
   })
 
-  it('shows a visible «Включить звук» button when the intro had to start muted, and removes it once the sound is on', async () => {
+  it('has no «Включить звук» button on the intro (TZ §2.2): a muted start is lifted by any tap, silently', async () => {
     const play = vi.fn().mockRejectedValueOnce(new Error('NotAllowedError')).mockResolvedValue(undefined)
     Object.defineProperty(HTMLMediaElement.prototype, 'play', { configurable: true, value: play })
     const pause = vi.fn()
@@ -175,12 +175,12 @@ describe('KINOSOTA web intro', () => {
     const wrapper = mount(CinemaIntro, { props: { active: true, fadeMs: 1 } })
     await vi.waitFor(() => expect(wrapper.emitted('started')?.[0]).toEqual(['muted']))
     const clip = wrapper.get('video').element as HTMLVideoElement
-    const button = wrapper.get('[data-testid="cinema-intro-sound"]')
-    expect(button.text()).toMatch(/Включить звук|Turn sound on/)
-    expect(clip.muted).toBe(true)
-    await button.trigger('click')
-    expect(clip.muted).toBe(false)
     expect(wrapper.find('[data-testid="cinema-intro-sound"]').exists()).toBe(false)
+    expect(wrapper.find('button').exists()).toBe(false)
+    expect(wrapper.text()).not.toMatch(/Включить звук|Turn sound on/)
+    expect(clip.muted).toBe(true)
+    window.dispatchEvent(new Event('pointerdown'))
+    await vi.waitFor(() => expect(clip.muted).toBe(false))
     wrapper.unmount()
     await vi.waitFor(() => expect(pause).toHaveBeenCalled())
   })

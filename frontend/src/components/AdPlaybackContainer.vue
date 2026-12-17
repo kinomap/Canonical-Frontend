@@ -2,6 +2,7 @@
 import { ref, computed, watch, onBeforeUnmount, nextTick } from 'vue'
 import { adRequest } from '@/api/client'
 import { pendingCues, resolvedCues, type Cue } from '@/utils/adTimeline'
+import { isMobileBrowser } from '@/lib/browserCodecs'
 /**
  * surface: where this playback happens (Ad Studio «Среды показа»); the plan holds only ads enabled there.
  * Smart TV players pass tv_telegram / tv_torrent. Creatives always come straight from a Media Node.
@@ -71,6 +72,8 @@ function markWarm(g:number){
 function warmed(){clearTimeout(warmTimer);if(!warmingPre)return;warmingPre=null;if(preroll.value==='pending'&&ad.value)preroll.value='ready'}
 function onCanPlay(){if(warmingPre&&ad.value&&!active.value)warmed()}
 function onMediaError(){
+ // Phones keep a source-less element between ads: its reset is never an ad failure.
+ if(!ad.value)return
  // A creative that fails while warming up is dropped: no pre-roll, and it is never tried over the film later.
  if(warmingPre&&!active.value){played.add(warmingPre);warmingPre=null;clearTimeout(warmTimer);if(preroll.value==='pending')preroll.value='none';return}
  complete('error')
@@ -157,15 +160,24 @@ watch(()=>[planPath.value,props.hostStarts?null:props.main],()=>{if(props.main||
 watch(()=>props.source,()=>{if(props.source&&requested.value&&!busy.value&&!props.hostStarts)props.main?.play()?.catch(()=>{})},{flush:'post'})
 watch(requested,value=>{if(!value){media.value?.pause();props.main?.pause();return}if(active.value){start();return}if(preStarted&&props.source){if(!props.hostStarts)props.main?.play()?.catch(()=>{});return}void initialReady.then(()=>startInitial(generation))},{flush:'post'})
 onBeforeUnmount(()=>{disposed=true;generation++;clearTimer();clearTimeout(warmTimer);finish?.();media.value?.pause()})
-defineExpose({busy,active,playing,blocked,adMuted,preroll,tick,end})
+/**
+ * Phones: the ad <video> exists from the mount on (source-less until /ads/prepare answers), so the
+ * viewer's Play tap can unlock it: `load()` under a user gesture lifts the element's «gesture
+ * required» restriction (WebKit, Android WebView) and the pre-roll later starts with sound from a
+ * timer. Source-less, `load()` only resets the element: no request, no `error` event, no picture.
+ * Desktop keeps the element mounted only with an ad (unchanged DOM) and never calls this.
+ */
+const mobile=isMobileBrowser()
+function unlock(){const el=media.value;if(!el)return;try{el.load()}catch{/* jsdom */}}
+defineExpose({busy,active,playing,blocked,adMuted,preroll,tick,end,unlock})
 </script>
 <template>
  <div class="ad-playback-container" :class="{visible:busy}" :aria-hidden="!busy" @click.stop>
-  <video v-if="ad" ref="media" :src="ad.media_url" preload="auto" playsinline :muted="adMuted" :volume="1" :class="{preload:!active}" data-testid="ad-media" @canplay="onCanPlay" @canplaythrough="onCanPlay" @playing="onPlaying" @timeupdate="progress" @waiting="arm" @error="onMediaError" @ended="complete('completion')"></video>
+  <video v-if="ad || mobile" ref="media" :src="ad?.media_url || undefined" preload="auto" playsinline :muted="adMuted" :volume="1" :class="{preload:!active}" data-testid="ad-media" @canplay="onCanPlay" @canplaythrough="onCanPlay" @playing="onPlaying" @timeupdate="progress" @waiting="arm" @error="onMediaError" @ended="complete('completion')"></video>
   <div v-if="loading && !covered" class="ad-loading">Загрузка рекламы…</div>
-  <div v-if="active" class="ad-label" role="status">Реклама · осталось {{remaining}} сек</div>
+  <div v-if="active" class="ad-label" role="status">Реклама · <span class="ad-wide">осталось </span>{{remaining}} сек</div>
   <button v-if="blocked" class="ad-play" @click="play">Продолжить просмотр рекламы</button>
-  <button v-if="active && adMuted && !blocked" class="ad-sound" data-testid="ad-sound" @click="unmute">Включить звук</button>
+  <button v-if="active && adMuted && !blocked" class="ad-sound" data-testid="ad-sound" aria-label="Включить звук" @click="unmute"><span class="ad-wide">Включить </span>звук</button>
   <div v-if="active" class="ad-actions">
    <a v-if="ad?.cta_url && ad?.cta_text" :href="ad.cta_url" target="_blank" rel="noopener noreferrer" @click="event('click')">{{ad.cta_text}}</a>
    <button v-if="ad?.skip_after!=null" :disabled="!canSkip" @click="complete('skip')">{{canSkip?'Пропустить':`Пропустить через ${Math.ceil((ad?.skip_after||0)-elapsed)} сек`}}</button>
@@ -179,4 +191,6 @@ defineExpose({busy,active,playing,blocked,adMuted,preroll,tick,end})
 .ad-playback-container video.preload{visibility:visible;opacity:.001;pointer-events:none}
 .ad-sound{position:absolute;top:20px;right:20px;border:1px solid var(--ui-control);border-radius:var(--ui-radius);background:var(--ui-raised);color:white;padding:8px 12px;font:14px var(--ui-font);cursor:pointer}
 .ad-label{position:absolute;top:20px;left:20px;border-radius:var(--ui-radius);padding:8px 12px;background:#111c;color:white;font:14px var(--ui-font)}.ad-actions{position:absolute;bottom:24px;right:20px;left:20px;display:flex;justify-content:flex-end;gap:12px;flex-wrap:wrap}.ad-actions a,.ad-actions button,.ad-play{border:1px solid var(--ui-control);border-radius:var(--ui-radius);background:var(--ui-raised);color:white;padding:10px 14px;text-decoration:none;font:14px var(--ui-font);cursor:pointer}.ad-actions button:disabled{opacity:.6;cursor:default}.ad-loading,.ad-play{position:absolute;top:45%;left:50%;transform:translate(-50%,-50%);color:var(--ui-text)}
+/* Phones (<= 480px): the label (left) and «Включить звук» (right) share the top row without overlapping. */
+@media (max-width:480px){.ad-wide{display:none}.ad-sound:before{content:'🔊 '}.ad-label{top:12px;left:12px;max-width:calc(100% - 140px);padding:6px 8px;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-sizing:border-box}.ad-sound{top:12px;right:12px;padding:6px 10px;font-size:12px}.ad-actions{bottom:12px;left:12px;right:12px;gap:6px}.ad-actions a,.ad-actions button{flex:0 0 auto;white-space:nowrap;padding:6px 10px;font-size:12px;line-height:1.25}}
 </style>

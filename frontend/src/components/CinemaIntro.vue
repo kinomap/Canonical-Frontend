@@ -95,16 +95,6 @@ onMounted(() => {
   if (props.active) void begin()
 })
 onBeforeUnmount(() => { disarmUnmute?.(); void end() })
-/** The visible «Включить звук» control: the tap is a user gesture, the sound comes in at once. */
-function enableSound() {
-  const media = video.value
-  disarmUnmute?.()
-  soundBlocked.value = false
-  if (!media || ending) return
-  media.muted = false
-  try { media.volume = 1 } catch { /* read-only volume (iOS) */ }
-  if (media.paused) { try { void (media.play() as Promise<void> | undefined)?.catch?.(() => {}) } catch { /* jsdom */ } }
-}
 defineExpose({ end, enabled, holding, soundBlocked })
 </script>
 
@@ -128,7 +118,6 @@ defineExpose({ end, enabled, holding, soundBlocked })
     >
       <source v-for="source in sources" :key="source.src" :src="source.src" :type="source.type" />
     </video>
-    <button v-if="soundBlocked" type="button" class="cinema-intro__sound" data-testid="cinema-intro-sound" @click.stop="enableSound" @pointerdown.stop @touchstart.stop>{{ tr('Включить звук', 'Turn sound on') }}</button>
     <img v-if="enabled && !still && holdStill" :src="holdStill" alt="" class="cinema-intro__media cinema-intro__hold" data-testid="cinema-intro-hold" />
   </div>
 </template>
@@ -137,7 +126,6 @@ defineExpose({ end, enabled, holding, soundBlocked })
 .cinema-intro{position:absolute;inset:0;z-index:0;overflow:hidden;pointer-events:none;background:#1d2e39 center/cover no-repeat}
 .cinema-intro.is-off{background:#070b0e}
 .cinema-intro__media{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
-.cinema-intro__sound{position:absolute;right:16px;bottom:16px;z-index:2;pointer-events:auto;padding:8px 16px;border:0;border-radius:999px;background:rgba(7,11,14,.72);color:#fff;font:600 14px/1.2 inherit;cursor:pointer}
 .cinema-intro__hold{opacity:0;transition:opacity 600ms ease}
 .cinema-intro.is-holding .cinema-intro__hold{opacity:1}
 .cinema-intro.is-holding .cinema-intro__media{animation:cinema-intro-ambient 24s cubic-bezier(.22,.61,.36,1) forwards;transform-origin:50% 50%}

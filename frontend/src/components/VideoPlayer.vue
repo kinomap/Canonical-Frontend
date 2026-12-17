@@ -4,7 +4,7 @@ import { adRequest } from '@/api/client'
 import {createHistoryWriter} from '@/api/watchHistory'
 import AdPlaybackContainer from './AdPlaybackContainer.vue'
 import CinemaIntro from './CinemaIntro.vue'
-import { missingPicture, soundWatcher } from '@/lib/browserCodecs'
+import { isMobileBrowser, missingPicture, soundWatcher } from '@/lib/browserCodecs'
 import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, pausedFilmReady, prefersReducedMotion, probeFilmBytes, type IntroGate } from '@/lib/cinemaIntro'
 import { StreamRecovery, isFinalRecoveryError, recoverableMediaError, resumeTarget, type RecoveryAttempt, type RecoveryReason, type RecoveryResult } from '@/lib/streamRecovery'
 import { computed, nextTick, ref, onMounted, onBeforeUnmount, watch } from 'vue'
@@ -179,8 +179,14 @@ function introHandoff() {
   // The intro minimum counts only when the film's bytes are ready; otherwise the clip plays to its end.
   if (!introGate?.open(ready, clipEnded)) {
     waitingFilm.value = clipEnded && introRemaining(introStartedAt) <= 0
-    // The source is really unreachable (the probe failed and the element has not got a single byte): no waiting.
-    if (waitingFilm.value && filmProbeFailed && !ready && (film?.readyState ?? 0) === 0) { emit('media-error', 0); finishIntro(true) }
+    // Phones: iOS never buffers a paused <video> (it may stop at HAVE_METADATA), and a refused fetch probe
+    // (CORS, proxy) is no proof the element cannot play the source: once the probe failed and the clip
+    // ended, hand over whatever the readyState and let the element's own error / recovery decide.
+    if (waitingFilm.value && filmProbeFailed && !ready && isMobileBrowser()) { finishIntro(); return }
+    // Desktop: the source is really unreachable (the probe failed and the element has not got a single byte): no waiting.
+    if (waitingFilm.value && filmProbeFailed && !ready && (film?.readyState ?? 0) === 0) {
+      emit('media-error', 0); finishIntro(true)
+    }
     return
   }
   waitingFilm.value = false
@@ -206,6 +212,8 @@ function finishIntro(force: boolean | Event = false) {
   if (!props.targetId && props.requested !== false) resilientPlay(videoRef.value)
   guardFilmStart()
 }
+/** Phones: the browser refused the audible start and the film plays muted (chip «Звук выключен — нажмите»). */
+const soundBlocked = ref(false)
 /** play() of the film: an audible start refused by a strict autoplay policy falls back to muted, never to a dead pause. */
 function resilientPlay(v: HTMLVideoElement | null | undefined) {
   if (!v) return
@@ -214,8 +222,18 @@ function resilientPlay(v: HTMLVideoElement | null | undefined) {
   played?.catch?.((error: { name?: string }) => {
     if (error?.name !== 'NotAllowedError') return
     v.muted = true; isMuted.value = true
+    // Phones: the control bar hides itself, so the forced mute gets a visible chip over the film.
+    if (isMobileBrowser()) soundBlocked.value = true
     try { (v.play() as Promise<void> | undefined)?.catch?.(() => {}) } catch { /* ignore */ }
   })
+}
+/** «Звук выключен — нажмите» (phones): the tap is a user gesture, so the film gets its sound back at once. */
+function restoreFilmSound() {
+  const v = videoRef.value
+  soundBlocked.value = false
+  if (!v) return
+  v.muted = false; isMuted.value = false
+  if (v.paused && !v.ended) { try { (v.play() as Promise<void> | undefined)?.catch?.(() => {}) } catch { /* ignore */ } }
 }
 /** Whoever starts the film (host, ad container) may be refused: a film still paused 1.5 s after the hand-over is started (muted if need be). */
 function guardFilmStart() {
@@ -445,14 +463,27 @@ async function saveHistory(keepalive=false){
  try{await historyWriter(id,v.currentTime,v.duration,historyEnded,keepalive);historySaveError.value=false}catch{historySaveError.value=true}
 }
 watch(()=>props.historySessionId,()=>{historyWriter=createHistoryWriter();mainPlayed=false;historyEnded=false;lastHistorySave=0;historySaveError.value=false})
-watch(()=>props.src,()=>{resumeApplied=false;silentReported=false;sound.reset()})
+watch(()=>props.src,()=>{resumeApplied=false;silentReported=false;soundBlocked.value=false;sound.reset()})
 /** One silent-codec report per source; the owner decides whether to pause. */
 let silentReported=false
 const sound=soundWatcher(4)
 function pause(){videoRef.value?.pause()}
 /** Continue in the browser after the incompatibility notice (no second report). */
 function resume(){silentReported=true;sound.finish();const played=videoRef.value?.play() as Promise<void>|undefined;played?.catch?.(()=>{})}
-defineExpose({pause,resume,primeIntro,cancelPrimedIntro,leaseLost})
+/**
+ * Phones only, called synchronously inside the Play tap (before any await): iOS WebKit and Android
+ * WebViews allow an audible play() only on elements that saw a user gesture. `load()` under the
+ * gesture lifts that restriction for the film element (still without a source, so nothing reloads)
+ * and for the pre-roll element, so «Интро -> Pre-roll -> Фильм» keeps its sound when the stream URL
+ * and the ad arrive seconds later. Desktop browsers use document-level activation: untouched.
+ */
+function unlockMedia(){
+  if(!isMobileBrowser())return
+  const film=videoRef.value
+  if(film&&!film.getAttribute('src')&&!film.currentSrc){try{film.load()}catch{/* jsdom */}}
+  adsRef.value?.unlock?.()
+}
+defineExpose({pause,resume,primeIntro,cancelPrimedIntro,leaseLost,unlockMedia})
 function handleSeeked(){if(videoRef.value&&!videoRef.value.ended)historyEnded=false;if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy)recovery.noteSeeked(videoRef.value.currentTime);void saveHistory()}
 // 0.4.10: a seek starts its own stall clock: one that never lands reopens the stream at the target.
 function handleSeeking(){adsRef.value?.tick();if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy)recovery.noteSeeking(videoRef.value.currentTime)}
@@ -565,6 +596,7 @@ function toggleMute() {
   if (!videoRef.value) return
   isMuted.value = !isMuted.value
   videoRef.value.muted = isMuted.value
+  if (!isMuted.value) soundBlocked.value = false
 }
 
 function handleVolumeChange(event: Event) {
@@ -575,15 +607,24 @@ function handleVolumeChange(event: Event) {
   if (val > 0) {
     isMuted.value = false
     videoRef.value.muted = false
+    soundBlocked.value = false
   }
 }
 
 function toggleFullscreen() {
-  const container = document.querySelector('.video-player-container') as HTMLElement | null
+  const container = document.querySelector('.video-player-container') as (HTMLElement & { webkitRequestFullscreen?: () => void }) | null
   if (!document.fullscreenElement) {
-    container?.requestFullscreen().catch(err => {
-      console.error(`Error attempting to enable fullscreen: ${err.message}`)
-    })
+    if (container && typeof container.requestFullscreen === 'function') {
+      container.requestFullscreen().catch(err => {
+        console.error(`Error attempting to enable fullscreen: ${err.message}`)
+      })
+      return
+    }
+    // iPhone Safari has no element fullscreen (and older iPadOS only the prefixed one): there only
+    // the <video> itself can go fullscreen, with the system controls.
+    if (container?.webkitRequestFullscreen) { container.webkitRequestFullscreen(); return }
+    const video = videoRef.value as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null
+    video?.webkitEnterFullscreen?.()
   } else {
     document.exitFullscreen().catch(() => {})
   }
@@ -697,6 +738,7 @@ onBeforeUnmount(() => {
       <div class="buf-overlay" :class="{ show: isBuffering || reconnecting }">
         <div class="spinner"></div>
       </div>
+      <button v-if="soundBlocked && !introShown && !adsRef?.busy" type="button" class="vp-sound-chip" data-testid="film-sound-chip" @click.stop="restoreFilmSound">{{ tr('Звук выключен — нажмите', 'Sound is off — tap') }}</button>
       <p v-if="reconnecting" class="reconnect-notice" role="status" data-testid="player-reconnecting">{{ tr('Связь прервалась — восстанавливаем воспроизведение…', 'Connection lost — resuming playback…') }}</p>
 
       <!-- Top gradient & title -->
@@ -963,6 +1005,20 @@ input[type="range"].vol-slider::-webkit-slider-thumb {
 .fullscreen-btn {
   margin-left: 8px;
 }
+/* Phones: the row fits 320 px; volume is the phone's own buttons (mute icon stays), 40 px targets. */
+@media (max-width: 480px) {
+  .btn-row { gap: 6px; }
+  .ctrl-btn { min-width: 40px; min-height: 40px; padding: 6px; }
+  .ctrl-btn.big svg { width: 28px; height: 28px; }
+  .time-display { font-size: 0.75rem; margin-left: 2px; white-space: nowrap; }
+  .vol-wrap { gap: 6px; }
+  .fullscreen-btn { margin-left: 0; }
+}
+@media (hover: none) and (pointer: coarse) {
+  input[type="range"].vol-slider { display: none; }
+  .progress-wrap { height: 8px; }
+  .progress-thumb { opacity: 1; }
+}
 </style>
 
-<style scoped>.reconnect-notice{position:absolute;left:50%;bottom:96px;transform:translateX(-50%);z-index:31;background:#181818e6;color:#fff;padding:8px 14px;font-size:13px;border:1px solid #313131;border-radius:8px;pointer-events:none;white-space:nowrap;max-width:calc(100% - 24px);overflow:hidden;text-overflow:ellipsis}.history-save-notice{position:absolute;top:8px;left:8px;right:8px;z-index:30;background:#181818e6;color:#fff;padding:8px 12px;font-size:12px;border:1px solid #313131;border-radius:8px;pointer-events:none}</style>
+<style scoped>.vp-sound-chip{position:absolute;top:12px;right:12px;z-index:31;display:inline-flex;align-items:center;gap:6px;border:1px solid #ffffff59;border-radius:999px;background:#111c;color:#fff;padding:7px 12px;font-family:inherit;font-weight:600;font-size:13px;line-height:1.2;cursor:pointer;max-width:calc(100% - 24px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.vp-sound-chip:before{content:'🔇';font-size:14px}.reconnect-notice{position:absolute;left:50%;bottom:96px;transform:translateX(-50%);z-index:31;background:#181818e6;color:#fff;padding:8px 14px;font-size:13px;border:1px solid #313131;border-radius:8px;pointer-events:none;white-space:nowrap;max-width:calc(100% - 24px);overflow:hidden;text-overflow:ellipsis}.history-save-notice{position:absolute;top:8px;left:8px;right:8px;z-index:30;background:#181818e6;color:#fff;padding:8px 12px;font-size:12px;border:1px solid #313131;border-radius:8px;pointer-events:none}</style>

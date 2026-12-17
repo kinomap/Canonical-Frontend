@@ -4,6 +4,7 @@ import {contentPath} from '@/utils/contentPath'
 import type { SeriesSummary } from '@/types/movie'
 import { computed, ref } from 'vue'
 import { posterSrcset, posterUrl } from '@/utils/poster'
+import { useInScrollRoot, useNearViewport } from '@/composables/useNearViewport'
 
 const props = withDefaults(defineProps<{
   series: SeriesSummary
@@ -13,6 +14,12 @@ const props = withDefaults(defineProps<{
 })
 
 const posterError = ref(false)
+// Inside a rail the track observer gates the poster URL (see TRACK_MARGIN) and then loads it
+// eagerly; elsewhere (grids) the native lazy loading stays exactly as before.
+const article = ref<HTMLElement | null>(null)
+const inRail = useInScrollRoot()
+const nearTrack = useNearViewport(article, props.eager || !inRail)
+const loadEagerly = props.eager || inRail
 
 const handlePosterError = () => {
   posterError.value = true
@@ -37,7 +44,7 @@ const displayYear = computed(() => {
 </script>
 
 <template>
-  <article class="poster-article">
+  <article ref="article" class="poster-article">
   <router-link
     :to="contentPath('series',series.id,displayTitle)"
     class="series-card"
@@ -47,13 +54,13 @@ const displayYear = computed(() => {
     <div class="poster-wrapper">
       <img
         v-if="series.poster_url && !posterError"
-        :src="posterUrl(series.poster_url)"
+        :src="nearTrack ? posterUrl(series.poster_url) : undefined"
         :alt="`Постер сериала «${displayTitle}»`"
-        :srcset="posterSrcset(series.poster_url)"
+        :srcset="nearTrack ? posterSrcset(series.poster_url) : undefined"
         sizes="(max-width:599px) 45vw, (max-width:767px) 30vw, (max-width:1023px) 23vw, (max-width:1439px) 18vw, 240px"
         width="240" height="360" decoding="async"
         class="poster-img"
-        :loading="eager ? 'eager' : 'lazy'"
+        :loading="loadEagerly ? 'eager' : 'lazy'"
         :fetchpriority="eager ? 'high' : 'auto'"
         @error="handlePosterError"
       />

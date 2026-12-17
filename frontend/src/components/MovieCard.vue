@@ -5,7 +5,7 @@ import { t } from '@/i18n'
 import type { MovieSummary } from '@/types/movie'
 import { computed, ref, watch } from 'vue'
 import { posterSrcset, posterUrl } from '@/utils/poster'
-import { useNearViewport } from '@/composables/useNearViewport'
+import { useInScrollRoot, useNearViewport } from '@/composables/useNearViewport'
 
 const props = withDefaults(defineProps<{
   movie: MovieSummary
@@ -17,6 +17,9 @@ const props = withDefaults(defineProps<{
 const card = ref<HTMLElement | null>(null)
 const nearViewport = useNearViewport(card, props.eager)
 const showPoster = computed(() => props.eager || nearViewport.value)
+// In a rail the track observer already decided «soon visible»: native lazy loading would only add a
+// second delay (browsers measure it against the viewport, not the horizontal scroller).
+const loadEagerly = props.eager || useInScrollRoot()
 const posterError = ref(false)
 watch(() => props.movie.poster, () => { posterError.value = false })
 
@@ -59,7 +62,7 @@ const displayYear = computed(() => {
         sizes="(max-width:599px) 45vw, (max-width:767px) 30vw, (max-width:1023px) 23vw, (max-width:1439px) 18vw, 240px"
         width="240" height="360" decoding="async"
         class="poster-img"
-        :loading="eager ? 'eager' : 'lazy'"
+        :loading="loadEagerly ? 'eager' : 'lazy'"
         :fetchpriority="eager ? 'high' : 'auto'"
         @error="handlePosterError"
       />

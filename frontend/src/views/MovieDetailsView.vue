@@ -14,7 +14,7 @@ import PlaybackCompatibility from '@/components/PlaybackCompatibility.vue'
 import DesktopPlayerModal from '@/components/DesktopPlayerModal.vue'
 import { torrentPlaybackApi } from '@/api/torrents'
 import { useDesktopHandoff } from '@/composables/useDesktopHandoff'
-import type { CompatibilityIssue } from '@/lib/browserCodecs'
+import { isMobileBrowser, type CompatibilityIssue } from '@/lib/browserCodecs'
 import { loadIntroConfig } from '@/lib/cinemaIntro'
 import PlaybackUnavailable from '@/components/PlaybackUnavailable.vue'
 import PlaybackSubscription from '@/components/PlaybackSubscription.vue'
@@ -42,6 +42,37 @@ const selectedSourceId = ref<string | undefined>(undefined)
 const selectedPart = computed(() => movie.value?.parts?.find(p => p.source_id === selectedSourceId.value))
 const shouldPlay = ref(false)
 const playbackStarting = ref(false)
+/**
+ * Phones (TZ §2.2): the Play tap primes the intro and unlocks the media elements synchronously, so the
+ * player key must not follow the resumed source (a remount after `await getResume()` lost the user
+ * gesture and the intro started silent or not at all), and the player is shown right away instead of
+ * playing the intro inside a display:none container. Desktop keeps the previous key and timing.
+ */
+const mobile = isMobileBrowser()
+const playerEpoch = ref(0)
+const playerKey = computed(() => mobile ? `${movieId.value}:${playerEpoch.value}` : (selectedSourceId.value || movieId.value))
+const introStarting = ref(false)
+/**
+ * Phones (TZ §2 п.3): the saved position is read with the page, in parallel with the film card, so the
+ * first Play tap does not wait an extra round trip. A read only (GET, nothing recorded). The answer is
+ * applied by handlePlay; a failed prefetch is retried there. Desktop keeps reading it on Play.
+ */
+type ResumeAnswer = Awaited<ReturnType<typeof getResume>>
+let resumePrefetch: { movieId: string; answer: Promise<{ ok: true; value: ResumeAnswer } | { ok: false; error: unknown }> } | null = null
+function prefetchResume() {
+  if (!mobile || !isAuthenticated.value || resumeLoaded) return
+  const id = movieId.value
+  resumePrefetch = { movieId: id, answer: getResume(id).then((value) => ({ ok: true as const, value }), (error) => ({ ok: false as const, error })) }
+}
+async function readResume(): Promise<ResumeAnswer> {
+  const pending = resumePrefetch && resumePrefetch.movieId === movieId.value ? resumePrefetch.answer : null
+  resumePrefetch = null
+  if (pending) {
+    const settled = await pending
+    if (settled.ok) return settled.value
+  }
+  return getResume(movieId.value)
+}
 const subscriptionRequired = ref(false)
 
 const loading = ref(true)
@@ -121,6 +152,7 @@ async function fetchData() {
   isNotFound.value = false
 
   try {
+    prefetchResume()
     const movieData = await apiClient.getMovie(movieId.value)
     movie.value = movieData
     selectedSourceId.value = movieData.parts?.[0]?.source_id
@@ -165,8 +197,12 @@ async function handlePlay() {
   // Revalidate the admin intro targets in parallel with the stream request (no extra wait).
   void loadIntroConfig()
   // The intro starts right here, inside the click (its sound needs the user gesture), not after the requests below.
-  // (A saved source remounts the player, see :key, so then it is primed right after the resume answer.)
-  if (!streamUrl.value && resumeLoaded) videoPlayer.value?.primeIntro?.()
+  // (Desktop: a saved source remounts the player, see playerKey, so then it is primed right after the
+  // resume answer. Phones: the key ignores the resumed source, so the intro is always primed here.)
+  if (!streamUrl.value && (resumeLoaded || mobile)) {
+    if (mobile) { videoPlayer.value?.unlockMedia?.(); introStarting.value = true }
+    videoPlayer.value?.primeIntro?.()
+  }
   if (streamUrl.value) {
     shouldPlay.value = true
     return
@@ -176,7 +212,7 @@ async function handlePlay() {
   if (!streamUrl.value) {
     try {
       if(!resumeLoaded){
-        const saved=await getResume(movieId.value)
+        const saved=await readResume()
         resumeLoaded=true
         if(saved?.item?.available&&!saved.item.completed){selectedSourceId.value=saved.item.source_id||undefined;resumePosition.value=saved.item.position}
         await nextTick()
@@ -214,6 +250,7 @@ async function handlePlay() {
       videoPlayer.value?.cancelPrimedIntro?.()
     } finally {
       playbackStarting.value = false
+      introStarting.value = false
     }
   }
 }
@@ -298,6 +335,7 @@ async function selectPart(sourceId: string) {
   if (id) await apiClient.stopPlayback(id).catch(() => {})
   resumeLoaded=true;resumePosition.value=0
   selectedSourceId.value = sourceId
+  playerEpoch.value++
   shouldPlay.value = false
   streamUrl.value = null
   await handlePlay()
@@ -423,7 +461,7 @@ onMounted(() => {
         <p v-if="selectedPart" role="status">Выбрана часть {{ selectedPart.number }} из {{ selectedPart.total }}</p>
       </section>
       <!-- Player Area -->
-      <div v-if="!shouldPlay && !subscriptionRequired && !compatibilityWarning && !unavailableWarning && !diagnosing" class="player-container" :aria-busy="playbackStarting" @click="handlePlay">
+      <div v-if="!shouldPlay && !introStarting && !subscriptionRequired && !compatibilityWarning && !unavailableWarning && !diagnosing" class="player-container" :aria-busy="playbackStarting" @click="handlePlay">
         <div class="player-splash" :style="{ backgroundImage: `url(${movie.backdrop || movie.poster})` }">
           <div class="player-overlay">
             <div class="play-circle">
@@ -433,7 +471,7 @@ onMounted(() => {
         </div>
       </div>
       <PlaybackSubscription v-if="subscriptionRequired" :poster="movie.backdrop || movie.poster || undefined" />
-      <VideoPlayer ref="videoPlayer" :key="selectedSourceId || movieId" :history-session-id="historySessionId" :initial-position="resumePosition" :traffic-id="trafficId" :target-id="isAuthenticated?movie?.id:undefined" target-type="movie" v-show="shouldPlay" :requested="shouldPlay" :src="streamUrl||''" :poster="movie.backdrop || movie.poster || undefined" :title="movie.title" :refresh-stream="refreshStream" @ended="handlePlaybackEnded" @media-error="handleMediaError" @codec-issue="onCodecIssue">
+      <VideoPlayer ref="videoPlayer" :key="playerKey" :history-session-id="historySessionId" :initial-position="resumePosition" :traffic-id="trafficId" :target-id="isAuthenticated?movie?.id:undefined" target-type="movie" v-show="shouldPlay || introStarting" :requested="shouldPlay" :src="streamUrl||''" :poster="movie.backdrop || movie.poster || undefined" :title="movie.title" :refresh-stream="refreshStream" @ended="handlePlaybackEnded" @media-error="handleMediaError" @codec-issue="onCodecIssue">
         <template #overlay>
           <PlaybackCompatibility v-if="codecIssue" overlay can-browse :issue="codecIssue" :busy="handoff.busy" :status="handoff.status" :error="handoff.error" :pro="handoff.pro" @desktop="openInPlayer" @browser="continueInBrowser" @close="dismissCompatibility" />
         </template>

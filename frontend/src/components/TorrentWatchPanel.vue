@@ -137,7 +137,8 @@ async function primary() {
     case 'prepare': return state.prepare()
     case 'missing': return state.discover('episodes')
     case 'stalled': return state.restart()
-    case 'launch': return state.launch()
+    // Phone: «Смотреть» starts the player on this page (no desktop player exists there).
+    case 'launch': return state.mobile ? browser() : state.launch()
   }
 }
 
@@ -219,7 +220,7 @@ function browser() {
     <Transition name="watch-toast">
       <div v-if="state.toast" class="watch-toast" data-testid="rebuild-toast" role="status" aria-live="polite"><Check :size="18" aria-hidden="true" /><span>{{ state.toast }}</span><button type="button" class="watch-toast-close" aria-label="Закрыть уведомление" @click="state.clearToast()">✕</button></div>
     </Transition>
-    <DesktopPlayerModal :show="state.installPrompt || state.playerSilent" :variant="state.playerSilent ? 'silent' : 'missing'" :can-browse="state.action === 'launch'" @close="state.closeInstall()" @browser="browser" @retry="state.retryLaunch()" />
+    <DesktopPlayerModal v-if="!state.mobile" :show="state.installPrompt || state.playerSilent" :variant="state.playerSilent ? 'silent' : 'missing'" :can-browse="state.action === 'launch'" @close="state.closeInstall()" @browser="browser" @retry="state.retryLaunch()" />
   </div>
 
   <Teleport to="body">
@@ -241,18 +242,18 @@ function browser() {
             </span>
             <span class="audio-modal-name">{{ v.value }}</span>
             <span v-if="v.browserCompatible" class="audio-modal-browser-badge" data-testid="audio-browser-badge" title="Доступно для просмотра в браузере"><Globe :size="14" aria-hidden="true" /><span class="audio-modal-sr">Доступно для просмотра в браузере</span></span>
-            <span v-if="v.desktopOnly" class="audio-modal-desktop-badge" data-testid="audio-desktop-badge" title="Эта озвучка звучит только в KINOSOTA Player"><Monitor :size="13" aria-hidden="true" />Player</span>
+            <span v-if="v.desktopOnly && !state.mobile" class="audio-modal-desktop-badge" data-testid="audio-desktop-badge" title="Эта озвучка звучит только в KINOSOTA Player"><Monitor :size="13" aria-hidden="true" />Player</span>
             <span class="audio-modal-badge" :class="`badge-${v.language}`" :title="LANGUAGE_NAMES[v.language]">{{ v.languageLabel }}</span>
           </li>
         </ul>
         <div v-if="voiceMismatch || silentTrack" class="audio-modal-mismatch" data-testid="audio-browser-mismatch" role="status">
-          <p v-if="voiceMismatch?.browser">В браузере звучит: <b>«{{ voiceMismatch.playing }}»</b><span class="audio-modal-browser-badge" aria-hidden="true"><Globe :size="14" /></span>. Чтобы слушать выбранную озвучку <b>«{{ voiceMismatch.wanted }}»</b>, откройте в KINOSOTA Player</p>
-          <p v-else-if="silentTrack" data-testid="audio-browser-silent">Аудиокодеки этой раздачи ({{ silentTrack.codec }}) не поддерживаются браузером: в браузере фильм пойдёт без звука. Продолжите в KINOSOTA Player или смотрите без звука</p>
-          <p v-else-if="voiceMismatch">В браузере звучит только дорожка <b>«{{ voiceMismatch.playing }}»</b>. Чтобы слушать выбранную озвучку <b>«{{ voiceMismatch.wanted }}»</b>, откройте в KINOSOTA Player</p>
+          <p v-if="voiceMismatch?.browser">В браузере звучит: <b>«{{ voiceMismatch.playing }}»</b><span class="audio-modal-browser-badge" aria-hidden="true"><Globe :size="14" /></span>. Чтобы слушать выбранную озвучку <b>«{{ voiceMismatch.wanted }}»</b>, {{ state.mobile ? 'выберите другое качество: в этой раздаче она на телефоне не звучит' : 'откройте в KINOSOTA Player' }}</p>
+          <p v-else-if="silentTrack" data-testid="audio-browser-silent">Аудиокодеки этой раздачи ({{ silentTrack.codec }}) не поддерживаются браузером: в браузере фильм пойдёт без звука. {{ state.mobile ? 'Выберите другое качество или смотрите без звука' : 'Продолжите в KINOSOTA Player или смотрите без звука' }}</p>
+          <p v-else-if="voiceMismatch">В браузере звучит только дорожка <b>«{{ voiceMismatch.playing }}»</b>. Чтобы слушать выбранную озвучку <b>«{{ voiceMismatch.wanted }}»</b>, {{ state.mobile ? 'выберите другое качество: в этой раздаче она на телефоне не звучит' : 'откройте в KINOSOTA Player' }}</p>
           <p v-if="voiceMismatch?.switchable" class="audio-modal-switch" data-testid="audio-browser-switch">Или выберите <b>«{{ voiceMismatch.wanted }}»</b><span class="audio-modal-browser-badge" aria-hidden="true"><Globe :size="14" /></span> в списке — браузер переключится на раздачу этого качества, где она звучит первой</p>
-          <button type="button" class="audio-modal-desktop" data-testid="audio-modal-desktop" :disabled="state.busy === 'launch'" @click="continueInPlayer">Продолжить в KINOSOTA Player</button>
+          <button v-if="!state.mobile" type="button" class="audio-modal-desktop" data-testid="audio-modal-desktop" :disabled="state.busy === 'launch'" @click="continueInPlayer">Продолжить в KINOSOTA Player</button>
         </div>
-        <p v-if="browserVoices" class="audio-modal-legend" data-testid="audio-browser-legend"><span class="audio-modal-browser-badge" aria-hidden="true"><Globe :size="14" /></span>Можно смотреть в браузере, остальные озвучки — в KINOSOTA Player</p>
+        <p v-if="browserVoices" class="audio-modal-legend" data-testid="audio-browser-legend"><span class="audio-modal-browser-badge" aria-hidden="true"><Globe :size="14" /></span>{{ state.mobile ? 'Звучит на телефоне' : 'Можно смотреть в браузере, остальные озвучки — в KINOSOTA Player' }}</p>
         <p class="audio-modal-tip">💡 Аудиодорожку также можно мгновенно сменить прямо в плеере во время просмотра</p>
       </div>
     </div>

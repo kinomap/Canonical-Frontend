@@ -170,6 +170,18 @@ const BROWSER_AUDIO: ReadonlySet<string> = new Set(['aac', 'mp3', 'opus', 'vorbi
 export function desktopBrowser(): boolean {
   return !/Android|iP(?:hone|ad|od)|Mobile|Tablet/i.test(userAgent())
 }
+
+/**
+ * A phone or tablet browser: Android, iOS, and iPadOS, whose Safari reports a desktop «Macintosh»
+ * user agent but has a touch screen. Mobile never gets `kinosota://`, the desktop-player modal or
+ * «Продолжить в KINOSOTA Player» prompts (there is no desktop player on a phone), and it may ask the
+ * node for a non-first voice with `?a=N`. Smart TV routes never use this predicate.
+ */
+export function isMobileBrowser(): boolean {
+  if (!desktopBrowser()) return true
+  const touch = typeof navigator === 'undefined' ? 0 : navigator.maxTouchPoints || 0
+  return /Macintosh/i.test(userAgent()) && touch > 1
+}
 /** Codecs this tab already heard play silently: never trusted again, whatever the browser claims. */
 const silentAudio = reactive(new Set<string>())
 /** Tests: forget what this tab learned. */

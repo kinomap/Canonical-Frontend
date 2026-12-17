@@ -21,7 +21,7 @@ import { ACTIVE_STAGES, PREP_POLL_MS, PREP_PROGRESS, stageLabel, stageOf, type P
 import { useLibrary } from '@/stores/library'
 import { LAUNCH_PHASE_TEXT, driveLaunch, openDeepLink, reusableLaunch } from '@/lib/desktopLaunch'
 import { hideCinemaPrestart, isCinemaPrestartCompact, showCinemaPrestart } from '@/composables/useCinemaPrestart'
-import { audioCodecLabel, audioCodecPlayable, codecList, containerRisk, markCodecSilent, unsupportedCodecs } from '@/lib/browserCodecs'
+import { audioCodecLabel, audioCodecPlayable, codecList, containerRisk, isMobileBrowser, markCodecSilent, matroskaPlayable, unsupportedCodecs } from '@/lib/browserCodecs'
 
 /** Live refresh while something moves (the reference re-reads every 2–3 s). */
 export const POLL_MS = PREP_POLL_MS
@@ -85,6 +85,12 @@ export type BrowserPlan = {
   audioRisk: string | null
   compatible: boolean
   note: string
+  /**
+   * Mobile only: the 1-based audio track the stream asks the node for with `?a=N` (the node moves it
+   * first in MKV / enables it in MP4), so a later voice whose codec the phone decodes really sounds.
+   * null: the stream URL is left as is (PC and Smart TV always get null here).
+   */
+  audioOrdinal: number | null
 }
 export type WatchAction =
   | 'checking' | 'subscribe' | 'loading' | 'retry' | 'library' | 'discover'
@@ -195,6 +201,17 @@ export function browserAudioRisk(source: Pick<TorrentSource, 'audio_tracks'> & P
 }
 /** One voice across releases: its language plus the case-insensitive name. */
 const trackKey = (t: Pick<SourceTrack, 'value' | 'language'>) => `${t.language}:${t.value.toLowerCase()}`
+/**
+ * `?a=N` for a voice: the 1-based ordinal of the file track with this key when the browser decodes
+ * its codec, null otherwise (single-track file, unknown or undecodable codec, a release this tab
+ * heard play silently). Used on mobile only, see BrowserPlan.audioOrdinal.
+ */
+export function audioOrdinal(s: Pick<TorrentSource, 'audio_tracks' | 'source_id'>, key: string): number | null {
+  const tracks = s.audio_tracks ?? []
+  if (tracks.length < 2 || browserSilent(s.source_id)) return null
+  const index = tracks.findIndex((t) => trackKey({ value: audioTrackName(t), language: t.language }) === key)
+  return index >= 0 && audioCodecPlayable(tracks[index].codec) === true ? index + 1 : null
+}
 
 /** Track list of one release: container tracks when available, otherwise studios and language tracks. */
 export function sourceTracks(s: TorrentSource): SourceTrack[] {
@@ -251,6 +268,21 @@ function preferredTrack(s: TorrentSource, lang: TorrentLanguage | 'und'): Source
   const key = releaseBrowserCompatible(s) ? leadVoiceKey(s) : null
   const sounding = key ? tracks.find((t) => trackKey(t) === key) : undefined
   return sounding && sounding.language === lang ? sounding : tracks.find((t) => t.language === lang)
+}
+
+/**
+ * iPhone / iPad, Release 1 (DESIGN §1.5): WebKit cannot open MKV. An automatically picked MKV release
+ * yields to a ready release of the same quality (and episode) that this browser plays with picture and
+ * sound (MP4 + a decodable track); without one the pick stays and the player says so honestly.
+ * Browsers that open MKV (desktop, Android) and an explicit pick of the viewer are never changed.
+ */
+export function phonePlayablePick(
+  auto: TorrentSource | null, list: TorrentSource[], prefs: Prefs = {}, mobile = isMobileBrowser(),
+): TorrentSource | null {
+  if (!auto || !mobile || matroskaPlayable() || !containerRisk(releaseName(auto))) return auto
+  const alternatives = list.filter((s) => s.source_id !== auto.source_id && s.state === 'ready' && s.quality === auto.quality
+    && (!prefs.episode || hasEpisode(s, prefs.episode)) && releaseBrowserCompatible(s))
+  return bestSource(alternatives, { language: prefs.language }) ?? auto
 }
 
 /** Prefer working, matching, already prepared, then best-seeded sources. */
@@ -332,6 +364,8 @@ export function rebuiltSummary(source: TorrentSource | null): string {
 }
 
 export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boolean | null>, options: WatchAccessOptions = {}) {
+  /** Phone/tablet: «Смотреть» plays on the page, never `kinosota://`; a later decodable voice plays via `?a=N`. */
+  const mobile = isMobileBrowser()
   const library = useLibrary()
   /** The access check took longer than ACCESS_TIMEOUT_MS (or failed): offer «Повторить». */
   const accessStalled = ref(false)
@@ -382,7 +416,10 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     }
     // The server recommends the best-ranked ready source; the manifest default otherwise.
     const recommended = view.value?.selected_source_id
-    return (recommended ? list.find((s) => s.source_id === recommended) : undefined) ?? list.find((s) => s.default) ?? bestSource(list)
+    const auto = (recommended ? list.find((s) => s.source_id === recommended) : undefined) ?? list.find((s) => s.default) ?? bestSource(list)
+    if (!mobile) return auto
+    const ep = season.value !== null && episode.value !== null ? { season: season.value, episode: episode.value } : null
+    return phonePlayablePick(auto, list, { language: language.value, episode: ep }, mobile)
   })
   /** Voice sent to the player: the user's pick when the source has it, Russian first otherwise. */
   const audioLanguage = computed<TorrentLanguage | null>(() => {
@@ -502,15 +539,18 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     const fits = fileTracks && releaseBrowserCompatible(current)
     // The voice the browser really sounds here: the first track of a codec it decodes (WinMedia AAC
     // after an AC-3 track), not necessarily the file's first track.
-    const soundingKey = fits ? leadVoiceKey(current) : null
     const playing = tracks.find((t) => t.value === selectedVoice.value)
     const activeKey = playing ? trackKey(playing) : null
+    // Mobile `?a=N`: a picked voice of a decodable codec is the one the phone sounds.
+    const pickedOrdinal = mobile && fits && activeKey ? audioOrdinal(current, activeKey) : null
+    const soundingKey = fits ? (pickedOrdinal ? activeKey : leadVoiceKey(current)) : null
     return tracks.map((track) => {
       const key = trackKey(track)
       const picked = key === activeKey
       // 🌐: the browser sounds this very voice — the sounding track here, or the sounding track of a
       // ready release of this quality that the pick switches to (smart switch, see pickVoice).
-      const browserCompatible = fileTracks && ((!!soundingKey && key === soundingKey) || !!switchTarget(key, current))
+      const browserCompatible = fileTracks && ((!!soundingKey && key === soundingKey) || !!switchTarget(key, current)
+        || (mobile && fits && !!audioOrdinal(current, key)))
       return {
         ...track,
         sourceId: current.source_id,
@@ -530,7 +570,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     const cur = selected.value
     const plain: BrowserPlan = {
       source: cur, wanted: selectedVoice.value, playing: null, voiceMatches: true,
-      audioRisk: cur ? browserAudioRisk(cur) : null, compatible: !!cur && releaseBrowserCompatible(cur), note: '',
+      audioRisk: cur ? browserAudioRisk(cur) : null, compatible: !!cur && releaseBrowserCompatible(cur), note: '', audioOrdinal: null,
     }
     if (!cur) return plain
     const tracks = sourceTracks(cur)
@@ -550,6 +590,9 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     // A studio picked in «Аудио» must lead as such; a language pill accepts any voice of that language.
     const hit = !!lead && (trackKey(lead) === key || (!voicePicked.value && wanted.language !== 'und' && lead.language === wanted.language))
     if (!hit) {
+      // Mobile: the node can lead with the chosen voice (`?a=N`) when the phone decodes its codec.
+      const ordinal = mobile && fileTracks ? audioOrdinal(cur, key) : null
+      if (ordinal) return { ...plain, playing: wanted.value, voiceMatches: true, audioOrdinal: ordinal }
       // The chosen voice is not the file's first track: the browser sounds the first one, and says so.
       const playing = (lead ?? tracks[0])?.value ?? null
       return { ...plain, playing, voiceMatches: false }
@@ -978,6 +1021,8 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
   async function launch() {
     const target = item.value
     const source = selected.value
+    // A phone has no desktop player: never `kinosota://`, never the 15–45 s hand-off wait or its modal.
+    if (mobile) return
     if (!target || !source || busy.value) return
     launchController?.abort()
     const ctl = new AbortController()
@@ -1116,7 +1161,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
   return reactive({
     view, loadError, selected, sources, stage, audioLanguage, activeLanguage, language, season, episode,
     qualityOptions, languageOptions, voiceOptions, seasonOptions, episodeOptions, showEpisodes, currentEpisode, progress, action, choice, browserPlan, browserChoice,
-    busy, message, error, installPrompt, playerSilent, selectedVoice, audioButtonLabel, proRequired, rebuildPending, toast, clearToast,
+    busy, message, error, installPrompt, playerSilent, selectedVoice, audioButtonLabel, proRequired, rebuildPending, toast, clearToast, mobile,
     refresh, pickQuality, pickLanguage, pickVoice, pickSeason, pickEpisode, prepare, discover, restart, rebuild, addToLibrary, launch, retryLaunch, closeInstall, cancelLaunch,
   })
 }
