@@ -42,6 +42,8 @@ const lead = computed(() => {
     case 'pixel': return 'Видео этого фильма записано в формате изображения (например, 10 бит), который кодеки вашего браузера не поддерживают.'
     case 'video': return 'Браузер воспроизводит звук, но не может показать изображение: видеокодек этого фильма не поддерживается.'
     case 'audio': return 'Браузер показывает изображение, но не воспроизводит звук: аудиокодек этого фильма (например, AC-3 или DTS) не поддерживается.'
+    // Release 2: the node answered 415 hls_unsupported_codec (phones only; it never transcodes video).
+    case 'hls-video': return 'Видеокодек этой раздачи (например, VC-1, MPEG-2 или XviD) в браузере телефона не воспроизводится.'
     default: return 'Видео или звук этого фильма записаны кодеками, которые ваш браузер не поддерживает.'
   }
 })
@@ -78,7 +80,7 @@ const browseLabel = computed(() => {
    <div class="compatibility-actions">
     <router-link v-if="!mobile && pro === false" class="primary" to="/profile?tab=billing">Оформить PRO</router-link>
     <button v-else-if="!mobile" type="button" class="primary" data-testid="codec-notice-desktop" :disabled="busy" :aria-busy="busy" @click="emit('desktop')">{{ busy ? 'Открываем KINOSOTA Player…' : '▶ Продолжить в KINOSOTA Player' }}</button>
-    <button v-if="canBrowse" type="button" :class="mobile ? 'primary' : 'secondary'" data-testid="codec-notice-browser" @click="emit('browser')">{{ browseLabel }}</button>
+    <button v-if="canBrowse && issue !== 'hls-video'" type="button" :class="mobile ? 'primary' : 'secondary'" data-testid="codec-notice-browser" @click="emit('browser')">{{ browseLabel }}</button>
    </div>
    <p v-if="!mobile && pro === false" class="compatibility-note">KINOSOTA Player — приложение для Windows, macOS и Linux, доступно с подпиской PRO.</p>
    <p v-if="status" class="compatibility-status" role="status">{{ status }}</p>

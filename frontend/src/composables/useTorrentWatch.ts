@@ -22,6 +22,8 @@ import { useLibrary } from '@/stores/library'
 import { LAUNCH_PHASE_TEXT, driveLaunch, openDeepLink, reusableLaunch } from '@/lib/desktopLaunch'
 import { hideCinemaPrestart, isCinemaPrestartCompact, showCinemaPrestart } from '@/composables/useCinemaPrestart'
 import { audioCodecLabel, audioCodecPlayable, codecList, containerRisk, isMobileBrowser, markCodecSilent, matroskaPlayable, unsupportedCodecs } from '@/lib/browserCodecs'
+import { chooseMobilePlaybackPath, detectMobilePlatform, hlsServesAudio, type MobilePlaybackSelection } from '@/lib/mobilePlaybackPath'
+import { isSmartTvClient } from '@/lib/tvClient'
 
 /** Live refresh while something moves (the reference re-reads every 2–3 s). */
 export const POLL_MS = PREP_POLL_MS
@@ -92,6 +94,8 @@ export type BrowserPlan = {
    */
   audioOrdinal: number | null
 }
+/** The R2 transport choice plus the selected file track's 1-based ordinal (also for transcodes). */
+export type TorrentMobilePlayback = MobilePlaybackSelection
 export type WatchAction =
   | 'checking' | 'subscribe' | 'loading' | 'retry' | 'library' | 'discover'
   | 'prepare' | 'wait' | 'stalled' | 'missing' | 'launch'
@@ -178,9 +182,36 @@ export function releaseBrowserCompatible(
 ): boolean {
   if (browserSilent(source.source_id)) return false
   const name = releaseName(source)
-  if (containerRisk(name)) return false
   if (unsupportedCodecs(name).some((r) => r.kind === 'video')) return false
-  return !!browserTrack(source)
+  if (!containerRisk(name) && browserTrack(source)) return true
+  // Release 2 (phones outside /tv): the node's HLS remuxes MKV for iOS and gives AC-3 / DTS… a voice.
+  return hlsSounds(source)
+}
+/**
+ * Release 2 (DESIGN §2.1), phones outside /tv only: this file track takes the node's HLS path on
+ * this phone (the transport decision for its codec and the file's container is HLS) and the node
+ * serves its codec with sound — remuxed, or transcoded to AAC. Always false on PC and on /tv, where
+ * every rule above stays exactly as it was.
+ */
+export function hlsTrack(source: Partial<Pick<TorrentSource, 'file_name'>>, track: Pick<AudioTrack, 'codec'>): boolean {
+  if (!isMobileBrowser() || isSmartTvClient() || !hlsServesAudio(track.codec)) return false
+  return chooseMobilePlaybackPath({ platform: detectMobilePlatform(), fileName: source.file_name, audioCodec: track.codec }).mode === 'hls'
+}
+/** Phone + HLS: a file track of the release sounds over HLS, and this tab did not hear it play silently. */
+function hlsSounds(source: Pick<TorrentSource, 'audio_tracks'> & Partial<Pick<TorrentSource, 'source_id' | 'file_name'>>): boolean {
+  return !browserSilent(source.source_id) && (source.audio_tracks ?? []).some((t) => hlsTrack(source, t))
+}
+/** Phone + HLS: the file track with this voice key goes over HLS here (hlsTrack). */
+export function hlsVoice(s: Pick<TorrentSource, 'audio_tracks'> & Partial<Pick<TorrentSource, 'source_id' | 'file_name'>>, key: string): boolean {
+  if (browserSilent(s.source_id)) return false
+  const track = (s.audio_tracks ?? []).find((t) => trackKey({ value: audioTrackName(t), language: t.language }) === key)
+  return !!track && hlsTrack(s, track)
+}
+/** Phone + HLS: the voice key of the first file track the node serves over HLS (null: none, PC, /tv). */
+function hlsLeadKey(s: Pick<TorrentSource, 'audio_tracks'> & Partial<Pick<TorrentSource, 'source_id' | 'file_name'>>): string | null {
+  if (browserSilent(s.source_id)) return null
+  const t = (s.audio_tracks ?? []).find((track) => hlsTrack(s, track))
+  return t ? trackKey({ value: audioTrackName(t), language: t.language }) : null
 }
 /**
  * Sound of the release in the browser: '' a track sounds (browserTrack); the codec labels
@@ -188,11 +219,13 @@ export function releaseBrowserCompatible(
  * before play, the film would play silently — or when this tab already heard the release play
  * silently (the codecs it cannot trust); null unknown (no file tracks, or an unknown codec).
  */
-export function browserAudioRisk(source: Pick<TorrentSource, 'audio_tracks'> & Partial<Pick<TorrentSource, 'source_id'>>): string | null {
+export function browserAudioRisk(source: Pick<TorrentSource, 'audio_tracks'> & Partial<Pick<TorrentSource, 'source_id' | 'file_name'>>): string | null {
   const tracks = source.audio_tracks ?? []
   if (!tracks.length) return null
   const heardSilent = browserSilent(source.source_id)
   if (!heardSilent && browserTrack(source)) return ''
+  // Release 2: the node's HLS gives this phone a voice it sounds (AAC transcode / Dolby copy).
+  if (!heardSilent && hlsSounds(source)) return ''
   if (!heardSilent && tracks.some((t) => audioCodecPlayable(t.codec) === null)) return null
   const dropped = tracks.filter((t) => audioCodecPlayable(t.codec) !== true)
   const labels = [...new Set((dropped.length ? dropped : tracks).map((t) => audioCodecLabel(t.codec)).filter(Boolean))]
@@ -203,14 +236,16 @@ export function browserAudioRisk(source: Pick<TorrentSource, 'audio_tracks'> & P
 const trackKey = (t: Pick<SourceTrack, 'value' | 'language'>) => `${t.language}:${t.value.toLowerCase()}`
 /**
  * `?a=N` for a voice: the 1-based ordinal of the file track with this key when the browser decodes
- * its codec, null otherwise (single-track file, unknown or undecodable codec, a release this tab
- * heard play silently). Used on mobile only, see BrowserPlan.audioOrdinal.
+ * its codec — or, Release 2 on a phone, when the node serves that track over HLS (hlsTrack) — null
+ * otherwise (single-track file, unknown or undecodable codec, a release this tab heard play
+ * silently). Used on mobile only, see BrowserPlan.audioOrdinal.
  */
-export function audioOrdinal(s: Pick<TorrentSource, 'audio_tracks' | 'source_id'>, key: string): number | null {
+export function audioOrdinal(s: Pick<TorrentSource, 'audio_tracks' | 'source_id'> & Partial<Pick<TorrentSource, 'file_name'>>, key: string): number | null {
   const tracks = s.audio_tracks ?? []
   if (tracks.length < 2 || browserSilent(s.source_id)) return null
   const index = tracks.findIndex((t) => trackKey({ value: audioTrackName(t), language: t.language }) === key)
-  return index >= 0 && audioCodecPlayable(tracks[index].codec) === true ? index + 1 : null
+  const track = index >= 0 ? tracks[index] : null
+  return track && (audioCodecPlayable(track.codec) === true || hlsTrack(s, track)) ? index + 1 : null
 }
 
 /** Track list of one release: container tracks when available, otherwise studios and language tracks. */
@@ -275,11 +310,13 @@ function preferredTrack(s: TorrentSource, lang: TorrentLanguage | 'und'): Source
  * yields to a ready release of the same quality (and episode) that this browser plays with picture and
  * sound (MP4 + a decodable track); without one the pick stays and the player says so honestly.
  * Browsers that open MKV (desktop, Android) and an explicit pick of the viewer are never changed.
+ * Release 2: where the node's HLS plays the MKV pick on this phone (picture and sound), it stays.
  */
 export function phonePlayablePick(
   auto: TorrentSource | null, list: TorrentSource[], prefs: Prefs = {}, mobile = isMobileBrowser(),
 ): TorrentSource | null {
   if (!auto || !mobile || matroskaPlayable() || !containerRisk(releaseName(auto))) return auto
+  if (releaseBrowserCompatible(auto)) return auto
   const alternatives = list.filter((s) => s.source_id !== auto.source_id && s.state === 'ready' && s.quality === auto.quality
     && (!prefs.episode || hasEpisode(s, prefs.episode)) && releaseBrowserCompatible(s))
   return bestSource(alternatives, { language: prefs.language }) ?? auto
@@ -543,14 +580,16 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     const activeKey = playing ? trackKey(playing) : null
     // Mobile `?a=N`: a picked voice of a decodable codec is the one the phone sounds.
     const pickedOrdinal = mobile && fits && activeKey ? audioOrdinal(current, activeKey) : null
-    const soundingKey = fits ? (pickedOrdinal ? activeKey : leadVoiceKey(current)) : null
+    // Release 2: a picked voice the node serves over HLS sounds itself (a single-track file included).
+    const pickedHls = mobile && fits && !!activeKey && hlsVoice(current, activeKey)
+    const soundingKey = fits ? (pickedOrdinal || pickedHls ? activeKey : (leadVoiceKey(current) ?? hlsLeadKey(current))) : null
     return tracks.map((track) => {
       const key = trackKey(track)
       const picked = key === activeKey
       // 🌐: the browser sounds this very voice — the sounding track here, or the sounding track of a
       // ready release of this quality that the pick switches to (smart switch, see pickVoice).
       const browserCompatible = fileTracks && ((!!soundingKey && key === soundingKey) || !!switchTarget(key, current)
-        || (mobile && fits && !!audioOrdinal(current, key)))
+        || (mobile && fits && (!!audioOrdinal(current, key) || hlsVoice(current, key))))
       return {
         ...track,
         sourceId: current.source_id,
@@ -578,7 +617,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     const fileTracks = !!cur.audio_tracks?.length
     // The voice the browser sounds: the first track of a codec it decodes. A file with no such track
     // (or one this tab heard play silently) has no sounding voice — the codec notice says so before play.
-    const soundingKey = leadVoiceKey(cur)
+    const soundingKey = leadVoiceKey(cur) ?? (mobile ? hlsLeadKey(cur) : null)
     const sounding = soundingKey ? tracks.find((t) => trackKey(t) === soundingKey) : undefined
     if (fileTracks && plain.audioRisk) return { ...plain, playing: null, voiceMatches: true }
     if (!wanted) return { ...plain, playing: (sounding ?? tracks[0])?.value ?? null }
@@ -600,6 +639,28 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     const playing = lead.value
     const note = playing !== wanted.value ? `В браузере прозвучит «${playing}» — основная дорожка раздачи.` : ''
     return { ...plain, playing, voiceMatches: true, note }
+  })
+  /** Only phones outside the Smart TV portal get the R2 transport decision. */
+  const mobilePlaybackPath = computed<TorrentMobilePlayback | null>(() => {
+    if (!(isMobileBrowser() && !isSmartTvClient())) return null
+    const source = browserPlan.value.source
+    if (!source) return null
+    const sourceTracksList = source.audio_tracks ?? []
+    // The transport follows the voice that really sounds (BrowserPlan.playing: the picked voice, or
+    // the release's own lead the plan settles on), so HLS never plays a voice the plan does not name.
+    const voice = browserPlan.value.playing ?? browserPlan.value.wanted
+    const wanted = sourceTracks(source).find((track) => track.value === voice)
+    const wantedKey = wanted ? trackKey(wanted) : null
+    const trackIndex = wantedKey
+      ? sourceTracksList.findIndex((track) => trackKey({ value: audioTrackName(track), language: track.language }) === wantedKey)
+      : -1
+    const audioOrdinal = trackIndex >= 0 ? trackIndex + 1 : 1
+    const path = chooseMobilePlaybackPath({
+      platform: detectMobilePlatform(),
+      fileName: source.file_name,
+      audioCodec: sourceTracksList[audioOrdinal - 1]?.codec,
+    })
+    return { ...path, audioOrdinal }
   })
   // Initialize selectedVoice when selected source changes (page load or quality switch).
   watch(selected, (src) => {
@@ -1160,7 +1221,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
 
   return reactive({
     view, loadError, selected, sources, stage, audioLanguage, activeLanguage, language, season, episode,
-    qualityOptions, languageOptions, voiceOptions, seasonOptions, episodeOptions, showEpisodes, currentEpisode, progress, action, choice, browserPlan, browserChoice,
+    qualityOptions, languageOptions, voiceOptions, seasonOptions, episodeOptions, showEpisodes, currentEpisode, progress, action, choice, browserPlan, browserChoice, mobilePlaybackPath,
     busy, message, error, installPrompt, playerSilent, selectedVoice, audioButtonLabel, proRequired, rebuildPending, toast, clearToast, mobile,
     refresh, pickQuality, pickLanguage, pickVoice, pickSeason, pickEpisode, prepare, discover, restart, rebuild, addToLibrary, launch, retryLaunch, closeInstall, cancelLaunch,
   })

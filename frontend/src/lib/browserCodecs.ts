@@ -12,7 +12,7 @@ export type CodecKind = 'video' | 'audio'
 export type CodecRisk = { label: string; kind: CodecKind }
 export type SilentIssue = CodecKind
 /** Why the player window shows the incompatibility notice (null: codecs named by the release). */
-export type CompatibilityIssue = 'container' | 'codec' | 'pixel' | 'video' | 'audio' | null
+export type CompatibilityIssue = 'container' | 'codec' | 'pixel' | 'video' | 'audio' | 'hls-video' | null
 
 type Hint = { re: RegExp; label: string; kind: CodecKind; mime: readonly string[]; audio?: string }
 
