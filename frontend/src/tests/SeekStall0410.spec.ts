@@ -66,6 +66,25 @@ describe('StreamRecovery seek stall (0.4.10)', () => {
     recovery.reset(0)
     expect(recovery.seeking).toBe(false)
   })
+
+  it('any other reopen during a pending seek takes the seek over: no second, late «seek_stall» reopen', async () => {
+    for (const reason of ['error', 'lease_lost'] as const) {
+      const { recovery, runs, advance } = controller()
+      recovery.setExpectPlaying(true)
+      recovery.noteProgress(600)
+      recovery.noteSeeking(3000)
+      await advance(3000)
+      expect(recovery.trigger(reason)).toBe(true)              // the Range breaks while the seek is pending
+      expect(recovery.seeking).toBe(false)
+      await advance(RECOVERY_DEFAULTS.backoffMs[0])
+      expect(runs).toHaveLength(1)
+      expect(runs[0]).toMatchObject({ reason, position: 3000 })  // reopened around the seek target
+      for (let s = 1; s <= 30; s++) { await advance(1000); recovery.noteProgress(2997 + s) }  // and it plays on
+      expect(recovery.check()).toBe(false)
+      await advance(RECOVERY_DEFAULTS.backoffMs[0])
+      expect(runs).toHaveLength(1)
+    }
+  })
 })
 
 const options = { global: { stubs: { RouterLink: { template: '<a><slot /></a>' } } } }
@@ -122,6 +141,30 @@ describe('TorrentPlayer: a stuck seek reopens the stream at the target (0.4.10)'
     expect(load).toHaveBeenCalledTimes(1)
     state.time = 0; await el().trigger('loadedmetadata')
     expect(state.time).toBe(3000)                              // the target second, not 3000 - rewind
+    w.unmount()
+  })
+
+  it('a stream error in the middle of a seek reopens once and never rewinds the film again later', async () => {
+    const { w, el, state, load } = await playingFilm()
+    state.time = 3000; await el().trigger('seeking')            // the viewer jumps to 50:00
+    await vi.advanceTimersByTimeAsync(3000)
+    state.error = 2; await el().trigger('error')                // the Range breaks before the seek lands
+    expect(w.find('[data-testid="torrent-reconnecting"]').exists()).toBe(true)
+    await vi.advanceTimersByTimeAsync(RECOVERY_DEFAULTS.backoffMs[0])
+    expect(load).toHaveBeenCalledTimes(1)
+    state.error = 0; state.time = 0; await el().trigger('loadedmetadata')
+    const resumed = state.time
+    expect(resumed).toBeGreaterThan(2990)                       // reopened around the target
+    await el().trigger('seeking'); await el().trigger('seeked') // the reopen's own seek (ignored: busy)
+    state.paused = false; await el().trigger('playing')
+    await vi.advanceTimersByTimeAsync(0)
+    for (let s = 1; s <= 30; s++) {                             // and it plays on, well past seekStallMs
+      await vi.advanceTimersByTimeAsync(1000)
+      state.time = resumed + s; await el().trigger('timeupdate')
+    }
+    expect(load).toHaveBeenCalledTimes(1)                       // no late «seek_stall» reopen back to 50:00
+    expect(w.find('[data-testid="torrent-reconnecting"]').exists()).toBe(false)
+    expect(state.time).toBe(resumed + 30)
     w.unmount()
   })
 
