@@ -6,7 +6,9 @@
  * the notice (the page decides what stays on screen).
  */
 import { computed } from 'vue'
-import type { CompatibilityIssue } from '@/lib/browserCodecs'
+import { isMobileBrowser, type CompatibilityIssue } from '@/lib/browserCodecs'
+/** A phone has no KINOSOTA Player: the notice offers another release or browsing anyway, never the app. */
+const mobile = isMobileBrowser()
 const props = withDefaults(defineProps<{
   poster?: string
   /** Codecs named by the release, e.g. «HEVC (H.265) и DTS». */
@@ -64,16 +66,17 @@ const browseLabel = computed(() => {
    <h2 id="compatibility-title">{{ heading }}</h2>
    <p v-if="!voiceOnly" class="compatibility-lead">{{ lead }}</p>
    <p v-if="voiceText" class="compatibility-lead" data-testid="codec-notice-voice">{{ voiceText }}</p>
-   <p>В KINOSOTA Player таких ограничений нет: продолжите просмотр в нём — плеер откроется автоматически, запускать его отдельно на компьютере не нужно.</p>
+   <p v-if="mobile" data-testid="codec-notice-mobile">Выберите другое качество или озвучку: раздачи в MP4 (H.264) со звуком AAC воспроизводятся на любом телефоне.</p>
+   <p v-else>В KINOSOTA Player таких ограничений нет: продолжите просмотр в нём — плеер откроется автоматически, запускать его отдельно на компьютере не нужно.</p>
    <div class="compatibility-actions">
-    <router-link v-if="pro === false" class="primary" to="/profile?tab=billing">Оформить PRO</router-link>
-    <button v-else type="button" class="primary" data-testid="codec-notice-desktop" :disabled="busy" :aria-busy="busy" @click="emit('desktop')">{{ busy ? 'Открываем KINOSOTA Player…' : '▶ Продолжить в KINOSOTA Player' }}</button>
-    <button v-if="canBrowse" type="button" class="secondary" data-testid="codec-notice-browser" @click="emit('browser')">{{ browseLabel }}</button>
+    <router-link v-if="!mobile && pro === false" class="primary" to="/profile?tab=billing">Оформить PRO</router-link>
+    <button v-else-if="!mobile" type="button" class="primary" data-testid="codec-notice-desktop" :disabled="busy" :aria-busy="busy" @click="emit('desktop')">{{ busy ? 'Открываем KINOSOTA Player…' : '▶ Продолжить в KINOSOTA Player' }}</button>
+    <button v-if="canBrowse" type="button" :class="mobile ? 'primary' : 'secondary'" data-testid="codec-notice-browser" @click="emit('browser')">{{ browseLabel }}</button>
    </div>
-   <p v-if="pro === false" class="compatibility-note">KINOSOTA Player — приложение для Windows, macOS и Linux, доступно с подпиской PRO.</p>
+   <p v-if="!mobile && pro === false" class="compatibility-note">KINOSOTA Player — приложение для Windows, macOS и Linux, доступно с подпиской PRO.</p>
    <p v-if="status" class="compatibility-status" role="status">{{ status }}</p>
    <p v-if="error" class="compatibility-error" role="alert">{{ error }}</p>
-   <p class="compatibility-links"><router-link to="/profile#desktop-player">Скачать KINOSOTA Player</router-link><span aria-hidden="true">·</span><router-link to="/player">Подробнее о KINOSOTA Player</router-link></p>
+   <p v-if="!mobile" class="compatibility-links"><router-link to="/profile#desktop-player">Скачать KINOSOTA Player</router-link><span aria-hidden="true">·</span><router-link to="/player">Подробнее о KINOSOTA Player</router-link></p>
   </div>
   <button type="button" class="compatibility-close" aria-label="Закрыть" title="Закрыть" data-testid="codec-notice-close" @click="emit('close')">✕</button>
  </section>
@@ -104,5 +107,5 @@ const browseLabel = computed(() => {
 .compatibility-close{position:absolute;top:12px;right:12px;z-index:1;display:grid;place-items:center;width:36px;height:36px;padding:0;box-sizing:border-box;border:1px solid rgba(255,255,255,.28);border-radius:50%;background:rgba(5,7,9,.55);color:#fff;font:inherit;font-size:16px;line-height:1;cursor:pointer;transition:background .2s ease,border-color .2s ease}
 .compatibility-close:hover{background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.6)}
 .compatibility-close:focus-visible{outline:2px solid #fff;outline-offset:2px}
-@media(max-width:600px){.compatibility{aspect-ratio:auto;min-height:380px;padding:24px 16px}}
+@media(max-width:600px){.compatibility{aspect-ratio:auto;min-height:56.25vw;padding:20px 14px}}
 </style>

@@ -41,7 +41,7 @@ import AdPlaybackContainer from './AdPlaybackContainer.vue'
 import TorrentPlaybackSubscription from './TorrentPlaybackSubscription.vue'
 import PlaybackCompatibility from './PlaybackCompatibility.vue'
 import { torrentPlaybackApi, type StreamChoice, type TorrentPlaybackStatus } from '@/api/torrents'
-import { codecList, containerRisk, missingPicture, soundWatcher, unsupportedCodecs, type CodecRisk, type CompatibilityIssue } from '@/lib/browserCodecs'
+import { codecList, containerRisk, isMobileBrowser, missingPicture, soundWatcher, unsupportedCodecs, type CodecRisk, type CompatibilityIssue } from '@/lib/browserCodecs'
 import { StreamRecovery, isFinalRecoveryError, recoverableMediaError, resumeTarget, type RecoveryAttempt, type RecoveryResult } from '@/lib/streamRecovery'
 import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, fadeInFilm, firstFrameWatcher, holdWarm, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, prefersReducedMotion, type IntroGate } from '@/lib/cinemaIntro'
 const props = withDefaults(defineProps<{
@@ -54,6 +54,11 @@ const props = withDefaults(defineProps<{
   /** Selected source is prepared (wins over torrentStatus when given). */
   ready?: boolean
   choice?: StreamChoice
+  /**
+   * Mobile `?a=N`: 1-based audio track the node leads the stream with (BrowserPlan.audioOrdinal).
+   * null/1 leave the ticket URL untouched, so PC and Smart TV streams never change.
+   */
+  audioOrdinal?: number | null
   /** Release name of the selected source: the codecs it names are checked against this browser. */
   sourceTitle?: string
   /**
@@ -78,6 +83,34 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{retry: []; desktop: []; silent: [kind: 'audio']}>()
 
 const streamUrl = ref<string | null>(null)
+/** Phone/tablet: no «KINOSOTA Player» prompts (there is no desktop player on a phone). */
+const mobile = isMobileBrowser()
+/** The ticket URL with `a=N` for a non-first voice (mobile only, see props.audioOrdinal). */
+function withAudio(url: string, ordinal: number | null | undefined = props.audioOrdinal): string {
+  let parsed: URL
+  try { parsed = new URL(url, window.location.href) } catch { return url }
+  const had = parsed.searchParams.get('a')
+  const want = ordinal && ordinal > 1 ? String(ordinal) : null
+  if (had === want) return url
+  if (want) parsed.searchParams.set('a', want)
+  else parsed.searchParams.delete('a')
+  return parsed.toString()
+}
+watch(() => props.audioOrdinal ?? null, (ordinal) => {
+  // Mobile only (PC/TV always pass null): a new voice reloads the same ticket at the same second.
+  const el = video.value
+  const current = streamUrl.value
+  if (!el || !current) return
+  const next = withAudio(current, ordinal)
+  if (next === current) return
+  const at = el.currentTime
+  const resume = () => {
+    if (at > 0) { try { el.currentTime = at } catch { /* not seekable yet */ } }
+    void el.play().catch(() => {})
+  }
+  el.addEventListener('loadedmetadata', resume, { once: true })
+  streamUrl.value = next
+})
 /** Background read-ahead of the held film (holdFilm), aborted on play / reset / unmount. */
 let holdAbort: AbortController | null = null
 const streamError = ref('')
@@ -221,7 +254,7 @@ async function startPlayback(force = false) {
     ignoreSilent = false
     resetRecovery()
     playingSourceId = ticket.source_id ?? null
-    streamUrl.value = ticket.stream_url
+    streamUrl.value = withAudio(ticket.stream_url)
   } catch (e) {
     if (id !== launchId) return
     launching.value = false
@@ -319,7 +352,7 @@ async function runRecovery(attempt: RecoveryAttempt): Promise<RecoveryResult> {
       const choice = { ...(props.choice ?? {}), ...(playingSourceId ? { source_id: playingSourceId } : {}) }
       const ticket = await torrentPlaybackApi.playbackTicket(props.kind, props.tmdbId, choice)
       if (id !== launchId) return true
-      streamUrl.value = ticket.stream_url
+      streamUrl.value = withAudio(ticket.stream_url)
     } catch (error) {
       if (id !== launchId) return true
       logRecovery('stream refresh failed', { attempt: attempt.attempt, status: (error as { status?: number } | null)?.status ?? 0 })
@@ -709,13 +742,13 @@ defineExpose({ startPlayback, playInBrowser })
             {{ streamLoading ? 'Подготовка…' : '▶ Смотреть в браузере' }}
           </button>
           <p v-if="browserNote" class="player-note" data-testid="browser-note">{{ browserNote }}</p>
-          <p class="player-note">Максимальное качество и все аудиодорожки — в приложении KINOSOTA Player.</p>
+          <p v-if="!mobile" class="player-note">Максимальное качество и все аудиодорожки — в приложении KINOSOTA Player.</p>
         </div>
       </div>
       <div v-if="voiceNotice && !issue" class="voice-banner" role="status" data-testid="voice-banner">
         <p v-if="voiceNotice.browser" class="voice-banner-text">В браузере звучит: <b>«{{ voiceNotice.playing }}»</b><span class="voice-banner-globe" title="Звучит в браузере" data-testid="voice-banner-globe"><Globe :size="14" aria-hidden="true" /></span>. Чтобы слушать выбранную озвучку <b>«{{ voiceNotice.wanted }}»</b>, откройте в KINOSOTA Player</p>
         <p v-else class="voice-banner-text" data-testid="voice-banner-silent">В браузере звучит только дорожка <b>«{{ voiceNotice.playing }}»</b>, и звук этой раздачи браузер не гарантирует. Чтобы слушать выбранную озвучку <b>«{{ voiceNotice.wanted }}»</b>, откройте в KINOSOTA Player</p>
-        <button type="button" class="voice-banner-desktop" data-testid="voice-banner-desktop" :disabled="launchBusy" @click="emit('desktop')">Продолжить в KINOSOTA Player</button>
+        <button v-if="!mobile" type="button" class="voice-banner-desktop" data-testid="voice-banner-desktop" :disabled="launchBusy" @click="emit('desktop')">Продолжить в KINOSOTA Player</button>
       </div>
     </template>
   </section>
@@ -752,7 +785,9 @@ defineExpose({ startPlayback, playInBrowser })
 .voice-banner-desktop:focus-visible{outline:2px solid #fff;outline-offset:3px}
 .status-hint{font-size:14px;color:#9ce8d7;margin:0 0 8px}
 .stream-error{color:#ff6b6b;font-size:14px;margin:0 0 8px}
-@media(max-width:600px){.torrent-player-state{aspect-ratio:auto;min-height:400px;padding:24px 16px}}
+@media(max-width:600px){.torrent-player-state{aspect-ratio:auto;min-height:56.25vw;padding:20px 14px}}
+/* Phones/tablets in portrait: a true 16:9 frame (the 360 px floor letterboxed the film on a 390 px screen). */
+@media(max-width:767px){.torrent-video-wrap{min-height:0}}
 .torrent-player-state.is-compact{aspect-ratio:auto;min-height:96px;padding:24px}
 .torrent-player-ready{position:relative;overflow:hidden;isolation:isolate}
 .player-backdrop{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:-2;opacity:.45}
