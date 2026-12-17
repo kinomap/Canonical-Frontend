@@ -135,7 +135,13 @@ describe('TorrentPlayer mobile HLS', () => {
     const hls = hlsState.instances[0]
     await w.setProps({ mobilePlaybackPath: { ...path, audioOrdinal: 3 } })
     await flushPromises()
-    expect(hls.loadSource).toHaveBeenLastCalledWith(expect.stringContaining('/hls/token/main.m3u8?a=3&caps=ac3%2Ceac3&start=125'))
+    // hls.js re-applies its configured startPosition on loadSource(): a new instance starts at the second.
+    expect(hls.destroy).toHaveBeenCalledTimes(1)
+    expect(hlsState.instances).toHaveLength(2)
+    const next = hlsState.instances[1]
+    expect(next.options.startPosition).toBe(125)
+    expect(next.loadSource).toHaveBeenLastCalledWith(expect.stringContaining('/hls/token/main.m3u8?a=3&caps=ac3%2Ceac3&start=125'))
+    expect(next.attachMedia).toHaveBeenCalledWith(video)
     expect(api.playbackTicket).toHaveBeenCalledTimes(1)
     await w.get('video.torrent-video').trigger('loadedmetadata')
     expect(time).toBe(125)
@@ -170,7 +176,8 @@ describe('TorrentPlayer mobile HLS', () => {
     await w.get('video.torrent-video').trigger('loadedmetadata')
     await w.get('video.torrent-video').trigger('playing')
     await flushPromises()
-    expect(hlsState.instances[0].loadSource).toHaveBeenLastCalledWith(expect.stringContaining('&start=117'))
+    expect(hlsState.instances.at(-1).loadSource).toHaveBeenLastCalledWith(expect.stringContaining('&start=117'))
+    expect(hlsState.instances.at(-1).options.startPosition).toBe(117)
 
     time = 120
     await w.get('video.torrent-video').trigger('timeupdate')
@@ -181,20 +188,182 @@ describe('TorrentPlayer mobile HLS', () => {
     expect(api.playbackTicket).toHaveBeenLastCalledWith('movie', 42, { source_id: 'source' }, undefined, {
       mobile_hls: true, needs_transcode: true, start_seconds: 117,
     })
-    expect(hlsState.instances[0].loadSource).toHaveBeenLastCalledWith(expect.stringContaining('/hls/fresh/main.m3u8?a=2&caps=ac3%2Ceac3&start=117'))
+    expect(hlsState.instances.at(-1).loadSource).toHaveBeenLastCalledWith(expect.stringContaining('/hls/fresh/main.m3u8?a=2&caps=ac3%2Ceac3&start=117'))
+    expect(hlsState.instances.at(-1).options.startPosition).toBe(117)
+    expect(hlsState.instances.slice(0, -1).every((instance) => instance.destroy.mock.calls.length === 1)).toBe(true)
     w.unmount()
   })
 
-  it('a native iOS HLS video error falls back to the progressive ticket URL', async () => {
+  it('a native iOS HLS video error falls back to the progressive ticket URL with the banner', async () => {
+    const probe = vi.fn(async () => ({ ok: false, status: 503 }))
+    vi.stubGlobal('fetch', probe)
     const w = await player(IPHONE)
     const video = w.get('video.torrent-video').element as HTMLVideoElement
     let time = 42
     Object.defineProperty(video, 'currentTime', { configurable: true, get: () => time, set: (value: number) => { time = value } })
     await w.get('video.torrent-video').trigger('error')
     await flushPromises()
+    // WebKit's native HLS reports no HTTP status: the playlist is asked once for it.
+    expect(probe).toHaveBeenCalledWith(expect.stringContaining('/hls/token/main.m3u8?a=2'), { cache: 'no-store', credentials: 'omit' })
     expect(w.get('video.torrent-video').attributes('src')).toBe(`${STREAM}?a=2`)
+    expect(w.get('[data-testid="hls-fallback-banner"]').text()).toContain('Режим для телефона сейчас занят — фильм идёт в обычном режиме.')
     await w.get('video.torrent-video').trigger('loadedmetadata')
     expect(time).toBe(42)
+    w.unmount()
+  })
+
+  it('iOS 415 hls_unsupported_codec says so honestly and never retries progressively', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 415 })))
+    const w = await player(IPHONE)
+    await w.get('video.torrent-video').trigger('error')
+    await flushPromises()
+    expect(w.find('video.torrent-video').exists()).toBe(false)
+    expect(w.text()).toContain('Видеокодек этой раздачи (например, VC-1, MPEG-2 или XviD) в браузере телефона не воспроизводится.')
+    expect(w.find('[data-testid="hls-fallback-banner"]').exists()).toBe(false)
+    expect(w.find('[data-testid="codec-notice-browser"]').exists()).toBe(false)
+    expect(w.find('[data-testid="codec-notice-mobile"]').exists()).toBe(true)
+    expect(api.playbackTicket).toHaveBeenCalledTimes(1)
+    w.unmount()
+  })
+
+  it('Android 415 from hls.js says so honestly without a progressive fallback', async () => {
+    const w = await player()
+    hlsState.instances[0].handler?.('hlsError', { fatal: true, response: { code: 415 } })
+    await flushPromises()
+    expect(w.find('video.torrent-video').exists()).toBe(false)
+    expect(w.text()).toContain('Видеокодек этой раздачи')
+    expect(hlsState.instances[0].destroy).toHaveBeenCalled()
+    w.unmount()
+  })
+
+  it.each([
+    [422, 'Эту раздачу не удалось подготовить для телефона — фильм идёт в обычном режиме.'],
+    [503, 'Режим для телефона сейчас занят — фильм идёт в обычном режиме.'],
+    [0, 'Режим для телефона не запустился — фильм идёт в обычном режиме.'],
+  ])('Android start failure %s falls back to progressive ?a=N with an honest banner', async (code, text) => {
+    const w = await player()
+    hlsState.instances[0].handler?.('hlsError', { fatal: true, response: { code } })
+    await flushPromises()
+    expect(w.get('video.torrent-video').attributes('src')).toBe(`${STREAM}?a=2`)
+    expect(w.get('[data-testid="hls-fallback-banner"]').text()).toContain(text)
+    w.unmount()
+  })
+
+  it('an hls_available: false ticket shows the busy banner over progressive playback', async () => {
+    const w = await player(ANDROID, path, ticket({ hls_url: null, hls_available: false }))
+    expect(w.get('video.torrent-video').attributes('src')).toBe(`${STREAM}?a=2`)
+    expect(w.get('[data-testid="hls-fallback-banner"]').text()).toContain('Режим для телефона сейчас занят')
+    w.unmount()
+  })
+
+  it('a fatal hls.js error after playback reconnects over HLS instead of falling back', async () => {
+    const w = await player()
+    const video = w.get('video.torrent-video').element as HTMLVideoElement
+    let time = 0
+    Object.defineProperties(video, {
+      currentTime: { configurable: true, get: () => time, set: (value: number) => { time = value } },
+      paused: { configurable: true, value: false },
+      videoWidth: { configurable: true, value: 1920 },
+      videoHeight: { configurable: true, value: 1080 },
+      duration: { configurable: true, value: 3600 },
+      play: { configurable: true, value: vi.fn(() => Promise.resolve()) },
+      load: { configurable: true, value: vi.fn() },
+    })
+    await w.get('video.torrent-video').trigger('loadedmetadata')
+    await w.get('video.torrent-video').trigger('playing')
+    time = 1
+    await w.get('video.torrent-video').trigger('timeupdate')
+    time = 300
+    await w.get('video.torrent-video').trigger('timeupdate')
+    vi.useFakeTimers()
+    hlsState.instances[0].handler?.('hlsError', { fatal: true, response: { code: 0 } })
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    const next = hlsState.instances.at(-1)
+    expect(hlsState.instances.length).toBeGreaterThan(1)
+    expect(next.options.startPosition).toBe(297)
+    expect(next.loadSource).toHaveBeenLastCalledWith(expect.stringContaining('/hls/token/main.m3u8?a=2&caps=ac3%2Ceac3&start=297'))
+    expect(w.get('video.torrent-video').attributes('src')).toBeUndefined()
+    expect(w.find('[data-testid="hls-fallback-banner"]').exists()).toBe(false)
+    vi.useRealTimers()
+    w.unmount()
+  })
+
+  it('a voice switch from HLS to a progressive voice leaves HLS at the same second', async () => {
+    const w = await player()
+    const video = w.get('video.torrent-video').element as HTMLVideoElement
+    let time = 610
+    const load = vi.fn()
+    Object.defineProperties(video, {
+      currentTime: { configurable: true, get: () => time, set: (value: number) => { time = value } },
+      paused: { configurable: true, value: false },
+      play: { configurable: true, value: vi.fn(() => Promise.resolve()) },
+      load: { configurable: true, value: load },
+    })
+    await w.setProps({ audioOrdinal: 3, mobilePlaybackPath: { mode: 'progressive', caps: 'ac3,eac3', needsTranscode: false, audioOrdinal: 3 } })
+    await flushPromises()
+    expect(hlsState.instances[0].destroy).toHaveBeenCalledTimes(1)
+    expect(hlsState.instances).toHaveLength(1)
+    expect(w.get('video.torrent-video').attributes('src')).toBe(`${STREAM}?a=3`)
+    expect(load).toHaveBeenCalled()
+    expect(api.playbackTicket).toHaveBeenCalledTimes(1)
+    time = 0
+    await w.get('video.torrent-video').trigger('loadedmetadata')
+    expect(time).toBe(610)
+    w.unmount()
+  })
+
+  it('a progressive launch asks a fresh HLS ticket for a voice that needs HLS, at the same second', async () => {
+    const progressive = { mode: 'progressive' as const, caps: 'ac3,eac3', needsTranscode: false, audioOrdinal: 1 }
+    const w = await player(ANDROID, progressive as unknown as typeof path, ticket({ hls_url: null, hls_available: false }))
+    expect(w.get('video.torrent-video').attributes('src')).toBe(STREAM)
+    expect(w.find('[data-testid="hls-fallback-banner"]').exists()).toBe(false)
+    const video = w.get('video.torrent-video').element as HTMLVideoElement
+    let time = 905
+    Object.defineProperties(video, {
+      currentTime: { configurable: true, get: () => time, set: (value: number) => { time = value } },
+      paused: { configurable: true, value: false },
+      play: { configurable: true, value: vi.fn(() => Promise.resolve()) },
+      load: { configurable: true, value: vi.fn() },
+    })
+    api.playbackTicket.mockResolvedValueOnce(ticket())
+    await w.setProps({ mobilePlaybackPath: path })
+    await flushPromises()
+    expect(api.playbackTicket).toHaveBeenLastCalledWith('movie', 42, { source_id: 'source' }, undefined, {
+      mobile_hls: true, needs_transcode: true, start_seconds: 905,
+    })
+    expect(hlsState.instances).toHaveLength(1)
+    expect(hlsState.instances[0].options.startPosition).toBe(905)
+    expect(hlsState.instances[0].loadSource).toHaveBeenCalledWith(expect.stringContaining('/hls/token/main.m3u8?a=2&caps=ac3%2Ceac3&start=905'))
+    w.unmount()
+  })
+
+  it('iOS native HLS re-seeks once when a source change snaps back from the resume second', async () => {
+    const w = await player(IPHONE)
+    const video = w.get('video.torrent-video').element as HTMLVideoElement
+    let time = 125
+    Object.defineProperties(video, {
+      currentTime: { configurable: true, get: () => time, set: (value: number) => { time = value } },
+      paused: { configurable: true, value: false },
+      seeking: { configurable: true, value: false },
+      readyState: { configurable: true, value: 4 },
+      play: { configurable: true, value: vi.fn(() => Promise.resolve()) },
+      load: { configurable: true, value: vi.fn() },
+    })
+    await w.setProps({ mobilePlaybackPath: { ...path, audioOrdinal: 3 } })
+    await flushPromises()
+    expect(w.get('video.torrent-video').attributes('src')).toContain('/hls/token/main.m3u8?a=3&caps=ac3%2Ceac3&start=125')
+    time = 0
+    await w.get('video.torrent-video').trigger('loadedmetadata')
+    expect(time).toBe(125)
+    time = 0 // WebKit started the playlist from its first segment anyway
+    await w.get('video.torrent-video').trigger('timeupdate')
+    expect(time).toBe(125)
+    time = 126
+    await w.get('video.torrent-video').trigger('timeupdate')
+    time = 3 // a seek of the viewer afterwards is left alone
+    await w.get('video.torrent-video').trigger('timeupdate')
+    expect(time).toBe(3)
     w.unmount()
   })
 

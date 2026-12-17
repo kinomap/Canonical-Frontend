@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { chooseMobilePlaybackPath, normalizeAudioCodec, type MobilePlaybackProbes } from '@/lib/mobilePlaybackPath'
+import { chooseMobilePlaybackPath, hlsServesAudio, normalizeAudioCodec, type MobilePlaybackProbes } from '@/lib/mobilePlaybackPath'
 
 const androidProbes = (supported: string[] = ['ac-3', 'ec-3']): MobilePlaybackProbes => ({
   mediaSourceAvailable: true,
@@ -50,11 +50,24 @@ describe('DESIGN 2.1 mobile playback path', () => {
     ['mkv', 'ac3', false],
     ['mkv', 'eac3', false],
     ['webm', 'mp3', false],
-    ['unknown', 'aac', false],
   ] as const)('iOS %s + %s uses HLS and advertises native Dolby caps', (container, audioCodec, needsTranscode) => {
-    const fileName = container === 'unknown' ? 'movie.bin' : `movie.${container}`
-    expect(chooseMobilePlaybackPath({ platform: 'ios', fileName, audioCodec, probes: iosProbes() }))
+    expect(chooseMobilePlaybackPath({ platform: 'ios', fileName: `movie.${container}`, audioCodec, probes: iosProbes() }))
       .toEqual({ mode: 'hls', caps: 'ac3,eac3', needsTranscode })
+  })
+
+  // The node indexes only Matroska Cues / MP4 moov: AVI, TS or a name without extension would end in
+  // 422 hls_no_index, so they keep the Release 1 progressive path (and its honest container notice).
+  it.each(['movie.bin', 'movie.avi', 'movie.ts', 'movie'])('iOS %s stays progressive (no HLS index possible)', (fileName) => {
+    expect(chooseMobilePlaybackPath({ platform: 'ios', fileName, audioCodec: 'dts', probes: iosProbes() }).mode).toBe('progressive')
+  })
+
+  it.each(['movie.avi', 'movie.ts'])('Android %s + AC-3 stays progressive (no HLS index possible)', (fileName) => {
+    expect(chooseMobilePlaybackPath({ platform: 'android', fileName, audioCodec: 'ac3', probes: androidProbes() }).mode).toBe('progressive')
+  })
+
+  it('knows which codecs the node serves over HLS with sound', () => {
+    for (const codec of ['AAC', 'mp3', 'AC-3', 'E-AC-3', 'DTS-HD MA', 'TrueHD', 'LPCM', 'opus', 'flac', 'vorbis']) expect(hlsServesAudio(codec)).toBe(true)
+    for (const codec of [null, undefined, '', 'mystery-codec']) expect(hlsServesAudio(codec)).toBe(false)
   })
 
   it.each(['dts', 'truehd', 'pcm', 'opus', 'flac', 'vorbis'])('iOS MP4 + %s uses HLS with AAC transcode', (audioCodec) => {

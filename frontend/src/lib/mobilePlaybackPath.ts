@@ -20,6 +20,13 @@ export type MobilePlaybackPathInput = {
 
 type MediaSourceLike = { isTypeSupported?: (mime: string) => boolean }
 
+/**
+ * Audio codecs the node serves over HLS (kinomap/node 2.4.0): copied when the phone decodes them
+ * (AAC / MP3, AC-3 / E-AC-3 advertised in `caps`), otherwise transcoded to AAC. Anything else (an
+ * unknown codec, rows cached before the codec parser) is no proof of sound.
+ */
+export const HLS_AUDIO_CODECS: ReadonlySet<string> = new Set(['aac', 'mp3', 'ac3', 'eac3', 'dts', 'truehd', 'pcm', 'opus', 'flac', 'vorbis'])
+
 /** Normalize parser aliases and release labels to the short names used by browserCodecs. */
 export function normalizeAudioCodec(codec: string | null | undefined): string | null {
   const value = String(codec ?? '').trim().toLowerCase()
@@ -65,6 +72,10 @@ function defaultProbes(): Required<MobilePlaybackProbes> {
   }
 }
 
+/**
+ * The container of the file: the node builds its HLS index only from Matroska Cues and MP4 moov,
+ * so 'unknown' (AVI, TS, no extension…) never takes the HLS path (it would end in 422 hls_no_index).
+ */
 function containerOf(fileName: string | null | undefined): 'mp4' | 'matroska' | 'unknown' {
   const match = /\.([a-z0-9]{2,5})\s*$/i.exec(String(fileName ?? '').slice(-400))
   const extension = match?.[1]?.toLowerCase()
@@ -98,7 +109,7 @@ export function chooseMobilePlaybackPath(input: MobilePlaybackPathInput): Mobile
     if (mseSupports('audio/mp4; codecs="ec-3"')) caps.push('eac3')
     const hlsAudio = new Set(['ac3', 'eac3', 'dts', 'truehd', 'pcm'])
     const hlsAvailable = probes.mediaSourceAvailable
-    const mode = hlsAvailable && codec !== null && hlsAudio.has(codec) ? 'hls' : 'progressive'
+    const mode = hlsAvailable && container !== 'unknown' && codec !== null && hlsAudio.has(codec) ? 'hls' : 'progressive'
     return {
       mode,
       caps: caps.join(','),
@@ -109,18 +120,19 @@ export function chooseMobilePlaybackPath(input: MobilePlaybackPathInput): Mobile
   if (canPlay('audio/mp4; codecs="ac-3"')) caps.push('ac3')
   if (canPlay('audio/mp4; codecs="ec-3"')) caps.push('eac3')
   const nativeHls = canPlay('application/vnd.apple.mpegurl')
+  // WebKit never opens Matroska (HLS remuxes it), and MP4 goes over HLS only for a codec iOS cannot decode.
   const hlsAudio = new Set(['dts', 'truehd', 'pcm', 'opus', 'flac', 'vorbis'])
-  const progressiveMp4Audio = new Set(['aac', 'ac3', 'eac3', 'mp3'])
-  const mode: MobilePlaybackMode = !nativeHls
-    ? 'progressive'
-    : hlsAudio.has(codec ?? '') || container !== 'mp4'
-      ? 'hls'
-      : container === 'mp4' && (codec === null || progressiveMp4Audio.has(codec))
-        ? 'progressive'
-        : 'progressive'
+  const mode: MobilePlaybackMode = nativeHls && (container === 'matroska' || (container === 'mp4' && hlsAudio.has(codec ?? '')))
+    ? 'hls'
+    : 'progressive'
   return {
     mode,
     caps: caps.join(','),
     needsTranscode: mode === 'hls' && codec !== 'aac' && codec !== 'mp3' && !caps.includes(codec ?? ''),
   }
+}
+
+/** The phone plays this audio codec over the node's HLS path with sound (copy or AAC transcode). */
+export function hlsServesAudio(codec: string | null | undefined): boolean {
+  return HLS_AUDIO_CODECS.has(normalizeAudioCodec(codec) ?? '')
 }

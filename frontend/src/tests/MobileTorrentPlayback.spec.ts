@@ -10,7 +10,7 @@ import View from '@/views/TorrentCatalogView.vue'
 import {torrentsApi,torrentPlaybackApi} from '@/api/torrents'
 import {openDeepLink,driveLaunch} from '@/lib/desktopLaunch'
 import {isMobileBrowser,resetAudioCodecKnowledge} from '@/lib/browserCodecs'
-import {audioOrdinal} from '@/composables/useTorrentWatch'
+import {audioOrdinal,browserAudioRisk,hlsTrack,markBrowserSilent,phonePlayablePick,releaseBrowserCompatible,resetBrowserSilence} from '@/composables/useTorrentWatch'
 vi.mock('@/api/torrents',async original=>({...await original<any>(),torrentsApi:{access:vi.fn(),list:vi.fn(),genres:vi.fn(),detail:vi.fn()},torrentPlaybackApi:{sources:vi.fn(),prepareSource:vi.fn(),discover:vi.fn(),desktopLaunch:vi.fn(),launchStatus:vi.fn(),playbackTicket:vi.fn(),preparationStatus:vi.fn()}}))
 vi.mock('@/lib/desktopLaunch',async original=>({...await original<any>(),openDeepLink:vi.fn(),driveLaunch:vi.fn()}))
 
@@ -118,6 +118,88 @@ describe('torrent «Смотреть» on a phone',()=>{
   await pickVoice(w,'LeDoyen')
   await w.find('[data-testid="watch-button"]').trigger('click');await flushPromises()
   expect(torrentPlaybackApi.playbackTicket).toHaveBeenCalledWith('movie',1,{source_id:'s-dts',season:null,episode:null},undefined,{mobile_hls:true,needs_transcode:true})
+ })
+})
+
+/** AC-3 only: progressive playback on Android is silent, the node's HLS gives it an AAC voice. */
+const ac3Only=src({source_id:'s-ac3',file_name:'Film.2026.mkv',audio_tracks:[t(1,'ru','Дубляж','ac3',6)]})
+/** Dub in AC-3 first, an AAC voice second (Chrome plays the AAC one without ?a=N). */
+const ac3First=src({source_id:'s-ac3-aac',file_name:'Film.2026.mkv',audio_tracks:[t(1,'ru','Дубляж','ac3',6),t(2,'en','Original','aac')]})
+/** MKV with AAC: WebKit never opens Matroska, HLS remuxes it. */
+const mkvAac=src({source_id:'s-mkv',file_name:'Film.2026.mkv',audio_tracks:[t(1,'ru','Дубляж','aac')]})
+const mp4Aac=src({source_id:'s-mp4',file_name:'Film.2026.mp4',audio_tracks:[t(1,'ru','Дубляж','aac')]})
+const mse=()=>vi.stubGlobal('MediaSource',{isTypeSupported:()=>false})
+const nativeHls=()=>vi.spyOn(HTMLMediaElement.prototype,'canPlayType').mockImplementation((type:string)=>type.includes('mpegurl')?'maybe':'')
+
+describe('Release 2: phones count the node\'s HLS as browser playback (TZ §1.B)',()=>{
+ afterEach(()=>{vi.restoreAllMocks();resetBrowserSilence();window.history.replaceState({},'','/')})
+ it('Android with MSE: an AC-3-only MKV plays with sound, picks its own voice and warns of nothing',()=>{
+  phone(ANDROID);mse()
+  expect(hlsTrack(ac3Only as any,ac3Only.audio_tracks[0])).toBe(true)
+  expect(releaseBrowserCompatible(ac3Only as any)).toBe(true)
+  expect(browserAudioRisk(ac3Only as any)).toBe('')
+  expect(audioOrdinal(ac3First as any,'ru:дубляж')).toBe(1)
+  expect(audioOrdinal(dtsSecond as any,'uk:ledoyen')).toBeNull() // no file_name: no container proof, no HLS
+  expect(audioOrdinal({...dtsSecond,file_name:'Film.2026.mkv'} as any,'uk:ledoyen')).toBe(2)
+ })
+ it('Android without MSE keeps the Release 1 answers',()=>{
+  phone(ANDROID)
+  expect(hlsTrack(ac3Only as any,ac3Only.audio_tracks[0])).toBe(false)
+  expect(releaseBrowserCompatible(ac3Only as any)).toBe(false)
+  expect(browserAudioRisk(ac3Only as any)).toBe('Dolby Digital (AC-3)')
+  expect(audioOrdinal(ac3First as any,'ru:дубляж')).toBeNull()
+ })
+ it('iPhone with native HLS: an MKV release plays and the automatic pick no longer yields to MP4',()=>{
+  phone(IPHONE);nativeHls()
+  expect(releaseBrowserCompatible(mkvAac as any)).toBe(true)
+  expect(phonePlayablePick(mkvAac as any,[mkvAac,mp4Aac] as any,{},true)?.source_id).toBe('s-mkv')
+ })
+ it('iPhone without native HLS keeps the Release 1 MKV → MP4 yield',()=>{
+  phone(IPHONE)
+  expect(releaseBrowserCompatible(mkvAac as any)).toBe(false)
+  expect(phonePlayablePick(mkvAac as any,[mkvAac,mp4Aac] as any,{},true)?.source_id).toBe('s-mp4')
+ })
+ it('a release this tab heard play silently stays silent for HLS too',async()=>{
+  phone(ANDROID);mse()
+  markBrowserSilent('s-ac3',null)
+  expect(releaseBrowserCompatible(ac3Only as any)).toBe(false)
+  expect(browserAudioRisk(ac3Only as any)).toBe('Dolby Digital (AC-3)')
+ })
+ it('PC and /tv never take the HLS rules, MediaSource or not',()=>{
+  vi.stubGlobal('navigator',{userAgent:WINDOWS,maxTouchPoints:0});mse()
+  expect(hlsTrack(ac3Only as any,ac3Only.audio_tracks[0])).toBe(false)
+  expect(releaseBrowserCompatible(ac3Only as any)).toBe(false)
+  expect(browserAudioRisk(ac3Only as any)).toBe('Dolby Digital (AC-3)')
+  expect(audioOrdinal(ac3First as any,'ru:дубляж')).toBeNull()
+  window.history.replaceState({},'','/tv/torrents/movie/1')
+  vi.stubGlobal('navigator',{userAgent:'Mozilla/5.0 (Linux; Android 11; SMART-TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36',maxTouchPoints:0})
+  expect(hlsTrack(ac3Only as any,ac3Only.audio_tracks[0])).toBe(false)
+ })
+ it('the voice list shows the AC-3 voice as browser-playable, with no «без звука» warning, and asks for HLS',async()=>{
+  phone(ANDROID);mse()
+  vi.mocked(torrentPlaybackApi.playbackTicket).mockResolvedValue({stream_url:'https://torrent-node-1.scenrix.com/stream/token',hls_url:null,hls_available:false,expires_at:'x'} as any)
+  const w=await at([ac3Only])
+  await openVoices(w)
+  expect(voiceItem('Дубляж')?.querySelector('[data-testid="audio-browser-badge"]')).toBeTruthy()
+  expect(document.body.querySelector('[data-testid="audio-browser-silent"]')).toBeNull()
+  await w.find('[data-testid="watch-button"]').trigger('click');await flushPromises()
+  expect(torrentPlaybackApi.playbackTicket).toHaveBeenCalledWith('movie',1,{source_id:'s-ac3',season:null,episode:null},undefined,{mobile_hls:true,needs_transcode:true})
+ })
+ it('picking the AC-3 dub over the AAC lead takes HLS with that very track',async()=>{
+  phone(ANDROID);mse()
+  vi.mocked(torrentPlaybackApi.playbackTicket).mockResolvedValue({stream_url:'https://torrent-node-1.scenrix.com/stream/token',hls_url:null,hls_available:false,expires_at:'x'} as any)
+  const w=await at([ac3First])
+  await pickVoice(w,'Дубляж')
+  expect(document.body.querySelector('[data-testid="audio-browser-mismatch"]')).toBeNull()
+  await w.find('[data-testid="watch-button"]').trigger('click');await flushPromises()
+  expect(torrentPlaybackApi.playbackTicket).toHaveBeenCalledWith('movie',1,{source_id:'s-ac3-aac',season:null,episode:null},undefined,{mobile_hls:true,needs_transcode:true})
+ })
+ it('the AAC voice of the same release stays progressive (no HLS slot spent)',async()=>{
+  phone(ANDROID);mse()
+  const w=await at([ac3First])
+  await pickVoice(w,'Original')
+  await w.find('[data-testid="watch-button"]').trigger('click');await flushPromises()
+  expect(vi.mocked(torrentPlaybackApi.playbackTicket).mock.calls.at(-1)).toEqual(['movie',1,{source_id:'s-ac3-aac',season:null,episode:null}])
  })
 })
 
