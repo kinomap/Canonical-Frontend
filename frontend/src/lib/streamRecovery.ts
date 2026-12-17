@@ -231,7 +231,11 @@ export class StreamRecovery {
     const attempt = this.attempts.length
     const delay = this.opts.backoffMs[Math.min(attempt - 1, this.opts.backoffMs.length - 1)]
     const position = reason === 'seek_stall' && this.seekTarget !== null ? this.seekTarget : this.lastPosition
-    if (reason === 'seek_stall') this.seekTarget = null  // The reopen lands it (or fails and retries from there).
+    // Any reopen supersedes a pending seek: it reopens at `position`, which already is the seek target (noteSeeking
+    // moved it there), and the players ignore the seeking / seeked of a reopen. A seek clock left running after an
+    // «error» / «lease_lost» reopen would fire a second, spurious «seek_stall» reopen ~seekStallMs after the
+    // original seek and rewind a film that already plays again (0.4.10 audit).
+    this.seekTarget = null
     const refresh = attempt >= this.opts.refreshFrom || REFRESH_AT_ONCE.has(reason)
     this.recoveredFrom = position
     this.pending = this.schedule(() => { void this.execute({ attempt, reason, position, refresh }) }, delay)
