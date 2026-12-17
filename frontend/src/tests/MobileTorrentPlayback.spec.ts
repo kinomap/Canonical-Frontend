@@ -110,6 +110,15 @@ describe('torrent «Смотреть» on a phone',()=>{
   expect(audioOrdinal(twoVoices as any,'uk:ledoyen')).toBe(2)
   expect(audioOrdinal(twoVoices as any,'ru:дубляж')).toBe(1)
  })
+ it('an unsupported selected phone voice requests HLS and the selected transcode mode',async()=>{
+  phone(ANDROID)
+  vi.stubGlobal('MediaSource',{isTypeSupported:()=>false})
+  vi.mocked(torrentPlaybackApi.playbackTicket).mockResolvedValue({stream_url:'https://torrent-node-1.scenrix.com/stream/token',hls_url:null,hls_available:false,expires_at:'x'} as any)
+  const w=await at([{...dtsSecond,file_name:'Film.2026.mkv'}])
+  await pickVoice(w,'LeDoyen')
+  await w.find('[data-testid="watch-button"]').trigger('click');await flushPromises()
+  expect(torrentPlaybackApi.playbackTicket).toHaveBeenCalledWith('movie',1,{source_id:'s-dts',season:null,episode:null},undefined,{mobile_hls:true,needs_transcode:true})
+ })
 })
 
 describe('desktop is unchanged',()=>{

@@ -22,6 +22,8 @@ import { useLibrary } from '@/stores/library'
 import { LAUNCH_PHASE_TEXT, driveLaunch, openDeepLink, reusableLaunch } from '@/lib/desktopLaunch'
 import { hideCinemaPrestart, isCinemaPrestartCompact, showCinemaPrestart } from '@/composables/useCinemaPrestart'
 import { audioCodecLabel, audioCodecPlayable, codecList, containerRisk, isMobileBrowser, markCodecSilent, matroskaPlayable, unsupportedCodecs } from '@/lib/browserCodecs'
+import { chooseMobilePlaybackPath, detectMobilePlatform, type MobilePlaybackSelection } from '@/lib/mobilePlaybackPath'
+import { isSmartTvClient } from '@/lib/tvClient'
 
 /** Live refresh while something moves (the reference re-reads every 2–3 s). */
 export const POLL_MS = PREP_POLL_MS
@@ -92,6 +94,8 @@ export type BrowserPlan = {
    */
   audioOrdinal: number | null
 }
+/** The R2 transport choice plus the selected file track's 1-based ordinal (also for transcodes). */
+export type TorrentMobilePlayback = MobilePlaybackSelection
 export type WatchAction =
   | 'checking' | 'subscribe' | 'loading' | 'retry' | 'library' | 'discover'
   | 'prepare' | 'wait' | 'stalled' | 'missing' | 'launch'
@@ -600,6 +604,25 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     const playing = lead.value
     const note = playing !== wanted.value ? `В браузере прозвучит «${playing}» — основная дорожка раздачи.` : ''
     return { ...plain, playing, voiceMatches: true, note }
+  })
+  /** Only phones outside the Smart TV portal get the R2 transport decision. */
+  const mobilePlaybackPath = computed<TorrentMobilePlayback | null>(() => {
+    if (!(isMobileBrowser() && !isSmartTvClient())) return null
+    const source = browserPlan.value.source
+    if (!source) return null
+    const sourceTracksList = source.audio_tracks ?? []
+    const wanted = sourceTracks(source).find((track) => track.value === browserPlan.value.wanted)
+    const wantedKey = wanted ? trackKey(wanted) : null
+    const trackIndex = wantedKey
+      ? sourceTracksList.findIndex((track) => trackKey({ value: audioTrackName(track), language: track.language }) === wantedKey)
+      : -1
+    const audioOrdinal = trackIndex >= 0 ? trackIndex + 1 : 1
+    const path = chooseMobilePlaybackPath({
+      platform: detectMobilePlatform(),
+      fileName: source.file_name,
+      audioCodec: sourceTracksList[audioOrdinal - 1]?.codec,
+    })
+    return { ...path, audioOrdinal }
   })
   // Initialize selectedVoice when selected source changes (page load or quality switch).
   watch(selected, (src) => {
@@ -1160,7 +1183,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
 
   return reactive({
     view, loadError, selected, sources, stage, audioLanguage, activeLanguage, language, season, episode,
-    qualityOptions, languageOptions, voiceOptions, seasonOptions, episodeOptions, showEpisodes, currentEpisode, progress, action, choice, browserPlan, browserChoice,
+    qualityOptions, languageOptions, voiceOptions, seasonOptions, episodeOptions, showEpisodes, currentEpisode, progress, action, choice, browserPlan, browserChoice, mobilePlaybackPath,
     busy, message, error, installPrompt, playerSilent, selectedVoice, audioButtonLabel, proRequired, rebuildPending, toast, clearToast, mobile,
     refresh, pickQuality, pickLanguage, pickVoice, pickSeason, pickEpisode, prepare, discover, restart, rebuild, addToLibrary, launch, retryLaunch, closeInstall, cancelLaunch,
   })

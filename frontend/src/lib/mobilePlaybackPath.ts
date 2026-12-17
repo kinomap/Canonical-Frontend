@@ -1,0 +1,126 @@
+/**
+ * Selects the torrent transport for phone browsers. This module is deliberately pure apart from
+ * its default capability probes so the DESIGN 2.1 matrix can be tested without a media engine.
+ */
+export type MobilePlatform = 'ios' | 'android' | 'desktop' | 'tv'
+export type MobilePlaybackMode = 'progressive' | 'hls'
+export type MobilePlaybackPath = { mode: MobilePlaybackMode; caps: string; needsTranscode: boolean }
+export type MobilePlaybackSelection = MobilePlaybackPath & { audioOrdinal: number }
+export type MobilePlaybackProbes = {
+  mediaSourceAvailable?: boolean
+  mediaSourceSupportsType?: (mime: string) => boolean
+  canPlayType?: (mime: string) => string
+}
+export type MobilePlaybackPathInput = {
+  platform: MobilePlatform
+  fileName?: string | null
+  audioCodec?: string | null
+  probes?: MobilePlaybackProbes
+}
+
+type MediaSourceLike = { isTypeSupported?: (mime: string) => boolean }
+
+/** Normalize parser aliases and release labels to the short names used by browserCodecs. */
+export function normalizeAudioCodec(codec: string | null | undefined): string | null {
+  const value = String(codec ?? '').trim().toLowerCase()
+  if (!value) return null
+  const compact = value.replace(/[ _]/g, '').replace(/\./g, '')
+  if (/^(?:eac3|ec3|ddp|dolbydigitalplus|aeac3)$/.test(compact) || /(?:e-?ac-?3|dolby digital plus|ddp)/.test(value)) return 'eac3'
+  if (/^(?:ac3|aac3|dd|dolbydigital)$/.test(compact) || /(?:^|[^a-z])ac-?3(?:$|[^a-z])|dolby digital/.test(value)) return 'ac3'
+  if (/^(?:dts|adts|dtshd|dtsma)$/.test(compact) || /\bdts(?:[- ]|$)/.test(value)) return 'dts'
+  if (/^(?:truehd|atruehd|mlp)$/.test(compact) || /truehd|dolby truehd/.test(value)) return 'truehd'
+  if (/^(?:pcm|apcm|lpcm|alpcm)$/.test(compact) || /\bpcm\b/.test(value)) return 'pcm'
+  if (/^(?:aac|aaac|mp4a)$/.test(compact) || /\baac\b|mp4a/.test(value)) return 'aac'
+  if (/^(?:mp3|amp3|mp2|mpga|mpeg1audio|mpeg2audio)$/.test(compact) || /\bmp3\b|mpeg audio layer iii/.test(value)) return 'mp3'
+  if (/\bopus\b/.test(value) || compact === 'aopus') return 'opus'
+  if (/\bvorbis\b/.test(value) || compact === 'avorbis') return 'vorbis'
+  if (/\bflac\b/.test(value) || compact === 'aflac') return 'flac'
+  return compact || null
+}
+
+/** iPadOS desktop user agents are iOS when the browser exposes a touch screen. */
+export function detectMobilePlatform(): MobilePlatform {
+  const nav = (globalThis as { navigator?: { userAgent?: string; maxTouchPoints?: number } }).navigator
+  const ua = String(nav?.userAgent ?? '')
+  if (/Android/i.test(ua)) return 'android'
+  if (/iP(?:hone|ad|od)/i.test(ua) || (/Macintosh/i.test(ua) && (nav?.maxTouchPoints ?? 0) > 1)) return 'ios'
+  return 'desktop'
+}
+
+function defaultProbes(): Required<MobilePlaybackProbes> {
+  const globals = globalThis as {
+    MediaSource?: MediaSourceLike
+    ManagedMediaSource?: MediaSourceLike
+  }
+  const mediaSource = globals.MediaSource ?? globals.ManagedMediaSource
+  const video = typeof document === 'undefined' ? null : document.createElement('video')
+  return {
+    mediaSourceAvailable: !!mediaSource,
+    mediaSourceSupportsType: (mime) => {
+      try { return !!mediaSource?.isTypeSupported?.(mime) } catch { return false }
+    },
+    canPlayType: (mime) => {
+      try { return video?.canPlayType(mime) ?? '' } catch { return '' }
+    },
+  }
+}
+
+function containerOf(fileName: string | null | undefined): 'mp4' | 'matroska' | 'unknown' {
+  const match = /\.([a-z0-9]{2,5})\s*$/i.exec(String(fileName ?? '').slice(-400))
+  const extension = match?.[1]?.toLowerCase()
+  if (extension === 'mp4' || extension === 'm4v' || extension === 'mov') return 'mp4'
+  if (extension === 'mkv' || extension === 'webm') return 'matroska'
+  return 'unknown'
+}
+
+/**
+ * DESIGN 2.1. Desktop and TV return the defensive progressive answer. Callers still gate the new
+ * path with isMobileBrowser() && !isSmartTvClient() before constructing this decision.
+ */
+export function chooseMobilePlaybackPath(input: MobilePlaybackPathInput): MobilePlaybackPath {
+  const { platform } = input
+  if (platform !== 'ios' && platform !== 'android') return { mode: 'progressive', caps: '', needsTranscode: false }
+
+  const probes = { ...defaultProbes(), ...input.probes }
+  const codec = normalizeAudioCodec(input.audioCodec)
+  const container = containerOf(input.fileName)
+  const caps: string[] = []
+  const canPlay = (mime: string) => {
+    try { return (probes.canPlayType(mime) ?? '') !== '' } catch { return false }
+  }
+  const mseSupports = (mime: string) => {
+    if (!probes.mediaSourceAvailable) return false
+    try { return !!probes.mediaSourceSupportsType(mime) } catch { return false }
+  }
+
+  if (platform === 'android') {
+    if (mseSupports('audio/mp4; codecs="ac-3"')) caps.push('ac3')
+    if (mseSupports('audio/mp4; codecs="ec-3"')) caps.push('eac3')
+    const hlsAudio = new Set(['ac3', 'eac3', 'dts', 'truehd', 'pcm'])
+    const hlsAvailable = probes.mediaSourceAvailable
+    const mode = hlsAvailable && codec !== null && hlsAudio.has(codec) ? 'hls' : 'progressive'
+    return {
+      mode,
+      caps: caps.join(','),
+      needsTranscode: mode === 'hls' && codec !== 'aac' && codec !== 'mp3' && !caps.includes(codec ?? ''),
+    }
+  }
+
+  if (canPlay('audio/mp4; codecs="ac-3"')) caps.push('ac3')
+  if (canPlay('audio/mp4; codecs="ec-3"')) caps.push('eac3')
+  const nativeHls = canPlay('application/vnd.apple.mpegurl')
+  const hlsAudio = new Set(['dts', 'truehd', 'pcm', 'opus', 'flac', 'vorbis'])
+  const progressiveMp4Audio = new Set(['aac', 'ac3', 'eac3', 'mp3'])
+  const mode: MobilePlaybackMode = !nativeHls
+    ? 'progressive'
+    : hlsAudio.has(codec ?? '') || container !== 'mp4'
+      ? 'hls'
+      : container === 'mp4' && (codec === null || progressiveMp4Audio.has(codec))
+        ? 'progressive'
+        : 'progressive'
+  return {
+    mode,
+    caps: caps.join(','),
+    needsTranscode: mode === 'hls' && codec !== 'aac' && codec !== 'mp3' && !caps.includes(codec ?? ''),
+  }
+}

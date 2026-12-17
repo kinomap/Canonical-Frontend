@@ -83,7 +83,17 @@ export type TorrentSourcesView = {
   background?: boolean
 }
 export type StreamChoice = { source_id?: string | null; season?: number | null; episode?: number | null; file_index?: number | null }
-export type PlaybackTicket = { stream_url: string; expires_at: string; title: string; source_id?: string | null; season?: number | null; episode?: number | null }
+export type PlaybackTicket = {
+  stream_url: string
+  expires_at: string
+  title: string
+  source_id?: string | null
+  season?: number | null
+  episode?: number | null
+  hls_url?: string | null
+  hls_available?: boolean
+}
+export type MobilePlaybackTicketOptions = { mobile_hls?: boolean; needs_transcode?: boolean; start_seconds?: number }
 export type DesktopLaunch = { launch_id: string; deep_link: string; expires_at: string }
 /** GET /torrents/desktop-launch/{id}: 0.5.0 adds contacted / attempts / error / terminal. */
 export type LaunchState = { opened: boolean; expired: boolean; contacted?: boolean; attempts?: number; error?: string | null; terminal?: boolean }
@@ -99,8 +109,8 @@ export const torrentPlaybackApi = {
   preparationStatus(keys: string[], signal?: AbortSignal): Promise<{statuses: Record<string, TorrentStatusPayload>}> {
     return adRequest('/torrents/preparation-status?keys=' + encodeURIComponent(keys.slice(0, 100).join(',')), {signal, cache: 'no-store'})
   },
-  playbackTicket(kind: TorrentKind, tmdb_id: number, choice: StreamChoice = {}, signal?: AbortSignal): Promise<PlaybackTicket> {
-    return apiClient.postTorrentAction<PlaybackTicket>('playback-ticket', {kind, tmdb_id, ...choiceBody(choice), ...(isSmartTvClient() ? { tv: true } : {})}, signal)
+  playbackTicket(kind: TorrentKind, tmdb_id: number, choice: StreamChoice = {}, signal?: AbortSignal, mobile?: MobilePlaybackTicketOptions): Promise<PlaybackTicket> {
+    return apiClient.postTorrentAction<PlaybackTicket>('playback-ticket', {kind, tmdb_id, ...choiceBody(choice), ...(isSmartTvClient() ? { tv: true } : {}), ...(mobile ?? {})}, signal)
   },
   sources(kind: TorrentKind, tmdb_id: number, signal?: AbortSignal): Promise<TorrentSourcesView> {
     return adRequest(`/torrents/sources/${kind}/${tmdb_id}`, {signal, cache: 'no-store'})

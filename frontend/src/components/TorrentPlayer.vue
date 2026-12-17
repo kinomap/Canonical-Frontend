@@ -40,8 +40,10 @@ import CinemaIntro from './CinemaIntro.vue'
 import AdPlaybackContainer from './AdPlaybackContainer.vue'
 import TorrentPlaybackSubscription from './TorrentPlaybackSubscription.vue'
 import PlaybackCompatibility from './PlaybackCompatibility.vue'
-import { torrentPlaybackApi, type StreamChoice, type TorrentPlaybackStatus } from '@/api/torrents'
+import { torrentPlaybackApi, type MobilePlaybackTicketOptions, type PlaybackTicket, type StreamChoice, type TorrentPlaybackStatus } from '@/api/torrents'
 import { codecList, containerRisk, isMobileBrowser, missingPicture, soundWatcher, unsupportedCodecs, type CodecRisk, type CompatibilityIssue } from '@/lib/browserCodecs'
+import { detectMobilePlatform, type MobilePlaybackSelection } from '@/lib/mobilePlaybackPath'
+import { isSmartTvClient } from '@/lib/tvClient'
 import { StreamRecovery, isFinalRecoveryError, recoverableMediaError, resumeTarget, type RecoveryAttempt, type RecoveryResult } from '@/lib/streamRecovery'
 import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, fadeInFilm, firstFrameWatcher, holdWarm, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, prefersReducedMotion, type IntroGate } from '@/lib/cinemaIntro'
 const props = withDefaults(defineProps<{
@@ -59,6 +61,8 @@ const props = withDefaults(defineProps<{
    * null/1 leave the ticket URL untouched, so PC and Smart TV streams never change.
    */
   audioOrdinal?: number | null
+  /** R2 mobile-only path from useTorrentWatch; null for desktop and Smart TV clients. */
+  mobilePlaybackPath?: MobilePlaybackSelection | null
   /** Release name of the selected source: the codecs it names are checked against this browser. */
   sourceTitle?: string
   /**
@@ -78,13 +82,25 @@ const props = withDefaults(defineProps<{
   launchBusy?: boolean
   launchMessage?: string
   launchError?: string
-}>(), { poster: undefined, tmdbId: undefined, torrentStatus: undefined, ready: undefined, choice: undefined, sourceTitle: undefined, audioRisk: undefined, voiceNotice: null, browserNote: '', launchBusy: false, launchMessage: '', launchError: '' })
+}>(), { poster: undefined, tmdbId: undefined, torrentStatus: undefined, ready: undefined, choice: undefined, mobilePlaybackPath: null, sourceTitle: undefined, audioRisk: undefined, voiceNotice: null, browserNote: '', launchBusy: false, launchMessage: '', launchError: '' })
 /** «silent»: the browser played the stream without sound — the page drops that release's browser badge. */
 const emit = defineEmits<{retry: []; desktop: []; silent: [kind: 'audio']}>()
 
 const streamUrl = ref<string | null>(null)
 /** Phone/tablet: no «KINOSOTA Player» prompts (there is no desktop player on a phone). */
 const mobile = isMobileBrowser()
+const usingHls = ref(false)
+const hlsFallbackUsed = ref(false)
+const mobileHlsAllowed = computed(() => mobile && !isSmartTvClient() && !!props.mobilePlaybackPath)
+const mobilePlatform = computed(() => mobileHlsAllowed.value ? detectMobilePlatform() : 'desktop')
+const usingAndroidHls = computed(() => mobileHlsAllowed.value && mobilePlatform.value === 'android' && usingHls.value)
+type HlsInstanceLike = {
+  loadSource: (url: string) => void
+  attachMedia: (element: HTMLVideoElement) => void
+  destroy: () => void
+}
+let activeHls: HlsInstanceLike | null = null
+const currentTicket = ref<PlaybackTicket | null>(null)
 /** The ticket URL with `a=N` for a non-first voice (mobile only, see props.audioOrdinal). */
 function withAudio(url: string, ordinal: number | null | undefined = props.audioOrdinal): string {
   let parsed: URL
@@ -96,14 +112,49 @@ function withAudio(url: string, ordinal: number | null | undefined = props.audio
   else parsed.searchParams.delete('a')
   return parsed.toString()
 }
-watch(() => props.audioOrdinal ?? null, (ordinal) => {
-  // Mobile only (PC/TV always pass null): a new voice reloads the same ticket at the same second.
+function withHlsOptions(url: string, ordinal: number | null | undefined, caps: string, start?: number | null): string {
+  let parsed: URL
+  try { parsed = new URL(url, window.location.href) } catch { return url }
+  parsed.searchParams.delete('a')
+  parsed.searchParams.delete('caps')
+  parsed.searchParams.delete('start')
+  if (ordinal && ordinal > 1) parsed.searchParams.set('a', String(ordinal))
+  parsed.searchParams.set('caps', caps)
+  if (start && start > 0) parsed.searchParams.set('start', String(Math.floor(start)))
+  return parsed.toString()
+}
+function destroyHls() {
+  const current = activeHls
+  activeHls = null
+  try { current?.destroy() } catch { /* stop/unmount can race hls.js teardown */ }
+}
+function resumeAfterSourceChange(el: HTMLVideoElement, at: number, wasPlaying: boolean) {
+  const resume = () => {
+    if (at > 0) { try { el.currentTime = at } catch { /* seek once metadata is available */ } }
+    if (wasPlaying) void el.play().catch(() => {})
+  }
+  el.addEventListener('loadedmetadata', resume, { once: true })
+}
+watch(() => [props.audioOrdinal ?? null, props.mobilePlaybackPath?.audioOrdinal ?? null] as const, ([ordinal, hlsOrdinal]) => {
   const el = video.value
   const current = streamUrl.value
   if (!el || !current) return
-  const next = withAudio(current, ordinal)
-  if (next === current) return
+  const useHlsOrdinal = mobileHlsAllowed.value && props.mobilePlaybackPath?.mode === 'hls'
+  const selectedOrdinal = useHlsOrdinal ? hlsOrdinal : ordinal
   const at = el.currentTime
+  if (usingHls.value && mobileHlsAllowed.value && currentTicket.value?.hls_url) {
+    const next = withHlsOptions(currentTicket.value.hls_url, selectedOrdinal, props.mobilePlaybackPath?.caps ?? '', at)
+    if (next === current) return
+    const wasPlaying = !el.paused
+    resumeAfterSourceChange(el, at, wasPlaying)
+    streamUrl.value = next
+    if (usingAndroidHls.value && activeHls) activeHls.loadSource(next)
+    else { try { el.load() } catch { /* jsdom */ } }
+    return
+  }
+  const next = withAudio(current, selectedOrdinal)
+  if (next === current) return
+  // Progressive Release 1 voice switches retain their existing reload and resume behavior.
   const resume = () => {
     if (at > 0) { try { el.currentTime = at } catch { /* not seekable yet */ } }
     void el.play().catch(() => {})
@@ -163,10 +214,11 @@ const visible = computed(() => props.access !== true || props.accessError || isP
  */
 const risks = computed<CodecRisk[]>(() => {
   const container = containerRisk(props.sourceTitle)
-  const named = [...(container ? [container] : []), ...unsupportedCodecs(props.sourceTitle)]
+  const hlsPath = mobileHlsAllowed.value && props.mobilePlaybackPath?.mode === 'hls'
+  const named = [...(!hlsPath && container ? [container] : []), ...unsupportedCodecs(props.sourceTitle).filter((risk) => !hlsPath || risk.kind === 'video')]
   if (props.audioRisk === null || props.audioRisk === undefined) return named
   const video = named.filter((r) => r.kind === 'video')
-  return props.audioRisk ? [...video, { label: props.audioRisk, kind: 'audio' }] : video
+  return !hlsPath && props.audioRisk ? [...video, { label: props.audioRisk, kind: 'audio' }] : video
 })
 const riskText = computed(() => codecList(risks.value))
 /** The viewer chose the browser despite the warning for this source. */
@@ -211,6 +263,93 @@ function unlockMedia() {
   try { video.value?.load() } catch { /* jsdom */ }
   adsRef.value?.unlock?.()
 }
+function validStartSeconds(seconds?: number | null): number | undefined {
+  if (!Number.isFinite(seconds) || !seconds || seconds <= 0) return undefined
+  return Math.min(86400, Math.max(1, Math.floor(seconds)))
+}
+function ticketMobileOptions(seconds?: number | null): MobilePlaybackTicketOptions | undefined {
+  if (!mobileHlsAllowed.value) return undefined
+  const start = validStartSeconds(seconds)
+  if (!hlsFallbackUsed.value && props.mobilePlaybackPath?.mode === 'hls') {
+    return { mobile_hls: true, needs_transcode: props.mobilePlaybackPath.needsTranscode, ...(start ? { start_seconds: start } : {}) }
+  }
+  return start ? { start_seconds: start } : undefined
+}
+function requestPlaybackTicket(choice: StreamChoice, seconds?: number | null): Promise<PlaybackTicket> {
+  const mobileOptions = ticketMobileOptions(seconds)
+  return mobileOptions
+    ? torrentPlaybackApi.playbackTicket(props.kind, props.tmdbId!, choice, undefined, mobileOptions)
+    : torrentPlaybackApi.playbackTicket(props.kind, props.tmdbId!, choice)
+}
+async function loadAndroidHls(url: string, id: number, resume = 0): Promise<boolean> {
+  const el = video.value
+  if (!el) return false
+  try {
+    if (!activeHls) {
+      // This is the sole runtime import site. Desktop and TV never execute this mobile-only branch.
+      const Hls = (await import('hls.js')).default
+      if (id !== launchId || !usingHls.value) return true
+      if (!Hls.isSupported()) return false
+      const hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: false,
+        backBufferLength: 60,
+        maxBufferLength: 30,
+        startPosition: resume > 0 ? resume : -1,
+      })
+      activeHls = hls as unknown as HlsInstanceLike
+      hls.on(Hls.Events.ERROR, (_event, data) => {
+        if (id === launchId && data.fatal) void fallbackHlsToProgressive(id)
+      })
+      hls.loadSource(url)
+      hls.attachMedia(el)
+    } else {
+      activeHls.loadSource(url)
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+async function fallbackHlsToProgressive(id = launchId): Promise<boolean> {
+  if (!usingHls.value || hlsFallbackUsed.value || id !== launchId) return false
+  const ticket = currentTicket.value
+  if (!ticket) return false
+  hlsFallbackUsed.value = true
+  const el = video.value
+  const at = el && Number.isFinite(el.currentTime) ? Math.max(0, el.currentTime) : 0
+  resumeAt = at > 0 ? at : null
+  destroyHls()
+  usingHls.value = false
+  const ordinal = props.mobilePlaybackPath?.audioOrdinal ?? props.audioOrdinal
+  streamUrl.value = withAudio(ticket.stream_url, ordinal)
+  await nextTick()
+  if (id === launchId && el) { try { el.load() } catch { /* jsdom */ } }
+  return true
+}
+async function setTicketSource(ticket: PlaybackTicket, id: number, resume = 0, loadAndroid = true): Promise<void> {
+  currentTicket.value = ticket
+  const wantsHls = mobileHlsAllowed.value && !hlsFallbackUsed.value && props.mobilePlaybackPath?.mode === 'hls'
+  if (wantsHls && ticket.hls_available && ticket.hls_url) {
+    const url = withHlsOptions(ticket.hls_url, props.mobilePlaybackPath?.audioOrdinal, props.mobilePlaybackPath?.caps ?? '', resume)
+    resumeAt = resume > 0 ? resume : null
+    usingHls.value = true
+    streamUrl.value = url
+    if (loadAndroid && mobilePlatform.value === 'android') {
+      await nextTick()
+      const loaded = await loadAndroidHls(url, id, resume)
+      if (!loaded && id === launchId) await fallbackHlsToProgressive(id)
+    }
+    return
+  }
+
+  if (wantsHls) hlsFallbackUsed.value = true
+  destroyHls()
+  usingHls.value = false
+  if (resume > 0) resumeAt = resume
+  const ordinal = wantsHls ? props.mobilePlaybackPath?.audioOrdinal : props.audioOrdinal
+  streamUrl.value = withAudio(ticket.stream_url, ordinal)
+}
 /** WebKit pauses an autoplayed video that turns audible without a user gesture within a moment. */
 const SOUND_GUARD_MS = 250
 let soundGuard: ReturnType<typeof setTimeout> | undefined
@@ -221,6 +360,10 @@ async function startPlayback(force = false) {
   // A release with codecs this browser lacks: the notice is on screen first.
   if (warnBefore.value) return
   const id = ++launchId
+  destroyHls()
+  usingHls.value = false
+  hlsFallbackUsed.value = false
+  currentTicket.value = null
   issue.value = null
   streamError.value = ''
   streamLoading.value = true
@@ -269,7 +412,7 @@ async function startPlayback(force = false) {
     streamError.value = 'Не удалось начать воспроизведение. Повторите попытку.'
   }, FILM_WAIT_LIMIT_MS)
   try {
-    const ticket = await torrentPlaybackApi.playbackTicket(props.kind, props.tmdbId, props.choice ?? {})
+    const ticket = await requestPlaybackTicket(props.choice ?? {})
     // Closed, or another quality / voice / episode was picked meanwhile.
     if (id !== launchId) return
     sound.reset()
@@ -277,7 +420,7 @@ async function startPlayback(force = false) {
     ignoreSilent = false
     resetRecovery()
     playingSourceId = ticket.source_id ?? null
-    streamUrl.value = withAudio(ticket.stream_url)
+    await setTicketSource(ticket, id)
   } catch (e) {
     if (id !== launchId) return
     launching.value = false
@@ -301,6 +444,10 @@ async function startPlayback(force = false) {
 
 function stopPlayback() {
   launchId++
+  destroyHls()
+  usingHls.value = false
+  hlsFallbackUsed.value = false
+  currentTicket.value = null
   resetRecovery()
   clearTimeout(soundGuard)
   clearTimeout(adWait)
@@ -370,14 +517,15 @@ function logRecovery(event: string, detail: Record<string, unknown>) {
 async function runRecovery(attempt: RecoveryAttempt): Promise<RecoveryResult> {
   const id = launchId
   if (!streamUrl.value || !video.value || !props.tmdbId) return true
+  const target = resumeTarget(attempt)
   reconnecting.value = true
   logRecovery('stream recovery', { attempt: attempt.attempt, reason: attempt.reason, position: Math.round(attempt.position), fresh: attempt.refresh })
+  let freshTicket: PlaybackTicket | null = null
   if (attempt.refresh) {
     try {
       const choice = { ...(props.choice ?? {}), ...(playingSourceId ? { source_id: playingSourceId } : {}) }
-      const ticket = await torrentPlaybackApi.playbackTicket(props.kind, props.tmdbId, choice)
+      freshTicket = await requestPlaybackTicket(choice, target)
       if (id !== launchId) return true
-      streamUrl.value = withAudio(ticket.stream_url)
     } catch (error) {
       if (id !== launchId) return true
       logRecovery('stream refresh failed', { attempt: attempt.attempt, status: (error as { status?: number } | null)?.status ?? 0 })
@@ -386,11 +534,24 @@ async function runRecovery(attempt: RecoveryAttempt): Promise<RecoveryResult> {
   }
   const v = video.value
   if (!v || id !== launchId) return true
-  resumeAt = resumeTarget(attempt)  // 0.4.10: a stuck seek reopens exactly at its target
+  resumeAt = target  // 0.4.10: a stuck seek reopens exactly at its target
+  if (freshTicket) await setTicketSource(freshTicket, id, target, false)
+  else if (usingHls.value && mobileHlsAllowed.value && currentTicket.value?.hls_url) {
+    const url = withHlsOptions(currentTicket.value.hls_url, props.mobilePlaybackPath?.audioOrdinal, props.mobilePlaybackPath?.caps ?? '', target)
+    streamUrl.value = url
+  }
   const settled = new Promise<boolean>((resolve) => { settleAttempt = resolve })
   const limit = setTimeout(() => finishAttempt(false), RECOVERY_LOAD_LIMIT_MS)
   await nextTick()
-  try { v.load() } catch { /* jsdom */ }
+  if (usingAndroidHls.value) {
+    const url = streamUrl.value
+    if (url) {
+      if (freshTicket) {
+        const loaded = await loadAndroidHls(url, id, target)
+        if (!loaded && id === launchId) await fallbackHlsToProgressive(id)
+      } else activeHls?.loadSource(url)
+    }
+  } else { try { v.load() } catch { /* jsdom */ } }
   const ok = await settled
   clearTimeout(limit)
   return ok
@@ -446,6 +607,7 @@ function onSeeked() {
 }
 
 function onVideoError() {
+  if (usingHls.value) { void fallbackHlsToProgressive(); return }
   const code = video.value?.error?.code ?? 0
   // A reopen in progress failed: the controller retries with backoff.
   if (settleAttempt) { finishAttempt(false); return }
@@ -472,6 +634,7 @@ function silent(kind: 'video' | 'audio') {
  */
 function holdFilm(v: HTMLVideoElement) {
   v.pause()
+  if (usingHls.value) return
   const url = streamUrl.value
   if (holdAbort || !url || v.currentTime > 5 || typeof AbortController !== 'function') return
   const controller = new AbortController()
@@ -717,7 +880,7 @@ watch(() => props.audioRisk ?? '', () => {
   if (watching) void startPlayback()
 })
 watch(isPlayable, (ready) => { if (!ready) reset() })
-onBeforeUnmount(() => { clearTimeout(soundGuard); clearTimeout(adWait); clearTimeout(adReveal); clearTimeout(introHold); releaseHold(); clearInterval(stallTimer); recovery.dispose(); finishAttempt(false) })
+onBeforeUnmount(() => { destroyHls(); clearTimeout(soundGuard); clearTimeout(adWait); clearTimeout(adReveal); clearTimeout(introHold); releaseHold(); clearInterval(stallTimer); recovery.dispose(); finishAttempt(false) })
 defineExpose({ startPlayback, playInBrowser })
 </script>
 <template>
@@ -732,7 +895,7 @@ defineExpose({ startPlayback, playInBrowser })
           v-if="streamUrl || (mobile && (starting || launching))"
           ref="video"
           :muted="filmMuted"
-          :src="streamUrl || undefined"
+          :src="usingAndroidHls ? undefined : (streamUrl || undefined)"
           :controls="Boolean(streamUrl)"
           autoplay
           playsinline
