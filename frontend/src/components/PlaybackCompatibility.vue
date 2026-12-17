@@ -33,7 +33,9 @@ const emit = defineEmits<{ desktop: []; browser: []; close: [] }>()
 /** Only the sound is named (AC-3, DTS…, no video codec): the browser shows the picture without sound. */
 const audioOnly = computed(() => !!props.codecs && /AC-3|DTS|TrueHD|PCM|FLAC|Layer II/.test(props.codecs) && !/HEVC|AV1|VC-1|MPEG-2|XviD|формат файла/.test(props.codecs))
 const lead = computed(() => {
-  if (audioOnly.value) return `Аудиокодеки этого фильма не поддерживаются вашим браузером: ${props.codecs}. В браузере он пойдёт без звука — продолжите в KINOSOTA Player или смотрите без звука.`
+  if (audioOnly.value) return mobile
+    ? `Аудиокодеки этого фильма не поддерживаются браузером телефона: ${props.codecs}. В браузере он пойдёт без звука — выберите другую раздачу или смотрите без звука.`
+    : `Аудиокодеки этого фильма не поддерживаются вашим браузером: ${props.codecs}. В браузере он пойдёт без звука — продолжите в KINOSOTA Player или смотрите без звука.`
   if (props.codecs) return `Этот фильм записан кодеками, которые ваш браузер не воспроизводит: ${props.codecs}.`
   switch (props.issue) {
     case 'container': return 'Формат файла этого фильма или его кодеки не поддерживаются вашим браузером.'
@@ -49,8 +51,12 @@ const heading = computed(() => voiceOnly.value ? 'Выбранная озвуч�
 const voiceText = computed(() => {
   if (!props.voice) return ''
   const instead = props.playing ? `В браузере звучит: «${props.playing}». ` : ''
-  return `${instead}Выбранная озвучка «${props.voice}» звучит только в KINOSOTA Player.`
+  return mobile
+    ? `${instead}Выбранная озвучка «${props.voice}» в браузере телефона недоступна.`
+    : `${instead}Выбранная озвучка «${props.voice}» звучит только в KINOSOTA Player.`
 })
+/** iPhone / iPad + MKV (Release 1): no desktop app on a phone, the format is coming to the browser itself. */
+const iosMatroska = computed(() => mobile && /MKV/.test(props.codecs))
 const browseLabel = computed(() => {
   if (audioOnly.value) return 'Смотреть в браузере без звука'
   if (props.issue === 'audio') return 'Смотреть в браузере без звука'
@@ -66,6 +72,7 @@ const browseLabel = computed(() => {
    <h2 id="compatibility-title">{{ heading }}</h2>
    <p v-if="!voiceOnly" class="compatibility-lead">{{ lead }}</p>
    <p v-if="voiceText" class="compatibility-lead" data-testid="codec-notice-voice">{{ voiceText }}</p>
+   <p v-if="iosMatroska" data-testid="codec-notice-ios-mkv">Этот формат на iPhone скоро заработает прямо в браузере.</p>
    <p v-if="mobile" data-testid="codec-notice-mobile">Выберите другое качество или озвучку: раздачи в MP4 (H.264) со звуком AAC воспроизводятся на любом телефоне.</p>
    <p v-else>В KINOSOTA Player таких ограничений нет: продолжите просмотр в нём — плеер откроется автоматически, запускать его отдельно на компьютере не нужно.</p>
    <div class="compatibility-actions">
@@ -87,6 +94,8 @@ const browseLabel = computed(() => {
 .compatibility-backdrop{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:-2;opacity:.3}
 .compatibility:before{content:'';position:absolute;inset:0;z-index:-1;background:radial-gradient(ellipse at center,rgba(11,15,18,.55),rgba(11,15,18,.95))}
 .compatibility.is-overlay:before{display:none}
+/* Phones: a long notice grows the box instead of being clipped by the 16:9 frame. */
+@media (max-width:600px){.compatibility:not(.is-overlay){aspect-ratio:auto;min-height:0}}
 .compatibility-card{display:flex;flex-direction:column;align-items:center;gap:12px;max-width:640px}
 .compatibility-badge{display:grid;place-items:center;width:48px;height:48px;border-radius:50%;background:#ffc400;color:#141414;font-weight:800;font-size:26px;line-height:1}
 .compatibility h2{font-size:clamp(20px,2.6vw,28px);margin:0;line-height:1.25;text-wrap:balance}

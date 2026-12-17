@@ -52,6 +52,27 @@ const mobile = isMobileBrowser()
 const playerEpoch = ref(0)
 const playerKey = computed(() => mobile ? `${movieId.value}:${playerEpoch.value}` : (selectedSourceId.value || movieId.value))
 const introStarting = ref(false)
+/**
+ * Phones (TZ §2 п.3): the saved position is read with the page, in parallel with the film card, so the
+ * first Play tap does not wait an extra round trip. A read only (GET, nothing recorded). The answer is
+ * applied by handlePlay; a failed prefetch is retried there. Desktop keeps reading it on Play.
+ */
+type ResumeAnswer = Awaited<ReturnType<typeof getResume>>
+let resumePrefetch: { movieId: string; answer: Promise<{ ok: true; value: ResumeAnswer } | { ok: false; error: unknown }> } | null = null
+function prefetchResume() {
+  if (!mobile || !isAuthenticated.value || resumeLoaded) return
+  const id = movieId.value
+  resumePrefetch = { movieId: id, answer: getResume(id).then((value) => ({ ok: true as const, value }), (error) => ({ ok: false as const, error })) }
+}
+async function readResume(): Promise<ResumeAnswer> {
+  const pending = resumePrefetch && resumePrefetch.movieId === movieId.value ? resumePrefetch.answer : null
+  resumePrefetch = null
+  if (pending) {
+    const settled = await pending
+    if (settled.ok) return settled.value
+  }
+  return getResume(movieId.value)
+}
 const subscriptionRequired = ref(false)
 
 const loading = ref(true)
@@ -131,6 +152,7 @@ async function fetchData() {
   isNotFound.value = false
 
   try {
+    prefetchResume()
     const movieData = await apiClient.getMovie(movieId.value)
     movie.value = movieData
     selectedSourceId.value = movieData.parts?.[0]?.source_id
@@ -190,7 +212,7 @@ async function handlePlay() {
   if (!streamUrl.value) {
     try {
       if(!resumeLoaded){
-        const saved=await getResume(movieId.value)
+        const saved=await readResume()
         resumeLoaded=true
         if(saved?.item?.available&&!saved.item.completed){selectedSourceId.value=saved.item.source_id||undefined;resumePosition.value=saved.item.position}
         await nextTick()

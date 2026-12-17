@@ -70,6 +70,45 @@ describe('phone: Play tap',()=>{
  })
 })
 
+describe('phone: the saved position is read with the page (defect 3)',()=>{
+ it('GET resume runs with the page; the first tap starts without another round trip',async()=>{
+  mocks.getResume.mockResolvedValue({item:{available:true,completed:false,source_id:'p2',position:42}})
+  await open(IPHONE,5)
+  expect(mocks.getResume).toHaveBeenCalledTimes(1) // before any tap
+  await wrapper.get('.player-container').trigger('click')
+  await Promise.resolve();await Promise.resolve();await Promise.resolve()
+  expect(mocks.startPlayback).toHaveBeenCalledWith('film','p2')
+  expect(mocks.getResume).toHaveBeenCalledTimes(1)
+  await flushPromises()
+  expect(wrapper.findComponent({name:'VideoPlayer'}).props('initialPosition')).toBe(42)
+ })
+ it('a failed prefetch is retried by the tap (never a silent start from zero)',async()=>{
+  mocks.getResume.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({item:{available:true,completed:false,source_id:'p2',position:42}})
+  await open(IPHONE,5)
+  await wrapper.get('.player-container').trigger('click');await flushPromises()
+  expect(mocks.getResume).toHaveBeenCalledTimes(2)
+  expect(mocks.startPlayback).toHaveBeenCalledWith('film','p2')
+ })
+ it('a part picked before the tap wins over the prefetched resume',async()=>{
+  mocks.getResume.mockResolvedValue({item:{available:true,completed:false,source_id:'p2',position:42}})
+  await open(IPHONE,5)
+  const part1=wrapper.findAll('button').find((b:any)=>/Часть 1 из 2/.test(b.text()))
+  expect(part1).toBeTruthy()
+  await part1.trigger('click');await flushPromises()
+  expect(mocks.startPlayback).toHaveBeenLastCalledWith('film','p1')
+ })
+})
+
+describe('desktop: no resume read on an ordinary page visit',()=>{
+ it('reads it only on Play (unchanged)',async()=>{
+  mocks.getResume.mockResolvedValue({item:null})
+  await open(WINDOWS)
+  expect(mocks.getResume).not.toHaveBeenCalled()
+  await wrapper.get('.player-container').trigger('click');await flushPromises()
+  expect(mocks.getResume).toHaveBeenCalledTimes(1)
+ })
+})
+
 describe('desktop: unchanged',()=>{
  it('does not unlock media and primes only after the resume answer (saved source remounts the player)',async()=>{
   await open(WINDOWS)
@@ -79,6 +118,31 @@ describe('desktop: unchanged',()=>{
   resolveResume({item:{available:true,completed:false,source_id:'p2',position:42}})
   await flushPromises()
   expect(calls).toEqual(['prime'])
+ })
+})
+
+describe('VideoPlayer.unlockMedia with the real ad container (defect 1)',()=>{
+ it('phone: the tap loads the film AND the (source-less) ad element',async()=>{
+  vi.stubGlobal('navigator',{...navigator,userAgent:IPHONE,maxTouchPoints:5})
+  const load=vi.spyOn(HTMLMediaElement.prototype,'load').mockImplementation(()=>{})
+  const w=mount(VideoPlayer,{props:{src:'',movieId:'film'} as any,global:{stubs:{CinemaIntro:true}}})
+  await flushPromises()
+  const ad=w.find('[data-testid="ad-media"]')
+  expect(ad.exists()).toBe(true)
+  load.mockClear();(w.vm as any).unlockMedia()
+  expect(load.mock.contexts).toContain(ad.element)
+  expect(load).toHaveBeenCalledTimes(2)
+  w.unmount();load.mockRestore()
+ })
+ it('desktop: no ad element without an ad, nothing loaded',async()=>{
+  vi.stubGlobal('navigator',{...navigator,userAgent:WINDOWS,maxTouchPoints:0})
+  const load=vi.spyOn(HTMLMediaElement.prototype,'load').mockImplementation(()=>{})
+  const w=mount(VideoPlayer,{props:{src:'',movieId:'film'} as any,global:{stubs:{CinemaIntro:true}}})
+  await flushPromises()
+  expect(w.find('[data-testid="ad-media"]').exists()).toBe(false)
+  load.mockClear();(w.vm as any).unlockMedia()
+  expect(load).not.toHaveBeenCalled()
+  w.unmount();load.mockRestore()
  })
 })
 

@@ -179,11 +179,12 @@ function introHandoff() {
   // The intro minimum counts only when the film's bytes are ready; otherwise the clip plays to its end.
   if (!introGate?.open(ready, clipEnded)) {
     waitingFilm.value = clipEnded && introRemaining(introStartedAt) <= 0
-    // The source is really unreachable (the probe failed and the element has not got a single byte): no waiting.
+    // Phones: iOS never buffers a paused <video> (it may stop at HAVE_METADATA), and a refused fetch probe
+    // (CORS, proxy) is no proof the element cannot play the source: once the probe failed and the clip
+    // ended, hand over whatever the readyState and let the element's own error / recovery decide.
+    if (waitingFilm.value && filmProbeFailed && !ready && isMobileBrowser()) { finishIntro(); return }
+    // Desktop: the source is really unreachable (the probe failed and the element has not got a single byte): no waiting.
     if (waitingFilm.value && filmProbeFailed && !ready && (film?.readyState ?? 0) === 0) {
-      // Phones: iOS never buffers a paused <video>, and a refused fetch probe (CORS, proxy) is no proof
-      // the element cannot play the source: hand over and let its own error/StreamRecovery decide.
-      if (isMobileBrowser()) { finishIntro(); return }
       emit('media-error', 0); finishIntro(true)
     }
     return
@@ -211,6 +212,8 @@ function finishIntro(force: boolean | Event = false) {
   if (!props.targetId && props.requested !== false) resilientPlay(videoRef.value)
   guardFilmStart()
 }
+/** Phones: the browser refused the audible start and the film plays muted (chip «Звук выключен — нажмите»). */
+const soundBlocked = ref(false)
 /** play() of the film: an audible start refused by a strict autoplay policy falls back to muted, never to a dead pause. */
 function resilientPlay(v: HTMLVideoElement | null | undefined) {
   if (!v) return
@@ -219,8 +222,18 @@ function resilientPlay(v: HTMLVideoElement | null | undefined) {
   played?.catch?.((error: { name?: string }) => {
     if (error?.name !== 'NotAllowedError') return
     v.muted = true; isMuted.value = true
+    // Phones: the control bar hides itself, so the forced mute gets a visible chip over the film.
+    if (isMobileBrowser()) soundBlocked.value = true
     try { (v.play() as Promise<void> | undefined)?.catch?.(() => {}) } catch { /* ignore */ }
   })
+}
+/** «Звук выключен — нажмите» (phones): the tap is a user gesture, so the film gets its sound back at once. */
+function restoreFilmSound() {
+  const v = videoRef.value
+  soundBlocked.value = false
+  if (!v) return
+  v.muted = false; isMuted.value = false
+  if (v.paused && !v.ended) { try { (v.play() as Promise<void> | undefined)?.catch?.(() => {}) } catch { /* ignore */ } }
 }
 /** Whoever starts the film (host, ad container) may be refused: a film still paused 1.5 s after the hand-over is started (muted if need be). */
 function guardFilmStart() {
@@ -450,7 +463,7 @@ async function saveHistory(keepalive=false){
  try{await historyWriter(id,v.currentTime,v.duration,historyEnded,keepalive);historySaveError.value=false}catch{historySaveError.value=true}
 }
 watch(()=>props.historySessionId,()=>{historyWriter=createHistoryWriter();mainPlayed=false;historyEnded=false;lastHistorySave=0;historySaveError.value=false})
-watch(()=>props.src,()=>{resumeApplied=false;silentReported=false;sound.reset()})
+watch(()=>props.src,()=>{resumeApplied=false;silentReported=false;soundBlocked.value=false;sound.reset()})
 /** One silent-codec report per source; the owner decides whether to pause. */
 let silentReported=false
 const sound=soundWatcher(4)
@@ -583,6 +596,7 @@ function toggleMute() {
   if (!videoRef.value) return
   isMuted.value = !isMuted.value
   videoRef.value.muted = isMuted.value
+  if (!isMuted.value) soundBlocked.value = false
 }
 
 function handleVolumeChange(event: Event) {
@@ -593,6 +607,7 @@ function handleVolumeChange(event: Event) {
   if (val > 0) {
     isMuted.value = false
     videoRef.value.muted = false
+    soundBlocked.value = false
   }
 }
 
@@ -723,6 +738,7 @@ onBeforeUnmount(() => {
       <div class="buf-overlay" :class="{ show: isBuffering || reconnecting }">
         <div class="spinner"></div>
       </div>
+      <button v-if="soundBlocked && !introShown && !adsRef?.busy" type="button" class="vp-sound-chip" data-testid="film-sound-chip" @click.stop="restoreFilmSound">{{ tr('Звук выключен — нажмите', 'Sound is off — tap') }}</button>
       <p v-if="reconnecting" class="reconnect-notice" role="status" data-testid="player-reconnecting">{{ tr('Связь прервалась — восстанавливаем воспроизведение…', 'Connection lost — resuming playback…') }}</p>
 
       <!-- Top gradient & title -->
@@ -1005,4 +1021,4 @@ input[type="range"].vol-slider::-webkit-slider-thumb {
 }
 </style>
 
-<style scoped>.reconnect-notice{position:absolute;left:50%;bottom:96px;transform:translateX(-50%);z-index:31;background:#181818e6;color:#fff;padding:8px 14px;font-size:13px;border:1px solid #313131;border-radius:8px;pointer-events:none;white-space:nowrap;max-width:calc(100% - 24px);overflow:hidden;text-overflow:ellipsis}.history-save-notice{position:absolute;top:8px;left:8px;right:8px;z-index:30;background:#181818e6;color:#fff;padding:8px 12px;font-size:12px;border:1px solid #313131;border-radius:8px;pointer-events:none}</style>
+<style scoped>.vp-sound-chip{position:absolute;top:12px;right:12px;z-index:31;display:inline-flex;align-items:center;gap:6px;border:1px solid #ffffff59;border-radius:999px;background:#111c;color:#fff;padding:7px 12px;font-family:inherit;font-weight:600;font-size:13px;line-height:1.2;cursor:pointer;max-width:calc(100% - 24px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.vp-sound-chip:before{content:'🔇';font-size:14px}.reconnect-notice{position:absolute;left:50%;bottom:96px;transform:translateX(-50%);z-index:31;background:#181818e6;color:#fff;padding:8px 14px;font-size:13px;border:1px solid #313131;border-radius:8px;pointer-events:none;white-space:nowrap;max-width:calc(100% - 24px);overflow:hidden;text-overflow:ellipsis}.history-save-notice{position:absolute;top:8px;left:8px;right:8px;z-index:30;background:#181818e6;color:#fff;padding:8px 12px;font-size:12px;border:1px solid #313131;border-radius:8px;pointer-events:none}</style>

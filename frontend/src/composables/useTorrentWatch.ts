@@ -21,7 +21,7 @@ import { ACTIVE_STAGES, PREP_POLL_MS, PREP_PROGRESS, stageLabel, stageOf, type P
 import { useLibrary } from '@/stores/library'
 import { LAUNCH_PHASE_TEXT, driveLaunch, openDeepLink, reusableLaunch } from '@/lib/desktopLaunch'
 import { hideCinemaPrestart, isCinemaPrestartCompact, showCinemaPrestart } from '@/composables/useCinemaPrestart'
-import { audioCodecLabel, audioCodecPlayable, codecList, containerRisk, isMobileBrowser, markCodecSilent, unsupportedCodecs } from '@/lib/browserCodecs'
+import { audioCodecLabel, audioCodecPlayable, codecList, containerRisk, isMobileBrowser, markCodecSilent, matroskaPlayable, unsupportedCodecs } from '@/lib/browserCodecs'
 
 /** Live refresh while something moves (the reference re-reads every 2–3 s). */
 export const POLL_MS = PREP_POLL_MS
@@ -270,6 +270,21 @@ function preferredTrack(s: TorrentSource, lang: TorrentLanguage | 'und'): Source
   return sounding && sounding.language === lang ? sounding : tracks.find((t) => t.language === lang)
 }
 
+/**
+ * iPhone / iPad, Release 1 (DESIGN §1.5): WebKit cannot open MKV. An automatically picked MKV release
+ * yields to a ready release of the same quality (and episode) that this browser plays with picture and
+ * sound (MP4 + a decodable track); without one the pick stays and the player says so honestly.
+ * Browsers that open MKV (desktop, Android) and an explicit pick of the viewer are never changed.
+ */
+export function phonePlayablePick(
+  auto: TorrentSource | null, list: TorrentSource[], prefs: Prefs = {}, mobile = isMobileBrowser(),
+): TorrentSource | null {
+  if (!auto || !mobile || matroskaPlayable() || !containerRisk(releaseName(auto))) return auto
+  const alternatives = list.filter((s) => s.source_id !== auto.source_id && s.state === 'ready' && s.quality === auto.quality
+    && (!prefs.episode || hasEpisode(s, prefs.episode)) && releaseBrowserCompatible(s))
+  return bestSource(alternatives, { language: prefs.language }) ?? auto
+}
+
 /** Prefer working, matching, already prepared, then best-seeded sources. */
 export function bestSource(list: TorrentSource[], prefs: Prefs = {}): TorrentSource | null {
   let best: TorrentSource | null = null
@@ -401,7 +416,10 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     }
     // The server recommends the best-ranked ready source; the manifest default otherwise.
     const recommended = view.value?.selected_source_id
-    return (recommended ? list.find((s) => s.source_id === recommended) : undefined) ?? list.find((s) => s.default) ?? bestSource(list)
+    const auto = (recommended ? list.find((s) => s.source_id === recommended) : undefined) ?? list.find((s) => s.default) ?? bestSource(list)
+    if (!mobile) return auto
+    const ep = season.value !== null && episode.value !== null ? { season: season.value, episode: episode.value } : null
+    return phonePlayablePick(auto, list, { language: language.value, episode: ep }, mobile)
   })
   /** Voice sent to the player: the user's pick when the source has it, Russian first otherwise. */
   const audioLanguage = computed<TorrentLanguage | null>(() => {
