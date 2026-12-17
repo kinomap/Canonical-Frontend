@@ -7,6 +7,7 @@ import type { SeriesDetail, SeriesSeason, SeriesEpisode } from '@/types/movie'
 import { useAuthStore } from '@/stores/auth'
 import VideoPlayer from '@/components/VideoPlayer.vue'
 import { loadIntroConfig } from '@/lib/cinemaIntro'
+import { isMobileBrowser } from '@/lib/browserCodecs'
 import ReactionsBlock from '@/components/ReactionsBlock.vue'
 import CommentsBlock from '@/components/CommentsBlock.vue'
 import { Play } from 'lucide-vue-next'
@@ -27,6 +28,9 @@ const trafficId = ref('')
 const shouldPlay = ref(false)
 const videoPlayer = ref<InstanceType<typeof VideoPlayer> | null>(null)
 const playbackStarting = ref(false)
+/** Phones (TZ §2.2): unlock the media elements inside the tap and show the player with the intro at once. */
+const mobile = isMobileBrowser()
+const introStarting = ref(false)
 
 const loading = ref(true)
 const error = ref<string | null>(null)
@@ -118,6 +122,7 @@ async function handlePlay() {
     return
   }
   // The intro starts right here, inside the click (its sound needs the user gesture), not after the stream request.
+  if (mobile) { videoPlayer.value?.unlockMedia?.(); introStarting.value = true }
   videoPlayer.value?.primeIntro?.()
 
   // Keep the splash mounted until a usable URL is ready: mounting the player without a source
@@ -129,6 +134,7 @@ async function handlePlay() {
     if (!shouldPlay.value) videoPlayer.value?.cancelPrimedIntro?.()
   } finally {
     playbackStarting.value = false
+    introStarting.value = false
   }
 }
 
@@ -298,7 +304,7 @@ onMounted(() => {
     <div v-else-if="series" class="yt-layout">
       <!-- Player Section at Top -->
       <div class="player-wrapper">
-        <div v-if="!shouldPlay" class="player-container" :aria-busy="playbackStarting" @click="handlePlay">
+        <div v-if="!shouldPlay && !introStarting" class="player-container" :aria-busy="playbackStarting" @click="handlePlay">
           <div class="player-splash" :style="{ backgroundImage: `url(${series.backdrop_url || series.poster_url})` }">
             <div class="player-overlay">
               <div class="splash-info" v-if="playingEpisodeTitle">
@@ -312,7 +318,7 @@ onMounted(() => {
         </div>
 
         <VideoPlayer ref="videoPlayer" :traffic-id="trafficId" :target-id="isAuthenticated?selectedEpisode?.id:undefined" target-type="episode"
-          v-show="shouldPlay" :requested="shouldPlay"
+          v-show="shouldPlay || introStarting" :requested="shouldPlay"
           :src="shouldPlay ? (streamUrl || '') : ''"
           :poster="series.backdrop_url || series.poster_url || undefined"
           :title="series.title + ' — ' + playingEpisodeTitle"

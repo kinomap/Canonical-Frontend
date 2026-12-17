@@ -157,7 +157,13 @@ watch(()=>[planPath.value,props.hostStarts?null:props.main],()=>{if(props.main||
 watch(()=>props.source,()=>{if(props.source&&requested.value&&!busy.value&&!props.hostStarts)props.main?.play()?.catch(()=>{})},{flush:'post'})
 watch(requested,value=>{if(!value){media.value?.pause();props.main?.pause();return}if(active.value){start();return}if(preStarted&&props.source){if(!props.hostStarts)props.main?.play()?.catch(()=>{});return}void initialReady.then(()=>startInitial(generation))},{flush:'post'})
 onBeforeUnmount(()=>{disposed=true;generation++;clearTimer();clearTimeout(warmTimer);finish?.();media.value?.pause()})
-defineExpose({busy,active,playing,blocked,adMuted,preroll,tick,end})
+/**
+ * Called inside the viewer's Play tap on phones: `load()` under a user gesture lifts the element's
+ * «gesture required» restriction (WebKit, Android WebView), so the pre-roll may later start with
+ * sound from a timer. Without an element yet the muted start + «Включить звук» fallback still applies.
+ */
+function unlock(){const el=media.value;if(!el)return;try{el.load()}catch{/* jsdom */}}
+defineExpose({busy,active,playing,blocked,adMuted,preroll,tick,end,unlock})
 </script>
 <template>
  <div class="ad-playback-container" :class="{visible:busy}" :aria-hidden="!busy" @click.stop>

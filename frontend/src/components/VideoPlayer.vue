@@ -4,7 +4,7 @@ import { adRequest } from '@/api/client'
 import {createHistoryWriter} from '@/api/watchHistory'
 import AdPlaybackContainer from './AdPlaybackContainer.vue'
 import CinemaIntro from './CinemaIntro.vue'
-import { missingPicture, soundWatcher } from '@/lib/browserCodecs'
+import { isMobileBrowser, missingPicture, soundWatcher } from '@/lib/browserCodecs'
 import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, pausedFilmReady, prefersReducedMotion, probeFilmBytes, type IntroGate } from '@/lib/cinemaIntro'
 import { StreamRecovery, isFinalRecoveryError, recoverableMediaError, resumeTarget, type RecoveryAttempt, type RecoveryReason, type RecoveryResult } from '@/lib/streamRecovery'
 import { computed, nextTick, ref, onMounted, onBeforeUnmount, watch } from 'vue'
@@ -180,7 +180,12 @@ function introHandoff() {
   if (!introGate?.open(ready, clipEnded)) {
     waitingFilm.value = clipEnded && introRemaining(introStartedAt) <= 0
     // The source is really unreachable (the probe failed and the element has not got a single byte): no waiting.
-    if (waitingFilm.value && filmProbeFailed && !ready && (film?.readyState ?? 0) === 0) { emit('media-error', 0); finishIntro(true) }
+    if (waitingFilm.value && filmProbeFailed && !ready && (film?.readyState ?? 0) === 0) {
+      // Phones: iOS never buffers a paused <video>, and a refused fetch probe (CORS, proxy) is no proof
+      // the element cannot play the source: hand over and let its own error/StreamRecovery decide.
+      if (isMobileBrowser()) { finishIntro(); return }
+      emit('media-error', 0); finishIntro(true)
+    }
     return
   }
   waitingFilm.value = false
@@ -452,7 +457,20 @@ const sound=soundWatcher(4)
 function pause(){videoRef.value?.pause()}
 /** Continue in the browser after the incompatibility notice (no second report). */
 function resume(){silentReported=true;sound.finish();const played=videoRef.value?.play() as Promise<void>|undefined;played?.catch?.(()=>{})}
-defineExpose({pause,resume,primeIntro,cancelPrimedIntro,leaseLost})
+/**
+ * Phones only, called synchronously inside the Play tap (before any await): iOS WebKit and Android
+ * WebViews allow an audible play() only on elements that saw a user gesture. `load()` under the
+ * gesture lifts that restriction for the film element (still without a source, so nothing reloads)
+ * and for the pre-roll element, so «Интро -> Pre-roll -> Фильм» keeps its sound when the stream URL
+ * and the ad arrive seconds later. Desktop browsers use document-level activation: untouched.
+ */
+function unlockMedia(){
+  if(!isMobileBrowser())return
+  const film=videoRef.value
+  if(film&&!film.getAttribute('src')&&!film.currentSrc){try{film.load()}catch{/* jsdom */}}
+  adsRef.value?.unlock?.()
+}
+defineExpose({pause,resume,primeIntro,cancelPrimedIntro,leaseLost,unlockMedia})
 function handleSeeked(){if(videoRef.value&&!videoRef.value.ended)historyEnded=false;if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy)recovery.noteSeeked(videoRef.value.currentTime);void saveHistory()}
 // 0.4.10: a seek starts its own stall clock: one that never lands reopens the stream at the target.
 function handleSeeking(){adsRef.value?.tick();if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy)recovery.noteSeeking(videoRef.value.currentTime)}
