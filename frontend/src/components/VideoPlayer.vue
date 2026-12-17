@@ -579,11 +579,19 @@ function handleVolumeChange(event: Event) {
 }
 
 function toggleFullscreen() {
-  const container = document.querySelector('.video-player-container') as HTMLElement | null
+  const container = document.querySelector('.video-player-container') as (HTMLElement & { webkitRequestFullscreen?: () => void }) | null
   if (!document.fullscreenElement) {
-    container?.requestFullscreen().catch(err => {
-      console.error(`Error attempting to enable fullscreen: ${err.message}`)
-    })
+    if (container && typeof container.requestFullscreen === 'function') {
+      container.requestFullscreen().catch(err => {
+        console.error(`Error attempting to enable fullscreen: ${err.message}`)
+      })
+      return
+    }
+    // iPhone Safari has no element fullscreen (and older iPadOS only the prefixed one): there only
+    // the <video> itself can go fullscreen, with the system controls.
+    if (container?.webkitRequestFullscreen) { container.webkitRequestFullscreen(); return }
+    const video = videoRef.value as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null
+    video?.webkitEnterFullscreen?.()
   } else {
     document.exitFullscreen().catch(() => {})
   }
@@ -962,6 +970,20 @@ input[type="range"].vol-slider::-webkit-slider-thumb {
 }
 .fullscreen-btn {
   margin-left: 8px;
+}
+/* Phones: the row fits 320 px; volume is the phone's own buttons (mute icon stays), 40 px targets. */
+@media (max-width: 480px) {
+  .btn-row { gap: 6px; }
+  .ctrl-btn { min-width: 40px; min-height: 40px; padding: 6px; }
+  .ctrl-btn.big svg { width: 28px; height: 28px; }
+  .time-display { font-size: 0.75rem; margin-left: 2px; white-space: nowrap; }
+  .vol-wrap { gap: 6px; }
+  .fullscreen-btn { margin-left: 0; }
+}
+@media (hover: none) and (pointer: coarse) {
+  input[type="range"].vol-slider { display: none; }
+  .progress-wrap { height: 8px; }
+  .progress-thumb { opacity: 1; }
 }
 </style>
 

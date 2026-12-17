@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { t } from '@/i18n'
 import { ref } from 'vue'
+import { provideScrollRoot } from '@/composables/useNearViewport'
 import type { SeriesSummary } from '@/types/movie'
 import SeriesCard from '@/components/SeriesCard.vue'
 import { ChevronLeft, ChevronRight } from 'lucide-vue-next'
@@ -15,6 +16,8 @@ const props = withDefaults(defineProps<{
 })
 
 const railContainer = ref<HTMLElement | null>(null)
+// Series cards measure their distance to this rail's own scroll window (see TRACK_MARGIN).
+provideScrollRoot(railContainer)
 
 function scrollLeft() {
   if (railContainer.value) {

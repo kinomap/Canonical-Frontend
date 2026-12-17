@@ -144,6 +144,8 @@ onBeforeUnmount(() => {
           :placeholder="t('Add a comment... (emojis supported 😊)')"
           class="comment-input"
           maxlength="1000"
+          enterkeyhint="send"
+          autocomplete="off"
           @keyup.enter="postComment"
         />
         <div class="comment-actions" v-if="newComment.trim()">
@@ -229,6 +231,8 @@ onBeforeUnmount(() => {
 
 .comment-form {
   flex: 1;
+  /* Flex items default to min-width:auto: without this the form could not shrink to a phone width. */
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -236,6 +240,8 @@ onBeforeUnmount(() => {
 
 .comment-input {
   width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   background: transparent;
   border: none;
   border-bottom: 1px solid var(--ui-control);
@@ -305,6 +311,7 @@ onBeforeUnmount(() => {
 
 .comment-body {
   flex: 1;
+  min-width: 0;
 }
 
 .comment-header {
@@ -329,6 +336,8 @@ onBeforeUnmount(() => {
   color: var(--ui-secondary);
   line-height: 1.5;
   white-space: pre-wrap;
+  /* Long links/words wrap instead of widening the page on a phone. */
+  overflow-wrap: anywhere;
 }
 
 .no-comments {
@@ -347,6 +356,19 @@ onBeforeUnmount(() => {
 
 .comment-item:hover .comment-admin {
   opacity: 1;
+}
+
+/* Touch screens have no hover: edit/delete stay visible there. */
+@media (hover: none) {
+  .comment-admin { opacity: 1; }
+}
+
+/* Phones: full-width field (16 px+ so iOS never zooms in), tighter gaps. */
+@media (max-width: 600px) {
+  .comment-input-area { gap: 10px; margin-bottom: 24px; }
+  .comment-item { gap: 10px; }
+  .comment-input { font-size: 16px; padding: 10px 0; }
+  .comment-header { flex-wrap: wrap; gap: 4px 10px; }
 }
 
 .delete-btn, .edit-btn {
