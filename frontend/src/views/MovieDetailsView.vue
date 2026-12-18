@@ -509,6 +509,8 @@ onMounted(() => {
         </div>
       </div>
       <PlaybackSubscription v-if="subscriptionRequired" :poster="movie.backdrop || movie.poster || undefined" />
+      <!-- Phones: the ad's PRO offer (AdPlaybackContainer teleports it here, under the stage, never over the ad). -->
+      <div v-if="mobileStage" class="ad-pro-slot" data-ad-pro-slot></div>
       <VideoPlayer v-if="!mobileStage" ref="videoPlayer" :key="playerKey" :history-session-id="historySessionId" :initial-position="resumePosition" :traffic-id="trafficId" :target-id="isAuthenticated?movie?.id:undefined" target-type="movie" v-show="shouldPlay || introStarting" :requested="shouldPlay" :src="streamUrl||''" :poster="movie.backdrop || movie.poster || undefined" :title="movie.title" :refresh-stream="refreshStream" @ended="handlePlaybackEnded" @media-error="handleMediaError" @codec-issue="onCodecIssue">
         <template #overlay>
           <PlaybackCompatibility v-if="codecIssue" overlay can-browse :issue="codecIssue" :busy="handoff.busy" :status="handoff.status" :error="handoff.error" :pro="handoff.pro" @desktop="openInPlayer" @browser="continueInBrowser" @close="dismissCompatibility" />
@@ -1152,6 +1154,8 @@ onMounted(() => {
 .movie-details-page.is-mobile{overflow-x:hidden;overflow-x:clip}
 .movie-details-page.is-mobile .main-content,.movie-details-page.is-mobile .yt-layout{min-width:0;max-width:100%;box-sizing:border-box}
 .yt-layout.is-mobile .tg-stage{order:-1}
+.yt-layout.is-mobile .ad-pro-slot{order:-1;margin-top:-14px}
+.ad-pro-slot:empty{display:none}
 .tg-stage{position:relative;z-index:21;width:auto;margin:0 calc(-1 * var(--page-frame-gutter, 16px));aspect-ratio:16/9;background:#000;overflow:hidden;box-sizing:border-box;touch-action:manipulation}
 .tg-stage :deep(.video-player-container){position:absolute;inset:0;width:100%;height:100%;max-width:none;aspect-ratio:auto;border-radius:0;background:#000}
 .player-container.stage-prestart{position:absolute;inset:0;z-index:32;width:auto;aspect-ratio:auto;border-radius:0;display:grid;place-items:center;background:#000;cursor:pointer;-webkit-tap-highlight-color:transparent}

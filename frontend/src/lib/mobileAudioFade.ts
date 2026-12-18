@@ -27,6 +27,8 @@ export const INTRO_FADE_OUT_MS = 750
 export const AD_FADE_IN_MS = 500
 /** Ad audio fade-out BEFORE `media.pause()` (350–500 ms). */
 export const AD_FADE_OUT_MS = 420
+/** Film audio fade-in when it resumes after an ad break (same as the intro → film joint of VideoPlayer). */
+export const FILM_FADE_IN_MS = 600
 
 type GainParam = {
   value: number
@@ -59,8 +61,8 @@ export interface GainRoute {
 let ctx: ContextLike | null = null
 const routes = new WeakMap<HTMLMediaElement, GainRoute>()
 
-function contextClass(): (new () => ContextLike) | null {
-  const scope = globalThis as unknown as { AudioContext?: new () => ContextLike; webkitAudioContext?: new () => ContextLike }
+function contextClass(): (new (options?: { latencyHint?: string }) => ContextLike) | null {
+  const scope = globalThis as unknown as { AudioContext?: new (options?: { latencyHint?: string }) => ContextLike; webkitAudioContext?: new (options?: { latencyHint?: string }) => ContextLike }
   return scope.AudioContext ?? scope.webkitAudioContext ?? null
 }
 
@@ -72,7 +74,9 @@ export function unlockStageAudio(): boolean {
   const Context = contextClass()
   if (!Context) return false
   try {
-    ctx ??= new Context()
+    // 'playback': the larger render buffer of a media page (owner: the intro sound crackled / tore at the start on the
+    // phone; the default 'interactive' latency underruns while the page is busy starting the stream and the ad).
+    if (!ctx) { try { ctx = new Context({ latencyHint: 'playback' }) } catch { ctx = new Context() } }
     if (ctx.state !== 'running') void ctx.resume?.()?.catch?.(() => {})
     const buffer = ctx.createBuffer?.(1, 1, 22050)
     const source = ctx.createBufferSource?.()
@@ -111,15 +115,20 @@ export function routeThroughGain(media: HTMLMediaElement | null | undefined, lab
     source.connect(node)
     node.connect(context.destination)
     let level = node.gain.value
+    // The value set() just scheduled: AudioParam.value lags behind setValueAtTime until the render thread runs, so a
+    // fadeTo() right after set(0) read 1 and the ad came in at full volume (live log: «from 1 to 1»).
+    let pending: number | null = null
     const route: GainRoute = {
       webAudio: true,
       get level() { return level },
       set(value: number) {
         level = value
+        pending = value
         try { node.gain.cancelScheduledValues(context.currentTime); node.gain.setValueAtTime(value, context.currentTime) } catch { node.gain.value = value }
       },
       fadeTo(target: number, ms: number) {
-        const from = node.gain.value
+        const from = pending ?? node.gain.value
+        pending = null
         level = target
         if (context.state !== 'running') void context.resume?.()?.catch?.(() => {})
         stageLog('audio:fade', { media: label, from: Math.round(from * 100) / 100, to: target, ms, path: 'gain' })
@@ -175,4 +184,37 @@ export function fadeMedia(media: HTMLMediaElement | null | undefined, target: nu
   }
   stageLog('audio:fade', { media: label, to: target, ms, path: 'none' })
   return sleep(ms)
+}
+
+const fadingIn = new WeakSet<HTMLMediaElement>()
+
+/** True while resumeFilmFaded() ramps this film in: the host must not force `volume = 1` meanwhile. */
+export function isFadingIn(media: HTMLMediaElement | null | undefined): boolean {
+  return !!media && fadingIn.has(media)
+}
+
+/**
+ * Phones: resumes the film after an ad break with its sound fading in 0 → 1 (equal-power / smoothstep) while the
+ * veil lifts, instead of starting at 100 % right after the ad faded out. Through the film's existing gain route (a
+ * CORS progressive file), else a writable `volume` (Android); iOS native HLS / read-only volume: the ad already
+ * reached 0, the film simply plays (never routed into Web Audio here). Returns the play() promise.
+ */
+export function resumeFilmFaded(media: HTMLMediaElement | null | undefined, ms = FILM_FADE_IN_MS): Promise<void> | undefined {
+  if (!media) return undefined
+  const nativeHls = /\.m3u8(?:[?#]|$)/i.test(media.currentSrc || media.getAttribute('src') || '')
+  const route = nativeHls ? null : routes.get(media) ?? null
+  let path: 'gain' | 'volume' | 'none' = 'none'
+  if (route) { route.set(0); path = 'gain' }
+  else if (!nativeHls && volumeWritable(media)) { try { media.volume = 0 } catch { /* read-only */ } path = 'volume' }
+  stageLog('film:fade-in', { path, ms, after: 'ad' })
+  let played: Promise<void> | undefined
+  try { played = media.play() as Promise<void> | undefined } catch { played = undefined }
+  if (path !== 'none') {
+    fadingIn.add(media)
+    void fadeMedia(media, 1, ms, 'film').finally(() => {
+      fadingIn.delete(media)
+      if (path === 'volume') { try { media.volume = 1 } catch { /* read-only */ } }
+    })
+  }
+  return played
 }

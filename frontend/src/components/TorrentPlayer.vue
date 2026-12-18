@@ -51,7 +51,7 @@ import { StreamRecovery, isFinalRecoveryError, recoverableMediaError, resumeTarg
 import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, fadeInFilm, firstFrameWatcher, holdWarm, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, prefersReducedMotion, type IntroGate } from '@/lib/cinemaIntro'
 // TZ «unified mobile player» (phones only): the shared stage orchestrator, the gain manager and the stage log.
 import { createPhoneIntroGate, createSeekIndicator, createStageFlow, hlsFailureFatal, phoneReleaseVerdict, probeHlsStart, stageLog, withVideoCodecs, type PhoneIntroGate, type ReleaseMedia } from '@/lib/mobileStageFlow'
-import { INTRO_FADE_OUT_MS, unlockStageAudio } from '@/lib/mobileAudioFade'
+import { INTRO_FADE_OUT_MS, unlockStageAudio, isFadingIn } from '@/lib/mobileAudioFade'
 const props = withDefaults(defineProps<{
   access: boolean | null
   accessError: boolean
@@ -1037,7 +1037,8 @@ function unmuteFilm(v: HTMLVideoElement) {
   soundLocked.value = false
   filmMuted.value = false
   v.muted = false
-  try { v.volume = 1 } catch { /* read-only volume (iOS) */ }
+  // Phones: right after a pre-roll the film fades in (resumeFilmFaded); never jump it back to 100 % meanwhile.
+  if (!isFadingIn(v)) { try { v.volume = 1 } catch { /* read-only volume (iOS) */ } }
 }
 function onMetadata() {
   const v = video.value
@@ -1261,6 +1262,11 @@ function onTime() {
   if (v && hlsLanding) checkHlsLanding(v)
   onProgress()
   if (v) markFilmPlaying(v)
+  // Phones: a seek / rebuffer that ended without «seeked» / «playing» (WebKit) is over when the element says so.
+  if (mobile && v && !v.seeking && !v.paused && v.readyState >= 3) {
+    seekIndicator.clear()
+    if (recovery.seeking && filmPlayed && resumeAt === null && !recovery.busy) recovery.noteSeeked(v.currentTime)
+  }
   if (v && filmPlayed && resumeAt === null && !recovery.busy && !adsRef.value?.busy) recovery.noteProgress(v.currentTime)
   if (v && settleAttempt && resumeAt === null && !v.paused && v.readyState >= 3) finishAttempt(true)
   adsRef.value?.tick()
@@ -1455,6 +1461,8 @@ defineExpose({ startPlayback, playInBrowser })
         <p class="voice-banner-text">{{ hlsNotice }}</p>
       </div>
     </template>
+    <!-- Phones: the ad's PRO offer (AdPlaybackContainer teleports it here, under the stage, never over the ad). -->
+    <div v-if="mobile" class="ad-pro-slot" data-ad-pro-slot></div>
   </section>
 </template>
 <style scoped>
@@ -1507,6 +1515,7 @@ defineExpose({ startPlayback, playInBrowser })
 .player-note{font-size:14px!important;line-height:20px!important;color:#cfd8dc!important}
 /* Phones: the top 16:9 stage (edge to edge), its prestart backdrop, the black transition veil and the in-stage notice. */
 .torrent-player.is-mobile{margin-top:0;border:0;border-radius:0;background:#000}
+.ad-pro-slot:empty{display:none}
 .torrent-video-wrap.is-stage{min-height:0;border-radius:0;touch-action:manipulation}
 /* Phones: no ✕ in the corner any more — the ad's sound button takes the top-right corner itself. */
 .torrent-video-wrap.is-stage :deep(.ad-sound){top:12px;right:12px}

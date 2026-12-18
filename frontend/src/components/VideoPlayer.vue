@@ -653,6 +653,13 @@ function handleTimeUpdate() {
   if (!videoRef.value || isDragging.value) return
   adsRef.value?.tick()
   currentTime.value = videoRef.value.currentTime
+  // Phones (owner: «TG films do not seek»): WebKit can end a seek / rebuffer without «seeked» / «playing» (seen after
+  // an ad break): the indicator then covered the playing film and the recovery reopened the stream 20 s later at the
+  // old target (a jump back). The element itself says the seek landed: not seeking, not paused, data at hand.
+  if (mobileUi && !videoRef.value.seeking && !videoRef.value.paused && videoRef.value.readyState >= 3) {
+    seekIndicator.clear()
+    if (recovery.seeking && filmPlayed && resumeAt === null && !recovery.busy) recovery.noteSeeked(videoRef.value.currentTime)
+  }
   if (filmPlayed && resumeAt === null && !recovery.busy && !adsRef.value?.busy) recovery.noteProgress(videoRef.value.currentTime)
   if (settleAttempt && resumeAt === null && !videoRef.value.paused && videoRef.value.readyState >= 3) finishAttempt(true)
   if (!silentReported && !adsRef.value?.busy && sound.check(videoRef.value)) { silentReported = true; emit('codec-issue', 'audio') }
@@ -737,6 +744,9 @@ function handleWaiting() {
  * Phones: the film stage proper (no prestart, intro or ad on it): only here the native controls are shown — history,
  * time and fullscreen keep working through the element's own events (pause / playing / seeked / timeupdate).
  */
+/** Phones: while the intro plays the film only fetches its metadata (owner: the intro stuttered at the start while the
+ * film downloaded at full speed next to it); from the intro's fade on it buffers fully (under the ad / for the film). */
+const filmPreload = computed(() => (mobileUi && (introPlaying.value || introShown.value) && !introFading.value ? 'metadata' : 'auto'))
 const filmStage = computed(() => mobileUi && props.requested === true && !!props.src && !introShown.value && !introPlaying.value && !introFading.value && !adsRef.value?.busy)
 watch(filmStage, (on) => { if (!on) seekIndicator.clear() })
 /** `/ads/prepare` (an `ad_deliveries` row) is held on phones until the viewer's ▶ started a stream that passed the check. */
@@ -947,7 +957,7 @@ onBeforeUnmount(() => {
         ref="videoRef"
         :src="filmSrc"
         :poster="poster"
-        preload="auto"
+        :preload="filmPreload"
         playsinline
         @timeupdate="handleTimeUpdate"
         @loadedmetadata="handleLoadedMetadata"

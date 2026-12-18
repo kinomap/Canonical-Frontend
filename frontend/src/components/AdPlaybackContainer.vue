@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onBeforeUnmount, nextTick } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { adRequest } from '@/api/client'
 import { pendingCues, resolvedCues, type Cue } from '@/utils/adTimeline'
 import { isMobileBrowser } from '@/lib/browserCodecs'
@@ -7,7 +7,7 @@ import { exitFilmFullscreen, type StageVeil } from '@/lib/stageVeil'
 // iOS 15 has no AbortSignal.timeout (Safari 16+): it threw before the first ad request (TZ Block 1).
 import { timeoutSignal } from '@/lib/mobileCompat'
 // TZ «unified mobile player» Блок Б п.2 (phones): the ad's sound fades in / out through the stage GainNode.
-import { AD_FADE_IN_MS, AD_FADE_OUT_MS, fadeMedia, routeThroughGain } from '@/lib/mobileAudioFade'
+import { AD_FADE_IN_MS, AD_FADE_OUT_MS, fadeMedia, resumeFilmFaded, routeThroughGain } from '@/lib/mobileAudioFade'
 import { stageLog } from '@/lib/mobileStageLog'
 /**
  * surface: where this playback happens (Ad Studio «Среды показа»); the plan holds only ads enabled there.
@@ -187,6 +187,8 @@ async function runVeiled(list:Cue[],g:number,veil:StageVeil):Promise<boolean>{
  if(g===generation){loading.value=false;active.value=false}
  return paused
 }
+/** Resumes `main`; phones after an ad break (the veiled run paused it): its sound fades in (Блок Б п.2), desktop unchanged. */
+function resumeMain(afterBreak:boolean){if(mobile&&afterBreak){resumeFilmFaded(props.main)?.catch?.(()=>{});return}props.main?.play()?.catch(()=>{})}
 /** The film is resumed by this container after a break: the veil lifts on its first frame. */
 function resumed(){if(props.veil&&props.main)props.veil.liftOn(props.main)}
 async function initialize(){
@@ -208,14 +210,14 @@ async function startInitial(g:number){
  preStarted=true
  let paused=false
  await (running=run(cues.filter(c=>c.kind==='pre'&&!played.has(c.id)),g).then(x=>{paused=x}))
- if(g===generation&&!disposed&&requested.value){loading.value=false;if(props.source&&(paused||!props.hostStarts)){props.main?.play()?.catch(()=>{});if(!props.hostStarts&&(paused||props.veil?.shown.value))resumed()}}
+ if(g===generation&&!disposed&&requested.value){loading.value=false;if(props.source&&(paused||!props.hostStarts)){resumeMain(paused);if(!props.hostStarts&&(paused||props.veil?.shown.value))resumed()}}
  settle(g)
 }
 function tick(){
  if(!requested.value||!props.main||busy.value)return
  const time=props.main.currentTime,duration=props.main.duration
  const due=pendingCues(cues,played,time,duration)
- if(due.length){void (running=run(due,generation)).then((paused)=>{if(!disposed&&!busy.value&&props.source){props.main?.play()?.catch(()=>{});if(paused)resumed()}});return}
+ if(due.length){void (running=run(due,generation)).then((paused)=>{if(!disposed&&!busy.value&&props.source){resumeMain(paused);if(paused)resumed()}});return}
  const next=resolvedCues(cues,duration).filter(c=>c.kind==='mid'&&!played.has(c.id)&&c.at_sec>time&&c.at_sec-time<=15&&(!Number.isFinite(duration)||c.at_sec<duration)).sort((a,b)=>a.at_sec-b.at_sec)[0]
  if(next&&prepared?.id!==next.id)void preload(next)
 }
@@ -260,7 +262,15 @@ function halt(){generation++;preStarted=false;settledSent=false;clearTimer();con
  * Desktop keeps the element mounted only with an ad (unchanged DOM) and never calls this.
  */
 const mobile=isMobileBrowser()
-function unlock(){const el=media.value;if(!el)return;try{el.load()}catch{/* jsdom */}}
+/** Phones: the page's slot right under the 16:9 stage; the PRO offer is shown there, never over the ad picture. */
+const proSlot=ref<HTMLElement|null>(null)
+function findProSlot(){if(mobile&&!proSlot.value&&typeof document!=='undefined')proSlot.value=document.querySelector<HTMLElement>('[data-ad-pro-slot]')}
+onMounted(findProSlot)
+watch(active,on=>{if(on)findProSlot()})
+function unlock(){const el=media.value;if(!el)return;try{el.load()}catch{/* jsdom */}
+ /* WebKit: a MediaElementAudioSource created right before play() (start()) stalled the first pre-roll for the whole
+    watchdog (~20 s, then «error»). Route the still source-less element in the tap itself, at gain 0; start() reuses it. */
+ if(mobile){const route=routeThroughGain(el,'ad');if(route)route.set(0)}}
 /** Phones with a veil: the layer shows only with an ad on (or a break loading under the black veil); it fades (opacity), never jumps. */
 const layerOn=computed(()=>mobile&&props.veil?active.value||(loading.value&&props.veil.shown.value):busy.value)
 defineExpose({busy,active,playing,blocked,adMuted,preroll,tick,end,unlock,restart,halt})
@@ -275,8 +285,9 @@ defineExpose({busy,active,playing,blocked,adMuted,preroll,tick,end,unlock,restar
   <div v-if="active" class="ad-actions">
    <a v-if="ad?.cta_url && ad?.cta_text" :href="ad.cta_url" target="_blank" rel="noopener noreferrer" @click="event('click')">{{ad.cta_text}}</a>
    <button v-if="ad?.skip_after!=null" :disabled="!canSkip" @click="complete('skip')">{{canSkip?'Пропустить':`Пропустить через ${Math.ceil((ad?.skip_after||0)-elapsed)} сек`}}</button>
-   <a href="/profile?tab=subscription" target="_blank" rel="noopener noreferrer">Отключить рекламу с PRO</a>
+   <a v-if="!(mobile&&proSlot)" href="/profile?tab=subscription" target="_blank" rel="noopener noreferrer">Отключить рекламу с PRO</a>
   </div>
+  <Teleport v-if="mobile&&proSlot" :to="proSlot"><a v-if="active" class="ad-pro-below" data-testid="ad-pro-below" href="/profile?tab=subscription" target="_blank" rel="noopener noreferrer">Отключить рекламу с PRO</a></Teleport>
  </div>
 </template>
 <style scoped>
@@ -285,6 +296,8 @@ defineExpose({busy,active,playing,blocked,adMuted,preroll,tick,end,unlock,restar
 .ad-playback-container video.preload{visibility:visible;opacity:.001;pointer-events:none}
 .ad-sound{position:absolute;top:20px;right:20px;border:1px solid var(--ui-control);border-radius:var(--ui-radius);background:var(--ui-raised);color:white;padding:8px 12px;font:14px var(--ui-font);cursor:pointer}
 .ad-label{position:absolute;top:20px;left:20px;border-radius:var(--ui-radius);padding:8px 12px;background:#111c;color:white;font:14px var(--ui-font)}.ad-actions{position:absolute;bottom:24px;right:20px;left:20px;display:flex;justify-content:flex-end;gap:12px;flex-wrap:wrap}.ad-actions a,.ad-actions button,.ad-play{border:1px solid var(--ui-control);border-radius:var(--ui-radius);background:var(--ui-raised);color:white;padding:10px 14px;text-decoration:none;font:14px var(--ui-font);cursor:pointer}.ad-actions button:disabled{opacity:.6;cursor:default}.ad-loading,.ad-play{position:absolute;top:45%;left:50%;transform:translate(-50%,-50%);color:var(--ui-text)}
+/* Phones: the PRO offer under the stage (owner, release mobile-unified-player-20261218: it covered the ad), smaller. */
+.ad-pro-below{display:block;width:max-content;max-width:calc(100% - 24px);margin:6px 12px 0 auto;padding:2px 0;font:11px/1.4 var(--ui-font);color:#ffffffb3;text-decoration:underline;text-underline-offset:2px;box-sizing:border-box}
 /* Phones: the layer fades in / out (opacity) instead of jumping between hidden and visible. */
 .ad-playback-container.is-mobile{opacity:0;transition:opacity .5s ease,visibility 0s linear .5s}.ad-playback-container.is-mobile.visible{opacity:1;transition:opacity .5s ease,visibility 0s}
 @media (prefers-reduced-motion:reduce){.ad-playback-container.is-mobile,.ad-playback-container.is-mobile.visible{transition:none}}
