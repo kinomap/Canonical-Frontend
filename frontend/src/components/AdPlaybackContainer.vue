@@ -7,7 +7,7 @@ import { exitFilmFullscreen, type StageVeil } from '@/lib/stageVeil'
 // iOS 15 has no AbortSignal.timeout (Safari 16+): it threw before the first ad request (TZ Block 1).
 import { timeoutSignal } from '@/lib/mobileCompat'
 // TZ «unified mobile player» Блок Б п.2 (phones): the ad's sound fades in / out through the stage GainNode.
-import { AD_FADE_IN_MS, AD_FADE_OUT_MS, fadeMedia, routeThroughGain } from '@/lib/mobileAudioFade'
+import { AD_FADE_IN_MS, AD_FADE_OUT_MS, fadeMedia, resumeFilmFaded, routeThroughGain } from '@/lib/mobileAudioFade'
 import { stageLog } from '@/lib/mobileStageLog'
 /**
  * surface: where this playback happens (Ad Studio «Среды показа»); the plan holds only ads enabled there.
@@ -187,6 +187,8 @@ async function runVeiled(list:Cue[],g:number,veil:StageVeil):Promise<boolean>{
  if(g===generation){loading.value=false;active.value=false}
  return paused
 }
+/** Resumes `main`; phones after an ad break (the veiled run paused it): its sound fades in (Блок Б п.2), desktop unchanged. */
+function resumeMain(afterBreak:boolean){if(mobile&&afterBreak){resumeFilmFaded(props.main)?.catch?.(()=>{});return}props.main?.play()?.catch(()=>{})}
 /** The film is resumed by this container after a break: the veil lifts on its first frame. */
 function resumed(){if(props.veil&&props.main)props.veil.liftOn(props.main)}
 async function initialize(){
@@ -208,14 +210,14 @@ async function startInitial(g:number){
  preStarted=true
  let paused=false
  await (running=run(cues.filter(c=>c.kind==='pre'&&!played.has(c.id)),g).then(x=>{paused=x}))
- if(g===generation&&!disposed&&requested.value){loading.value=false;if(props.source&&(paused||!props.hostStarts)){props.main?.play()?.catch(()=>{});if(!props.hostStarts&&(paused||props.veil?.shown.value))resumed()}}
+ if(g===generation&&!disposed&&requested.value){loading.value=false;if(props.source&&(paused||!props.hostStarts)){resumeMain(paused);if(!props.hostStarts&&(paused||props.veil?.shown.value))resumed()}}
  settle(g)
 }
 function tick(){
  if(!requested.value||!props.main||busy.value)return
  const time=props.main.currentTime,duration=props.main.duration
  const due=pendingCues(cues,played,time,duration)
- if(due.length){void (running=run(due,generation)).then((paused)=>{if(!disposed&&!busy.value&&props.source){props.main?.play()?.catch(()=>{});if(paused)resumed()}});return}
+ if(due.length){void (running=run(due,generation)).then((paused)=>{if(!disposed&&!busy.value&&props.source){resumeMain(paused);if(paused)resumed()}});return}
  const next=resolvedCues(cues,duration).filter(c=>c.kind==='mid'&&!played.has(c.id)&&c.at_sec>time&&c.at_sec-time<=15&&(!Number.isFinite(duration)||c.at_sec<duration)).sort((a,b)=>a.at_sec-b.at_sec)[0]
  if(next&&prepared?.id!==next.id)void preload(next)
 }
@@ -260,7 +262,10 @@ function halt(){generation++;preStarted=false;settledSent=false;clearTimer();con
  * Desktop keeps the element mounted only with an ad (unchanged DOM) and never calls this.
  */
 const mobile=isMobileBrowser()
-function unlock(){const el=media.value;if(!el)return;try{el.load()}catch{/* jsdom */}}
+function unlock(){const el=media.value;if(!el)return;try{el.load()}catch{/* jsdom */}
+ /* WebKit: a MediaElementAudioSource created right before play() (start()) stalled the first pre-roll for the whole
+    watchdog (~20 s, then «error»). Route the still source-less element in the tap itself, at gain 0; start() reuses it. */
+ if(mobile){const route=routeThroughGain(el,'ad');if(route)route.set(0)}}
 /** Phones with a veil: the layer shows only with an ad on (or a break loading under the black veil); it fades (opacity), never jumps. */
 const layerOn=computed(()=>mobile&&props.veil?active.value||(loading.value&&props.veil.shown.value):busy.value)
 defineExpose({busy,active,playing,blocked,adMuted,preroll,tick,end,unlock,restart,halt})

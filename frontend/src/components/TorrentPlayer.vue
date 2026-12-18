@@ -51,7 +51,7 @@ import { StreamRecovery, isFinalRecoveryError, recoverableMediaError, resumeTarg
 import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, fadeInFilm, firstFrameWatcher, holdWarm, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, prefersReducedMotion, type IntroGate } from '@/lib/cinemaIntro'
 // TZ «unified mobile player» (phones only): the shared stage orchestrator, the gain manager and the stage log.
 import { createPhoneIntroGate, createSeekIndicator, createStageFlow, hlsFailureFatal, phoneReleaseVerdict, probeHlsStart, stageLog, withVideoCodecs, type PhoneIntroGate, type ReleaseMedia } from '@/lib/mobileStageFlow'
-import { INTRO_FADE_OUT_MS, unlockStageAudio } from '@/lib/mobileAudioFade'
+import { INTRO_FADE_OUT_MS, unlockStageAudio, isFadingIn } from '@/lib/mobileAudioFade'
 const props = withDefaults(defineProps<{
   access: boolean | null
   accessError: boolean
@@ -1037,7 +1037,8 @@ function unmuteFilm(v: HTMLVideoElement) {
   soundLocked.value = false
   filmMuted.value = false
   v.muted = false
-  try { v.volume = 1 } catch { /* read-only volume (iOS) */ }
+  // Phones: right after a pre-roll the film fades in (resumeFilmFaded); never jump it back to 100 % meanwhile.
+  if (!isFadingIn(v)) { try { v.volume = 1 } catch { /* read-only volume (iOS) */ } }
 }
 function onMetadata() {
   const v = video.value
