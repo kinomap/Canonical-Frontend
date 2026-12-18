@@ -9,6 +9,10 @@ import { pictureWatcher } from '@/lib/mobileCompat'
 import { VEIL_SAFETY_MS, createStageVeil } from '@/lib/stageVeil'
 import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, pausedFilmReady, prefersReducedMotion, probeFilmBytes, type IntroGate } from '@/lib/cinemaIntro'
 import { StreamRecovery, isFinalRecoveryError, recoverableMediaError, resumeTarget, type RecoveryAttempt, type RecoveryReason, type RecoveryResult } from '@/lib/streamRecovery'
+import { isSmartTvClient } from '@/lib/tvClient'
+// TZ «unified mobile player» (phones only): the shared intro-exit gate, «Загрузка фрагмента…», stage audio fades.
+import { createPhoneIntroGate, createSeekIndicator, stageLog, type PhoneIntroGate } from '@/lib/mobileStageFlow'
+import { INTRO_FADE_OUT_MS, fadeMedia, routeThroughGain, unlockStageAudio, volumeWritable } from '@/lib/mobileAudioFade'
 import { computed, nextTick, ref, onMounted, onBeforeUnmount, watch } from 'vue'
 
 const props = withDefaults(defineProps<{
@@ -42,6 +46,21 @@ const adsRef=ref<InstanceType<typeof AdPlaybackContainer>|null>(null)
  */
 const phone = isMobileBrowser()
 const veil = phone ? createStageVeil() : null
+/**
+ * Phones only (`isMobileBrowser() && !isSmartTvClient()`, TZ «unified mobile player» Блок А п.3 / Б / В п.3): the
+ * same stage as TorrentPlayer — no desktop HTML HUD, native `controls` on the film stage only, the shared intro
+ * gate (>= 5 s AND first bytes), the intro's gain fade-out before the ad / film, the film's fade-in, `/ads/prepare`
+ * held until the viewer's ▶ started a stream, «Загрузка фрагмента…» after ~600 ms of waiting / seeking.
+ * Desktop (and any TV client) keeps every branch below exactly as before.
+ */
+const mobileUi = phone && !isSmartTvClient()
+const FILM_FADE_IN_MS = 600
+let phoneGate: PhoneIntroGate | null = null
+/** Phones: the intro's sound / picture are fading out; the film and the pre-roll wait for 0 (never over it). */
+const introFading = ref(false)
+const introRef = ref<{ end?: () => Promise<void> } | null>(null)
+const seekLoading = ref(false)
+const seekIndicator = createSeekIndicator((on) => { seekLoading.value = on })
 /** Phones: the poster stays over the stage while the veil fades in after the Play tap. */
 const stageHold = ref(false)
 let introOnScreen = false
@@ -149,7 +168,7 @@ let primeTimer: ReturnType<typeof setTimeout> | undefined
 const PRIME_LIMIT_MS = 20_000
 let startGuard: ReturnType<typeof setTimeout> | undefined
 let adReveal: ReturnType<typeof setTimeout> | undefined
-const introLeaving = computed(() => !introPlaying.value && !(awaitingAd.value && !adsRef.value?.playing && !adsRef.value?.blocked))
+const introLeaving = computed(() => !introPlaying.value && !introFading.value && !(awaitingAd.value && !adsRef.value?.playing && !adsRef.value?.blocked))
 function clearIntroTimers() { clearTimeout(startGuard); clearTimeout(introTimer); clearTimeout(introFade); clearTimeout(introMin); clearInterval(introPoll); clearTimeout(adReveal); introMin = undefined; introPoll = undefined; introFade = undefined }
 /** Bumped on every new source: a late config answer for an older source never starts its intro. */
 let introDecision = 0
@@ -207,6 +226,7 @@ function beginIntro() {
   introKey.value++
   introStartedAt = introClock.now()
   introGate = createIntroGate(introStartedAt)
+  phoneGate = mobileUi ? createPhoneIntroGate(introStartedAt) : null
   clipEnded = prefersReducedMotion()
   waitingFilm.value = false
   videoRef.value?.pause()
@@ -292,6 +312,20 @@ function introHandoff() {
   // A broken film source gives way to the player's error message, never to a black screen.
   if (film?.error) return finishIntro(true)
   const ready = filmReadyNow(film)
+  if (phoneGate) {
+    // Phones: the ONE decision point shared with TorrentPlayer (mobileStageFlow.createPhoneIntroGate). The TG film is
+    // held paused under the intro, so its first bytes (probeFilmBytes / readyState) are enough (needFrames false).
+    const preroll = !props.targetId ? 'none' : (adsRef.value?.preroll ?? 'pending')
+    const decision = phoneGate.decide({ bytesReady: ready, framesReady: false, preroll, clipEnded, fatal: false, needFrames: false })
+    if (decision === 'wait') {
+      waitingFilm.value = clipEnded && introRemaining(introStartedAt) <= 0 && !ready
+      // iOS never buffers a paused <video>: a refused probe at the clip's end hands over to the element itself.
+      if (waitingFilm.value && filmProbeFailed) finishIntro()
+      return
+    }
+    waitingFilm.value = false
+    return finishIntro(decision === 'abort')
+  }
   // The intro minimum counts only when the film's bytes are ready; otherwise the clip plays to its end.
   if (!introGate?.open(ready, clipEnded)) {
     waitingFilm.value = clipEnded && introRemaining(introStartedAt) <= 0
@@ -325,9 +359,50 @@ function finishIntro(force: boolean | Event = false) {
   awaitingAd.value = !veil && !!props.targetId && adsRef.value?.preroll === 'ready'
   if (awaitingAd.value) adReveal = setTimeout(() => { awaitingAd.value = false }, AD_REVEAL_GRACE_MS)
   introPlaying.value = false
+  if (mobileUi) { leaveIntroFaded(force === true); return }
   // No ads for this video: the film starts itself; otherwise the ad container starts the pre-roll, then the film.
   if (!props.targetId && props.requested !== false) resilientPlay(videoRef.value)
   guardFilmStart()
+}
+/**
+ * Phones, Intro → Ad / Film (Блок Б п.2): the intro's sound reaches gain 0 together with the black veil BEFORE the
+ * pre-roll (ad container `requested`) or the film's sound starts — never a film at 100 % over a fading intro.
+ * A fatal start (`aborted`) leaves at once: the honest notice is not delayed.
+ */
+function leaveIntroFaded(aborted: boolean) {
+  const decision = introDecision
+  stageLog('intro:fade-out', { surface: 'telegram', to: props.targetId ? 'ad' : 'film', ms: INTRO_FADE_OUT_MS, aborted })
+  const done = () => {
+    if (!introFading.value) return
+    introFading.value = false
+    if (decision !== introDecision) return
+    if (!aborted && !props.targetId && props.requested !== false) playFilmFaded(videoRef.value)
+    guardFilmStart()
+  }
+  introFading.value = true
+  if (aborted) { done(); return }
+  const safety = new Promise<void>((resolve) => setTimeout(resolve, INTRO_FADE_OUT_MS + VEIL_SAFETY_MS))
+  void Promise.race([Promise.all([veil?.cover(), introRef.value?.end?.()]), safety]).catch(() => {}).then(done)
+}
+/**
+ * Phones: the film's sound fades in (equal-power / smoothstep) — through a GainNode only for a CORS progressive file
+ * (never MediaElementAudioSource over iOS native HLS), else by a writable `volume` (Android); on iOS (read-only
+ * volume) the outgoing intro / ad already reached 0, so the film simply starts.
+ */
+function playFilmFaded(v: HTMLVideoElement | null | undefined) {
+  if (!v) return
+  const nativeHls = /\.m3u8(?:[?#]|$)/i.test(v.currentSrc || v.getAttribute('src') || '')
+  const route = v.crossOrigin && !nativeHls ? routeThroughGain(v, 'film') : null
+  if (route) { route.set(0); resilientPlay(v); void route.fadeTo(1, FILM_FADE_IN_MS); stageLog('film:fade-in', { path: 'gain', ms: FILM_FADE_IN_MS }); return }
+  if (volumeWritable(v)) {
+    try { v.volume = 0 } catch { /* read-only */ }
+    resilientPlay(v)
+    void fadeMedia(v, 1, FILM_FADE_IN_MS, 'film')
+    stageLog('film:fade-in', { path: 'volume', ms: FILM_FADE_IN_MS })
+    return
+  }
+  stageLog('film:fade-in', { path: 'none' })
+  resilientPlay(v)
 }
 /** Phones: the browser refused the audible start and the film plays muted (chip «Звук выключен — нажмите»). */
 const soundBlocked = ref(false)
@@ -416,7 +491,7 @@ watch([() => props.src, () => props.requested], ([src, requested], old) => {
   if (veil && oldSrc && oldSrc !== src && oldRequested === true && !primed && !stagePrimed && pictureOnScreen()) return switchVeiled(src)
   startIntroFor(src)
 }, { immediate: true })
-onBeforeUnmount(() => { clearIntroTimers(); resetProbe(); clearTimeout(primeTimer); clearTimeout(stageSafety); clearTimeout(veilGuard); switching = 0; veil?.dispose() })
+onBeforeUnmount(() => { seekIndicator.dispose(); clearIntroTimers(); resetProbe(); clearTimeout(primeTimer); clearTimeout(stageSafety); clearTimeout(veilGuard); switching = 0; veil?.dispose() })
 /**
  * Stream recovery (0.4.9): a film that already played is never closed by a broken stream. An engine
  * error, a premature «ended» (the browser's view of a cut connection), a frozen position while
@@ -618,14 +693,16 @@ function resume(){silentReported=true;sound.finish();picture.finish();const play
  */
 function unlockMedia(){
   if(!isMobileBrowser())return
+  // Phones: the stage AudioContext (intro / ad GainNodes) is resumed inside the tap itself, never in a nextTick.
+  if(mobileUi)unlockStageAudio()
   const film=videoRef.value
   if(film&&!film.getAttribute('src')&&!film.currentSrc){try{film.load()}catch{/* jsdom */}}
   adsRef.value?.unlock?.()
 }
 defineExpose({pause,resume,primeIntro,cancelPrimedIntro,leaseLost,unlockMedia})
-function handleSeeked(){if(videoRef.value&&!videoRef.value.ended)historyEnded=false;if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy)recovery.noteSeeked(videoRef.value.currentTime);void saveHistory()}
+function handleSeeked(){seekIndicator.clear();if(videoRef.value&&!videoRef.value.ended)historyEnded=false;if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy)recovery.noteSeeked(videoRef.value.currentTime);void saveHistory()}
 // 0.4.10: a seek starts its own stall clock: one that never lands reopens the stream at the target.
-function handleSeeking(){adsRef.value?.tick();if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy)recovery.noteSeeking(videoRef.value.currentTime)}
+function handleSeeking(){if(mobileUi&&filmPlayed)seekIndicator.wait();adsRef.value?.tick();if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy)recovery.noteSeeking(videoRef.value.currentTime)}
 function handleLoadedMetadata() {
   if (!videoRef.value) return
   duration.value = videoRef.value.duration
@@ -653,10 +730,23 @@ function handleLoadedMetadata() {
 
 function handleWaiting() {
   isBuffering.value = true
+  // Phones (Блок В п.3): «Загрузка фрагмента…» after ~600 ms of a film that stopped to load.
+  if (mobileUi && filmPlayed) seekIndicator.wait()
 }
+/**
+ * Phones: the film stage proper (no prestart, intro or ad on it): only here the native controls are shown — history,
+ * time and fullscreen keep working through the element's own events (pause / playing / seeked / timeupdate).
+ */
+const filmStage = computed(() => mobileUi && props.requested === true && !!props.src && !introShown.value && !introPlaying.value && !introFading.value && !adsRef.value?.busy)
+watch(filmStage, (on) => { if (!on) seekIndicator.clear() })
+/** `/ads/prepare` (an `ad_deliveries` row) is held on phones until the viewer's ▶ started a stream that passed the check. */
+const adPrepareAllowed = computed(() => !mobileUi || (props.requested === true && !!props.src))
+/** Desktop: a click on the picture toggles play. Phones: the native controls own the taps (no double toggle). */
+function onVideoClick() { if (!mobileUi) togglePlay() }
 
 function handlePlaying() {
   if(adsRef.value?.busy){videoRef.value?.pause();return}
+  seekIndicator.clear()
   isBuffering.value = false
   isPlaying.value = true
   // Phones: the film came up under the veil of the tap / episode switch (no intro, no ad): it lifts now.
@@ -669,6 +759,7 @@ function handlePlaying() {
 
 function handleCanPlay() {
   isBuffering.value = false
+  if (videoRef.value && !videoRef.value.paused) seekIndicator.clear()
 }
 
 function handlePause() {
@@ -845,7 +936,7 @@ onBeforeUnmount(() => {
 <template>
   <div 
     class="video-player-container" 
-    :class="{ 'fullscreen': isFullscreen, 'hide-cursor': !isControlsVisible && isPlaying }"
+    :class="{ 'fullscreen': isFullscreen, 'hide-cursor': !isControlsVisible && isPlaying, 'is-mobile-stage': mobileUi }"
     @mousemove="showControls"
     @mouseleave="handleMouseLeave"
     @click="showControls"
@@ -867,36 +958,39 @@ onBeforeUnmount(() => {
         @suspend="filmSuspended = true"
         @pause="handlePause"
         @ended="handleEnded"
-        @click="togglePlay"
+        @click="onVideoClick"
+        :controls="mobileUi ? filmStage : undefined"
         :autoplay="requested && !targetId && !introPlaying"
         @seeking="handleSeeking"
         @seeked="handleSeeked"
       ></video>
       
-      <AdPlaybackContainer ref="adsRef" :main="videoRef" :target-id="targetId" :target-type="targetType" :source="src" :requested="requested && Boolean(src) && !introPlaying" :covered="(introPlaying || introShown) && !introLeaving" surface="telegram_browser" :veil="veil" @settled="awaitingAd = false; guardFilmStart()" />
+      <AdPlaybackContainer ref="adsRef" :main="videoRef" :target-id="targetId" :target-type="targetType" :source="src" :requested="requested && Boolean(src) && !introPlaying && !introFading" :prepare-allowed="adPrepareAllowed" :covered="(introPlaying || introShown) && !introLeaving" surface="telegram_browser" :veil="veil" @settled="awaitingAd = false; guardFilmStart()" />
       <div v-if="introShown" class="vp-intro" :class="{ 'is-leaving': introLeaving && !veil }" :style="{ transitionDuration: DISSOLVE_MS + 'ms' }" data-testid="telegram-intro" @click.stop>
-        <CinemaIntro :key="introKey" :active="introPlaying" :fade-ms="DISSOLVE_MS" target="browser_telegram" @started="introStarted" @finished="introClipDone" />
+        <CinemaIntro ref="introRef" :key="introKey" :active="introPlaying" :fade-ms="DISSOLVE_MS" target="browser_telegram" @started="introStarted" @finished="introClipDone" />
         <div v-if="waitingFilm" class="vp-intro-wait" role="status" data-testid="intro-film-wait"><span class="spinner"></span>{{ tr('Загружаем фильм…', 'Loading the film…') }}</div>
       </div>
       <img v-if="stageHold && poster" :src="poster" alt="" class="vp-stage-hold" data-testid="stage-hold" />
       <div v-if="veil" :ref="veil.bind" class="vp-veil" :class="{ on: veil.shown.value }" :style="{ transitionDuration: veil.ms + 'ms' }" aria-hidden="true" data-testid="stage-veil" />
       <slot name="overlay" />
       <!-- Buffering overlay -->
-      <div class="buf-overlay" :class="{ show: isBuffering || reconnecting }">
+      <div class="buf-overlay" :class="{ show: mobileUi ? reconnecting : (isBuffering || reconnecting) }">
         <div class="spinner"></div>
       </div>
+      <div v-if="seekLoading && filmStage && !reconnecting" class="vp-seek-wait" role="status" data-testid="seek-wait"><span class="spinner"></span>{{ tr('Загрузка фрагмента…', 'Loading this part…') }}</div>
       <button v-if="soundBlocked && !introShown && !adsRef?.busy" type="button" class="vp-sound-chip" data-testid="film-sound-chip" @click.stop="restoreFilmSound">{{ tr('Звук выключен — нажмите', 'Sound is off — tap') }}</button>
       <p v-if="reconnecting" class="reconnect-notice" role="status" data-testid="player-reconnecting">{{ tr('Связь прервалась — восстанавливаем воспроизведение…', 'Connection lost — resuming playback…') }}</p>
 
       <!-- Top gradient & title -->
-      <transition name="fade-slide-down">
+      <!-- Phones: no desktop HTML HUD over the small stage — the native controls of the film stage only. -->
+      <transition v-if="!mobileUi" name="fade-slide-down">
         <div class="top-controls-overlay" v-show="isControlsVisible || !isPlaying">
           <div class="now-playing-title">{{ title }}</div>
         </div>
       </transition>
 
       <!-- Bottom controls overlay -->
-      <transition name="fade-slide-up">
+      <transition v-if="!mobileUi" name="fade-slide-up">
         <div class="bottom-controls-overlay" v-show="isControlsVisible || !isPlaying">
           <div 
             class="progress-wrap" 
@@ -1174,4 +1268,4 @@ input[type="range"].vol-slider::-webkit-slider-thumb {
 .vp-veil{position:absolute;inset:0;z-index:45;background:#000;opacity:0;pointer-events:none;transition-property:opacity;transition-timing-function:ease}
 .vp-veil.on{opacity:1}
 @media (prefers-reduced-motion:reduce){.vp-veil{transition:none}}
-.vp-sound-chip{position:absolute;top:12px;right:12px;z-index:31;display:inline-flex;align-items:center;gap:6px;border:1px solid #ffffff59;border-radius:999px;background:#111c;color:#fff;padding:7px 12px;font-family:inherit;font-weight:600;font-size:13px;line-height:1.2;cursor:pointer;max-width:calc(100% - 24px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.vp-sound-chip:before{content:'🔇';font-size:14px}.reconnect-notice{position:absolute;left:50%;bottom:96px;transform:translateX(-50%);z-index:31;background:#181818e6;color:#fff;padding:8px 14px;font-size:13px;border:1px solid #313131;border-radius:8px;pointer-events:none;white-space:nowrap;max-width:calc(100% - 24px);overflow:hidden;text-overflow:ellipsis}.history-save-notice{position:absolute;top:8px;left:8px;right:8px;z-index:30;background:#181818e6;color:#fff;padding:8px 12px;font-size:12px;border:1px solid #313131;border-radius:8px;pointer-events:none}</style>
+.vp-sound-chip{position:absolute;top:12px;right:12px;z-index:31;display:inline-flex;align-items:center;gap:6px;border:1px solid #ffffff59;border-radius:999px;background:#111c;color:#fff;padding:7px 12px;font-family:inherit;font-weight:600;font-size:13px;line-height:1.2;cursor:pointer;max-width:calc(100% - 24px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.vp-sound-chip:before{content:'🔇';font-size:14px}.reconnect-notice{position:absolute;left:50%;bottom:96px;transform:translateX(-50%);z-index:31;background:#181818e6;color:#fff;padding:8px 14px;font-size:13px;border:1px solid #313131;border-radius:8px;pointer-events:none;white-space:nowrap;max-width:calc(100% - 24px);overflow:hidden;text-overflow:ellipsis}.history-save-notice{position:absolute;top:8px;left:8px;right:8px;z-index:30;background:#181818e6;color:#fff;padding:8px 12px;font-size:12px;border:1px solid #313131;border-radius:8px;pointer-events:none}.video-player-container.is-mobile-stage{max-width:none;border-radius:0;background:#000}.vp-seek-wait{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:33;display:flex;align-items:center;gap:8px;max-width:calc(100% - 24px);box-sizing:border-box;padding:6px 12px;border-radius:999px;background:rgba(7,11,14,.72);color:#fff;font-size:13px;line-height:1.3;pointer-events:none;white-space:nowrap}.vp-seek-wait .spinner{width:14px;height:14px;border-width:2px}</style>

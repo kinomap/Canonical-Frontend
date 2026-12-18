@@ -15,6 +15,8 @@ import DesktopPlayerModal from '@/components/DesktopPlayerModal.vue'
 import { torrentPlaybackApi } from '@/api/torrents'
 import { useDesktopHandoff } from '@/composables/useDesktopHandoff'
 import { isMobileBrowser, type CompatibilityIssue } from '@/lib/browserCodecs'
+import { isSmartTvClient } from '@/lib/tvClient'
+import { telegramPhoneVerdict, type FatalReason } from '@/lib/mobileStageFlow'
 import { loadIntroConfig } from '@/lib/cinemaIntro'
 import PlaybackUnavailable from '@/components/PlaybackUnavailable.vue'
 import PlaybackSubscription from '@/components/PlaybackSubscription.vue'
@@ -49,6 +51,18 @@ const playbackStarting = ref(false)
  * playing the intro inside a display:none container. Desktop keeps the previous key and timing.
  */
 const mobile = isMobileBrowser()
+/**
+ * Phones only (`isMobileBrowser() && !isSmartTvClient()`, TZ «unified mobile player» Блок А п.1 / Г п.1): the
+ * player is the edge-to-edge 16:9 top stage of TorrentCatalogView (backdrop || poster, 68 px ▶, bottom vignette);
+ * VideoPlayer and its prestart live in that ONE stage (no splash unmount + v-show swap), the honest notice too.
+ */
+const mobileStage = mobile && !isSmartTvClient()
+const VERDICT_ISSUES: Record<FatalReason, CompatibilityIssue> = { container: 'container', 'video-codec': 'codec', 'bit-depth': 'pixel', unavailable: 'unavailable' }
+/** Phones: a tap on the stage while a notice / check owns it does nothing (the ▶ is not drawn then). */
+function stageTap() {
+  if (subscriptionRequired.value || unavailableWarning.value || diagnosing.value) return
+  void handlePlay()
+}
 const playerEpoch = ref(0)
 const playerKey = computed(() => mobile ? `${movieId.value}:${playerEpoch.value}` : (selectedSourceId.value || movieId.value))
 const introStarting = ref(false)
@@ -194,6 +208,16 @@ async function handlePlay() {
   compatIssue.value = null
   codecIssue.value = null
   handoff.reset()
+  // Phones (Блок Г п.1 / п.2.4): the catalogue already says this film cannot play here — the notice shows in the
+  // stage at once: no intro, no unlock, no playback session, no /ads/prepare.
+  if (mobileStage && movie.value) {
+    const verdict = telegramPhoneVerdict({ status: movie.value.status, mime: movie.value.mime_type })
+    if (verdict.fatal) {
+      compatIssue.value = (verdict.reason && VERDICT_ISSUES[verdict.reason]) || 'codec'
+      compatibilityWarning.value = true
+      return
+    }
+  }
   // Revalidate the admin intro targets in parallel with the stream request (no extra wait).
   void loadIntroConfig()
   // The intro starts right here, inside the click (its sound needs the user gesture), not after the requests below.
@@ -403,7 +427,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="movie-details-page">
+  <div class="movie-details-page" :class="{ 'is-mobile': mobileStage }">
     <nav class="details-nav">
       <a :href="backTarget" class="back-link" @click="returnToListing(router, $event)">
         <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -413,7 +437,7 @@ onMounted(() => {
 
     <!-- Loading Skeleton (matches exact YouTube layout to avoid UI flash) -->
     <div v-if="loading" class="yt-layout skeleton-layout">
-      <div class="player-container player-skeleton"></div>
+      <div class="player-container player-skeleton" :class="{ 'is-mobile-stage': mobileStage }"></div>
       <div class="main-content">
         <div class="title-skeleton"></div>
         <div class="reactions-skeleton"></div>
@@ -450,7 +474,7 @@ onMounted(() => {
     </div>
 
     <!-- Details View (YouTube-style) -->
-    <div v-else-if="movie" class="yt-layout">
+    <div v-else-if="movie" class="yt-layout" :class="{ 'is-mobile': mobileStage }">
       <section v-if="movie.parts?.length" class="movie-parts" aria-label="Части фильма">
         <p>Фильм разделён на {{ movie.parts.length }} части. Выберите часть для просмотра.</p>
         <div class="movie-part-buttons">
@@ -461,7 +485,21 @@ onMounted(() => {
         <p v-if="selectedPart" role="status">Выбрана часть {{ selectedPart.number }} из {{ selectedPart.total }}</p>
       </section>
       <!-- Player Area -->
-      <div v-if="!shouldPlay && !introStarting && !subscriptionRequired && !compatibilityWarning && !unavailableWarning && !diagnosing" class="player-container" :aria-busy="playbackStarting" @click="handlePlay">
+      <!-- Phones: ONE edge-to-edge 16:9 stage — the player, its prestart (backdrop + ▶) and the honest notice. -->
+      <div v-if="mobileStage" class="mobile-stage tg-stage" :class="{ 'has-notice': compatibilityWarning }" data-testid="mobile-stage">
+        <VideoPlayer ref="videoPlayer" :key="playerKey" :history-session-id="historySessionId" :initial-position="resumePosition" :traffic-id="trafficId" :target-id="isAuthenticated?movie?.id:undefined" target-type="movie" :requested="shouldPlay" :src="streamUrl||''" :poster="movie.backdrop || movie.poster || undefined" :title="movie.title" :refresh-stream="refreshStream" @ended="handlePlaybackEnded" @media-error="handleMediaError" @codec-issue="onCodecIssue">
+          <template #overlay>
+            <PlaybackCompatibility v-if="codecIssue" overlay can-browse :issue="codecIssue" :busy="handoff.busy" :status="handoff.status" :error="handoff.error" :pro="handoff.pro" @desktop="openInPlayer" @browser="continueInBrowser" @close="dismissCompatibility" />
+          </template>
+        </VideoPlayer>
+        <div v-if="!shouldPlay && !introStarting && !compatibilityWarning" class="player-container stage-prestart" :aria-busy="playbackStarting" data-testid="mobile-prestart" @click="stageTap">
+          <img v-if="movie.backdrop || movie.poster" :src="movie.backdrop || movie.poster || undefined" alt="" class="stage-backdrop" data-testid="stage-backdrop" />
+          <button v-if="!subscriptionRequired && !unavailableWarning && !diagnosing" type="button" class="stage-play" data-testid="stage-play" :disabled="playbackStarting" :aria-label="playbackStarting ? 'Подготовка…' : 'Смотреть'" @click.stop="stageTap"><span class="stage-play__icon" aria-hidden="true"></span></button>
+          <p v-if="diagnosing" class="stage-status" role="status">Проверяем доступность фильма…</p>
+        </div>
+        <PlaybackCompatibility v-if="compatibilityWarning" overlay :issue="compatIssue || 'codec'" :busy="handoff.busy" :status="handoff.status" :error="handoff.error" :pro="handoff.pro" @desktop="openInPlayer" @close="dismissCompatibility" />
+      </div>
+      <div v-else-if="!shouldPlay && !introStarting && !subscriptionRequired && !compatibilityWarning && !unavailableWarning && !diagnosing" class="player-container" :aria-busy="playbackStarting" @click="handlePlay">
         <div class="player-splash" :style="{ backgroundImage: `url(${movie.backdrop || movie.poster})` }">
           <div class="player-overlay">
             <div class="play-circle">
@@ -471,15 +509,15 @@ onMounted(() => {
         </div>
       </div>
       <PlaybackSubscription v-if="subscriptionRequired" :poster="movie.backdrop || movie.poster || undefined" />
-      <VideoPlayer ref="videoPlayer" :key="playerKey" :history-session-id="historySessionId" :initial-position="resumePosition" :traffic-id="trafficId" :target-id="isAuthenticated?movie?.id:undefined" target-type="movie" v-show="shouldPlay || introStarting" :requested="shouldPlay" :src="streamUrl||''" :poster="movie.backdrop || movie.poster || undefined" :title="movie.title" :refresh-stream="refreshStream" @ended="handlePlaybackEnded" @media-error="handleMediaError" @codec-issue="onCodecIssue">
+      <VideoPlayer v-if="!mobileStage" ref="videoPlayer" :key="playerKey" :history-session-id="historySessionId" :initial-position="resumePosition" :traffic-id="trafficId" :target-id="isAuthenticated?movie?.id:undefined" target-type="movie" v-show="shouldPlay || introStarting" :requested="shouldPlay" :src="streamUrl||''" :poster="movie.backdrop || movie.poster || undefined" :title="movie.title" :refresh-stream="refreshStream" @ended="handlePlaybackEnded" @media-error="handleMediaError" @codec-issue="onCodecIssue">
         <template #overlay>
           <PlaybackCompatibility v-if="codecIssue" overlay can-browse :issue="codecIssue" :busy="handoff.busy" :status="handoff.status" :error="handoff.error" :pro="handoff.pro" @desktop="openInPlayer" @browser="continueInBrowser" @close="dismissCompatibility" />
         </template>
       </VideoPlayer>
-      <p v-if="diagnosing" role="status">Проверяем доступность фильма…</p>
+      <p v-if="diagnosing && !mobileStage" role="status">Проверяем доступность фильма…</p>
       <PlaybackUnavailable v-if="unavailableWarning" />
-      <PlaybackCompatibility v-else-if="compatibilityWarning" :poster="movie.backdrop || movie.poster || undefined" :issue="compatIssue || 'codec'" :busy="handoff.busy" :status="handoff.status" :error="handoff.error" :pro="handoff.pro" @desktop="openInPlayer" @close="dismissCompatibility" />
-      <p v-else-if="handoff.status && !codecIssue" class="handoff-status" role="status">{{ handoff.status }}</p>
+      <PlaybackCompatibility v-else-if="compatibilityWarning && !mobileStage" :poster="movie.backdrop || movie.poster || undefined" :issue="compatIssue || 'codec'" :busy="handoff.busy" :status="handoff.status" :error="handoff.error" :pro="handoff.pro" @desktop="openInPlayer" @close="dismissCompatibility" />
+      <p v-else-if="handoff.status && !codecIssue && !(mobileStage && compatibilityWarning)" class="handoff-status" role="status">{{ handoff.status }}</p>
       <DesktopPlayerModal :show="handoff.installPrompt || handoff.playerSilent" :variant="handoff.playerSilent ? 'silent' : 'missing'" :can-browse="!!codecIssue" @close="handoff.closeInstall()" @browser="continueInBrowser" @retry="handoff.retry()" />
       <!-- Inline player error (non-auth failures only) -->
       <div v-if="playError && !compatibilityWarning && !unavailableWarning" class="inline-error" role="alert">
@@ -1110,4 +1148,25 @@ onMounted(() => {
 .movie-part-buttons button:disabled { opacity: .5; cursor: wait; }
 
 .handoff-status{margin:12px 0 0;color:#9ce8d7;font-size:15px}
+/* Phones (TZ «unified mobile player» Блок А): the top 16:9 stage edge to edge, exactly as TorrentCatalogView .mobile-stage. */
+.movie-details-page.is-mobile{overflow-x:hidden;overflow-x:clip}
+.movie-details-page.is-mobile .main-content,.movie-details-page.is-mobile .yt-layout{min-width:0;max-width:100%;box-sizing:border-box}
+.yt-layout.is-mobile .tg-stage{order:-1}
+.tg-stage{position:relative;z-index:21;width:auto;margin:0 calc(-1 * var(--page-frame-gutter, 16px));aspect-ratio:16/9;background:#000;overflow:hidden;box-sizing:border-box;touch-action:manipulation}
+.tg-stage :deep(.video-player-container){position:absolute;inset:0;width:100%;height:100%;max-width:none;aspect-ratio:auto;border-radius:0;background:#000}
+.player-container.stage-prestart{position:absolute;inset:0;z-index:32;width:auto;aspect-ratio:auto;border-radius:0;display:grid;place-items:center;background:#000;cursor:pointer;-webkit-tap-highlight-color:transparent}
+.stage-backdrop{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
+.stage-prestart:after{content:'';position:absolute;inset:0;background:linear-gradient(to bottom,rgba(0,0,0,0) 45%,rgba(0,0,0,.55) 100%);pointer-events:none}
+.stage-play{position:relative;z-index:1;width:68px;height:68px;min-height:0;padding:0;border-radius:50%;border:2px solid rgba(255,255,255,.9);background:rgba(0,0,0,.5);color:#fff;display:grid;place-items:center;cursor:pointer;box-shadow:0 4px 18px rgba(0,0,0,.45)}
+.stage-play:disabled{opacity:.6;cursor:wait}
+.stage-play:focus-visible{outline:2px solid #fff;outline-offset:3px}
+.stage-play__icon{display:block;width:0;height:0;margin-left:5px;border-style:solid;border-width:12px 0 12px 20px;border-color:transparent transparent transparent #fff}
+.stage-status{position:absolute;left:12px;right:12px;bottom:10px;z-index:1;margin:0;font-size:13px;line-height:1.35;color:#fff;text-align:center;text-shadow:0 1px 3px rgba(0,0,0,.9);overflow-wrap:anywhere}
+.tg-stage.has-notice{aspect-ratio:auto;min-height:56.25vw}
+.tg-stage.has-notice > :deep(.compatibility.is-overlay){position:relative;inset:auto;min-height:56.25vw;z-index:40}
+.player-skeleton.is-mobile-stage{width:auto;margin:0 calc(-1 * var(--page-frame-gutter, 16px));border-radius:0}
+.movie-details-page.is-mobile .movie-part-buttons{display:flex;flex-wrap:wrap;gap:8px;max-width:100%}
+.movie-details-page.is-mobile .movie-part-buttons button{max-width:100%;white-space:normal}
+.movie-details-page.is-mobile .desc-stats,.movie-details-page.is-mobile .desc-genres{flex-wrap:wrap;max-width:100%}
+.movie-details-page.is-mobile .movie-title{overflow-wrap:anywhere}
 </style>

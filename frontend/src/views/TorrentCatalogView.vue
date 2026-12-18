@@ -282,4 +282,5 @@ onBeforeUnmount(()=>{++generation;controller?.abort();clearTimeout(heroTimer)})
 /* Phones / tablets: the top 16:9 player edge to edge, then one column (no poster column). */
 .mobile-stage{position:relative;z-index:21;width:100%;max-width:1240px;margin:8px auto 0;box-sizing:border-box}
 .torrent-detail.is-mobile{grid-template-columns:minmax(0,1fr);gap:16px;padding-top:16px}
+@media(max-width:640px){.torrent-title{overflow-x:hidden;overflow-x:clip}.title-badges,.title-facts,.title-chips{flex-wrap:wrap;max-width:100%}}
 </style>

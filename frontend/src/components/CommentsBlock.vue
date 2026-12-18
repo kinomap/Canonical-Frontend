@@ -483,4 +483,5 @@ onBeforeUnmount(() => {
   0% { background-position: 200% 0; }
   100% { background-position: -200% 0; }
 }
+@media (max-width: 600px){textarea,input{max-width:100%;min-width:0;box-sizing:border-box}button{max-width:100%}p,span{overflow-wrap:anywhere}}
 </style>

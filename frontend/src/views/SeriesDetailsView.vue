@@ -7,7 +7,10 @@ import type { SeriesDetail, SeriesSeason, SeriesEpisode } from '@/types/movie'
 import { useAuthStore } from '@/stores/auth'
 import VideoPlayer from '@/components/VideoPlayer.vue'
 import { loadIntroConfig } from '@/lib/cinemaIntro'
-import { isMobileBrowser } from '@/lib/browserCodecs'
+import { isMobileBrowser, type CompatibilityIssue } from '@/lib/browserCodecs'
+import { isSmartTvClient } from '@/lib/tvClient'
+import { telegramPhoneVerdict, type FatalReason } from '@/lib/mobileStageFlow'
+import PlaybackCompatibility from '@/components/PlaybackCompatibility.vue'
 import ReactionsBlock from '@/components/ReactionsBlock.vue'
 import CommentsBlock from '@/components/CommentsBlock.vue'
 import { Play } from 'lucide-vue-next'
@@ -31,6 +34,14 @@ const playbackStarting = ref(false)
 /** Phones (TZ §2.2): unlock the media elements inside the tap and show the player with the intro at once. */
 const mobile = isMobileBrowser()
 const introStarting = ref(false)
+/**
+ * Phones only (`isMobileBrowser() && !isSmartTvClient()`, TZ «unified mobile player» Блок А п.1 / Г п.1): the
+ * edge-to-edge 16:9 top stage of TorrentCatalogView; VideoPlayer, its prestart and the honest notice live in it.
+ */
+const mobileStage = mobile && !isSmartTvClient()
+const VERDICT_ISSUES: Record<FatalReason, CompatibilityIssue> = { container: 'container', 'video-codec': 'codec', 'bit-depth': 'pixel', unavailable: 'unavailable' }
+/** Phones: the episode the viewer picked is known unplayable here — the notice in the stage (no intro, no session). */
+const stageIssue = ref<CompatibilityIssue>(null)
 
 const loading = ref(true)
 const error = ref<string | null>(null)
@@ -111,6 +122,12 @@ async function handlePlay() {
     return
   }
   if (!selectedEpisode.value) return
+  stageIssue.value = null
+  // Phones (Блок Г п.1 / п.2.4): a known unplayable episode shows the notice in the stage at once.
+  if (mobileStage) {
+    const verdict = telegramPhoneVerdict({ status: isEpisodePlayable(selectedEpisode.value) ? null : 'unavailable', mime: selectedEpisode.value.mime_type })
+    if (verdict.fatal) { stageIssue.value = (verdict.reason && VERDICT_ISSUES[verdict.reason]) || 'codec'; return }
+  }
   if (!isEpisodePlayable(selectedEpisode.value)) {
     playError.value = 'Серия недоступна для воспроизведения'
     return
@@ -181,6 +198,7 @@ function selectEpisode(episode: SeriesEpisode) {
   if (!isEpisodePlayable(episode)) return
 
   selectedEpisode.value = episode
+  stageIssue.value = null
   syncQueryParams()
   switchPlayingEpisode(episode)
 }
@@ -254,7 +272,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="series-details-page">
+  <div class="series-details-page" :class="{ 'is-mobile': mobileStage }">
     <nav class="details-nav">
       <router-link to="/series" class="back-link">
         <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -264,7 +282,7 @@ onMounted(() => {
 
     <!-- Loading Skeleton -->
     <div v-if="loading" class="yt-layout skeleton-layout">
-      <div class="player-container player-skeleton"></div>
+      <div class="player-container player-skeleton" :class="{ 'is-mobile-stage': mobileStage }"></div>
       <div class="main-content">
         <div class="title-skeleton"></div>
         <div class="reactions-skeleton"></div>
@@ -301,10 +319,28 @@ onMounted(() => {
     </div>
 
     <!-- Main Series View -->
-    <div v-else-if="series" class="yt-layout">
+    <div v-else-if="series" class="yt-layout" :class="{ 'is-mobile': mobileStage }">
       <!-- Player Section at Top -->
       <div class="player-wrapper">
-        <div v-if="!shouldPlay && !introStarting" class="player-container" :aria-busy="playbackStarting" @click="handlePlay">
+        <!-- Phones: ONE edge-to-edge 16:9 stage — the player, its prestart (backdrop + ▶) and the honest notice. -->
+        <div v-if="mobileStage" class="mobile-stage tg-stage" :class="{ 'has-notice': !!stageIssue }" data-testid="mobile-stage">
+          <VideoPlayer ref="videoPlayer" :traffic-id="trafficId" :target-id="isAuthenticated?selectedEpisode?.id:undefined" target-type="episode"
+            :requested="shouldPlay"
+            :src="shouldPlay ? (streamUrl || '') : ''"
+            :poster="series.backdrop_url || series.poster_url || undefined"
+            :title="series.title + ' — ' + playingEpisodeTitle"
+            :refresh-stream="refreshStream"
+            @ended="handlePlaybackEnded"
+            @media-error="handleMediaError"
+          />
+          <div v-if="!shouldPlay && !introStarting && !stageIssue" class="player-container stage-prestart" :aria-busy="playbackStarting" data-testid="mobile-prestart" @click="handlePlay">
+            <img v-if="series.backdrop_url || series.poster_url" :src="series.backdrop_url || series.poster_url || undefined" alt="" class="stage-backdrop" data-testid="stage-backdrop" />
+            <span v-if="playingEpisodeTitle" class="stage-badge">{{ playingEpisodeTitle }}</span>
+            <button type="button" class="stage-play" data-testid="stage-play" :disabled="playbackStarting" :aria-label="playbackStarting ? 'Подготовка…' : 'Смотреть'" @click.stop="handlePlay"><span class="stage-play__icon" aria-hidden="true"></span></button>
+          </div>
+          <PlaybackCompatibility v-if="stageIssue" overlay :issue="stageIssue" @close="stageIssue = null" />
+        </div>
+        <div v-else-if="!shouldPlay && !introStarting" class="player-container" :aria-busy="playbackStarting" @click="handlePlay">
           <div class="player-splash" :style="{ backgroundImage: `url(${series.backdrop_url || series.poster_url})` }">
             <div class="player-overlay">
               <div class="splash-info" v-if="playingEpisodeTitle">
@@ -317,7 +353,7 @@ onMounted(() => {
           </div>
         </div>
 
-        <VideoPlayer ref="videoPlayer" :traffic-id="trafficId" :target-id="isAuthenticated?selectedEpisode?.id:undefined" target-type="episode"
+        <VideoPlayer v-if="!mobileStage" ref="videoPlayer" :traffic-id="trafficId" :target-id="isAuthenticated?selectedEpisode?.id:undefined" target-type="episode"
           v-show="shouldPlay || introStarting" :requested="shouldPlay"
           :src="shouldPlay ? (streamUrl || '') : ''"
           :poster="series.backdrop_url || series.poster_url || undefined"
@@ -857,4 +893,23 @@ onMounted(() => {
   from { opacity: 0; transform: translateY(-4px); }
   to   { opacity: 1; transform: translateY(0); }
 }
+/* Phones (TZ «unified mobile player» Блок А): the top 16:9 stage edge to edge, exactly as TorrentCatalogView .mobile-stage. */
+.series-details-page.is-mobile{overflow-x:hidden;overflow-x:clip}
+.series-details-page.is-mobile .main-content,.series-details-page.is-mobile .yt-layout,.series-details-page.is-mobile .player-wrapper{min-width:0;max-width:100%;box-sizing:border-box}
+.yt-layout.is-mobile .player-wrapper{order:-1}
+.tg-stage{position:relative;z-index:21;width:auto;margin:0 calc(-1 * var(--page-frame-gutter, 16px));aspect-ratio:16/9;background:#000;overflow:hidden;box-sizing:border-box;touch-action:manipulation}
+.tg-stage :deep(.video-player-container){position:absolute;inset:0;width:100%;height:100%;max-width:none;aspect-ratio:auto;border-radius:0;background:#000}
+.player-container.stage-prestart{position:absolute;inset:0;z-index:32;width:auto;aspect-ratio:auto;border-radius:0;display:grid;place-items:center;background:#000;cursor:pointer;-webkit-tap-highlight-color:transparent}
+.stage-backdrop{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
+.stage-prestart:after{content:'';position:absolute;inset:0;background:linear-gradient(to bottom,rgba(0,0,0,0) 45%,rgba(0,0,0,.55) 100%);pointer-events:none}
+.stage-play{position:relative;z-index:1;width:68px;height:68px;min-height:0;padding:0;border-radius:50%;border:2px solid rgba(255,255,255,.9);background:rgba(0,0,0,.5);color:#fff;display:grid;place-items:center;cursor:pointer;box-shadow:0 4px 18px rgba(0,0,0,.45)}
+.stage-play:disabled{opacity:.6;cursor:wait}
+.stage-play:focus-visible{outline:2px solid #fff;outline-offset:3px}
+.stage-play__icon{display:block;width:0;height:0;margin-left:5px;border-style:solid;border-width:12px 0 12px 20px;border-color:transparent transparent transparent #fff}
+.stage-badge{position:absolute;left:12px;right:12px;bottom:10px;z-index:1;font-size:13px;line-height:1.35;color:#fff;text-align:center;text-shadow:0 1px 3px rgba(0,0,0,.9);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tg-stage.has-notice{aspect-ratio:auto;min-height:56.25vw}
+.tg-stage.has-notice > :deep(.compatibility.is-overlay){position:relative;inset:auto;min-height:56.25vw;z-index:40}
+.player-skeleton.is-mobile-stage{width:auto;margin:0 calc(-1 * var(--page-frame-gutter, 16px));border-radius:0}
+.series-details-page.is-mobile .series-title{overflow-wrap:anywhere}
+.series-details-page.is-mobile .desc-stats,.series-details-page.is-mobile .desc-genres{flex-wrap:wrap;max-width:100%}
 </style>
