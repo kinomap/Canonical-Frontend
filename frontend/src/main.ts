@@ -9,6 +9,7 @@ import router, { getPendingNavigation } from './router'
 import { handleChunkLoadError } from './router/chunkReload'
 import { installTvDebugConsole } from './views/tv/tvDebugConsole'
 import { installScrollbarGutterVar } from './lib/scrollbarGutter'
+import { installMobileCompat } from './lib/mobileCompat'
 import './style.css'
 import './styles/pageFrame.css'
 import './styles/showcase.css'
@@ -24,6 +25,9 @@ window.addEventListener('vite:preloadError', (event) => {
     event.preventDefault()
   }
 })
+
+// iOS 15.0-15.3 lacks Array.prototype.at & co. (Safari 15.4): polyfilled where missing, never on /tv.
+installMobileCompat()
 
 // Rail posters size from 100vw minus a classic scrollbar, exactly like the catalog grids (showcase.css).
 installScrollbarGutterVar()

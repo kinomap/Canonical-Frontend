@@ -32,7 +32,7 @@
  * frames, then dissolves straight into it. No «Загрузка рекламы…» caption under the intro.
  * A 403 on the ticket (torrents for PRO only) opens the PRO checkout.
  */
-import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { routerKey } from 'vue-router'
 import { ApiError } from '@/api/client'
 import { Globe } from 'lucide-vue-next'
@@ -43,6 +43,8 @@ import PlaybackCompatibility from './PlaybackCompatibility.vue'
 import { torrentPlaybackApi, type MobilePlaybackTicketOptions, type PlaybackTicket, type StreamChoice, type TorrentPlaybackStatus } from '@/api/torrents'
 import { codecList, containerRisk, isMobileBrowser, missingPicture, soundWatcher, unsupportedCodecs, type CodecRisk, type CompatibilityIssue } from '@/lib/browserCodecs'
 import { detectMobilePlatform, type MobilePlaybackSelection } from '@/lib/mobilePlaybackPath'
+import { pictureWatcher } from '@/lib/mobileCompat'
+import { hlsPrewarm } from '@/lib/hlsPrewarm'
 import { isSmartTvClient } from '@/lib/tvClient'
 import { VEIL_SAFETY_MS, createStageVeil, type StageVeil } from '@/lib/stageVeil'
 import { StreamRecovery, isFinalRecoveryError, recoverableMediaError, resumeTarget, type RecoveryAttempt, type RecoveryResult } from '@/lib/streamRecovery'
@@ -139,10 +141,18 @@ function destroyHls() {
  */
 const HLS_LANDING_SLACK_S = 3
 let hlsLanding: { at: number; tries: number } | null = null
+/**
+ * Phones (TZ «mobile Safari» Block 4 п.2): when the player itself last moved `currentTime` (landing, reopen,
+ * nudge). A `seeking` outside this window is the viewer's own seek: the landing guard then stops pulling the
+ * film back to the old second.
+ */
+let ownSeekAt = -Infinity
+const OWN_SEEK_MS = 1000
+function markOwnSeek() { ownSeekAt = Date.now() }
 function resumeAfterSourceChange(el: HTMLVideoElement, at: number, wasPlaying: boolean) {
   hlsLanding = at > 0 ? { at, tries: 0 } : null
   const resume = () => {
-    if (at > 0) { try { el.currentTime = at } catch { /* seek once metadata is available */ } }
+    if (at > 0) { markOwnSeek(); try { el.currentTime = at } catch { /* seek once metadata is available */ } }
     if (wasPlaying) void el.play().catch(() => {})
   }
   el.addEventListener('loadedmetadata', resume, { once: true })
@@ -154,6 +164,7 @@ function checkHlsLanding(el: HTMLVideoElement) {
   if (el.seeking || el.readyState < 2) return
   if (Math.abs(el.currentTime - landing.at) <= HLS_LANDING_SLACK_S || landing.tries >= 2) { hlsLanding = null; return }
   landing.tries += 1
+  markOwnSeek()
   try { el.currentTime = landing.at } catch { hlsLanding = null }
 }
 /** The voice the props ask for: the HLS ordinal on the phone's HLS path, else the progressive `?a=N`. */
@@ -246,6 +257,20 @@ const stageHold = ref(false)
 const overlayHold = ref(false)
 /** Phones: nothing runs on the stage yet (backdrop + ▶). */
 const prestart = computed(() => !streamUrl.value && !launching.value && !starting.value)
+/**
+ * Phones (TZ «mobile Safari» Block 2 п.2): the stage of the sequential scene, as on the Smart TV player —
+ * prestart → intro → preroll → film (→ break: mid / post-roll → film) → prestart; `notice` for an honest
+ * decode notice. Derived from the launch state, so it can never disagree with it; the native controls of the
+ * film exist only in `film` (never over the backdrop, the intro or an ad).
+ */
+type MobileStage = 'prestart' | 'intro' | 'preroll' | 'film' | 'break' | 'notice'
+const stage = computed<MobileStage>(() => {
+  if (issue.value) return 'notice'
+  if (adsRef.value?.active) return launching.value ? 'preroll' : 'break'
+  if (starting.value || stageHold.value || (launching.value && !introGone.value) || overlayHold.value) return 'intro'
+  if (launching.value) return 'preroll'
+  return streamUrl.value ? 'film' : 'prestart'
+})
 /** A black veil never stays up longer than this, whatever went wrong (the stage is never stuck black). */
 const VEIL_STUCK_MS = 10000
 let veilGuard: ReturnType<typeof setTimeout> | undefined
@@ -323,6 +348,11 @@ let introOn = true
 let refusedReady = false
 const filmReady = () => filmWarm || refusedReady
 const sound = soundWatcher(4)
+/**
+ * Phones: the picture is judged only on real playback (TZ Block 2 п.3) — never at `loadedmetadata`, where
+ * iOS native HLS reports videoWidth 0 before its first decoded frame.
+ */
+const picture = pictureWatcher(2.5)
 const frames = firstFrameWatcher()
 /** The film warms up muted under the intro; the dissolve brings its sound in. */
 const filmMuted = ref(true)
@@ -492,6 +522,26 @@ async function setTicketSource(ticket: PlaybackTicket, id: number, resume = 0, l
   const ordinal = wantsHls ? props.mobilePlaybackPath?.audioOrdinal : props.audioOrdinal
   streamUrl.value = withAudio(ticket.stream_url, ordinal)
 }
+/** Phones: the background HLS warm-up of this start (hlsPrewarm, autoplay refused), aborted by any stop. */
+let prewarmAbort: AbortController | null = null
+function startHlsPrewarm(url: string) {
+  stopHlsPrewarm()
+  if (typeof AbortController !== 'function') return
+  const controller = new AbortController()
+  prewarmAbort = controller
+  void hlsPrewarm(url, controller.signal).finally(() => { if (prewarmAbort === controller) prewarmAbort = null })
+}
+function stopHlsPrewarm() {
+  prewarmAbort?.abort()
+  prewarmAbort = null
+}
+/**
+ * Phones (TZ «mobile Safari» Block 2 п.1): the admin intro answer is asked for when the page opens, so the
+ * Play tap never waits for it (an await inside the tap lets iOS Safari's user gesture expire: the intro
+ * then started blocked or without sound). `introAnswered`: that early answer (or its failure) is in.
+ */
+let introAnswered = false
+if (mobile) onMounted(() => { void loadIntroConfig().then(() => { introAnswered = true }, () => { introAnswered = true }) })
 /** WebKit pauses an autoplayed video that turns audible without a user gesture within a moment. */
 const SOUND_GUARD_MS = 250
 let soundGuard: ReturnType<typeof setTimeout> | undefined
@@ -518,7 +568,8 @@ async function startPlayback(force = false) {
   // for the fresh admin answer, so a stale tab still sees a newly enabled intro and never reads it half loaded.
   const configured = loadIntroConfig().catch(() => {})
   const cachedOn = introEnabledFor(introConfig.value, 'browser_torrents')
-  if (!cachedOn) {
+  // Phones: the early answer (onMounted) already decided — the tap never awaits the network.
+  if (!cachedOn && !(mobile && introAnswered)) {
     await configured
     if (id !== launchId) return
   }
@@ -561,6 +612,7 @@ async function startPlayback(force = false) {
     // Closed, or another quality / voice / episode was picked meanwhile.
     if (id !== launchId) return
     sound.reset()
+    picture.reset()
     frames.reset()
     ignoreSilent = false
     resetRecovery()
@@ -619,6 +671,8 @@ function stopPlayback() {
   introPlaying = false
   revealing = false
   clearTimeout(stageSafety)
+  // Phones: nothing of this start survives the stop (warm-ups, watchers) — the next tap runs the whole chain again.
+  if (mobile) { releaseHold(); stopHlsPrewarm(); picture.reset(); clipEnded = false; introGate = null }
   veil?.lift()
 }
 
@@ -690,6 +744,12 @@ async function runRecovery(attempt: RecoveryAttempt): Promise<RecoveryResult> {
   }
   const v = video.value
   if (!v || id !== launchId) return true
+  // Phones on HLS (TZ Block 4 п.2): a slow segment is never answered with v.load() (iOS) — that threw the film
+  // back to 0:00 and restarted the whole seek; the same element waits or is nudged instead.
+  if (mobile && usingHls.value && !freshTicket) {
+    const soft = await softHlsRecovery(v, attempt, target, id)
+    if (soft !== null) return soft
+  }
   resumeAt = target  // 0.4.10: a stuck seek reopens exactly at its target
   if (freshTicket) await setTicketSource(freshTicket, id, target, false)
   else if (usingHls.value && mobileHlsAllowed.value && currentTicket.value?.hls_url) {
@@ -714,6 +774,29 @@ async function runRecovery(attempt: RecoveryAttempt): Promise<RecoveryResult> {
   const ok = await settled
   clearTimeout(limit)
   return ok
+}
+/**
+ * Phones on HLS, without a reload (TZ «mobile Safari» Block 4 п.2):
+ * - `seek_stall`: the node may need more than 20 s for a cold segment of a big release; the engine (AVPlayer /
+ *   hls.js) is still fetching it, so the seek simply goes on (the general stall clock stays armed);
+ * - `stall` on iOS native HLS: the same element is nudged at the last good second and played again.
+ * null: not a soft case — the regular reopen runs (a media error, an early end, a fresh ticket, Android stall).
+ */
+async function softHlsRecovery(v: HTMLVideoElement, attempt: RecoveryAttempt, target: number, id: number): Promise<RecoveryResult | null> {
+  if (attempt.reason === 'seek_stall') {
+    logRecovery('hls seek still loading', { attempt: attempt.attempt, position: Math.round(target), ready: v.readyState })
+    reconnecting.value = false
+    return true
+  }
+  if (attempt.reason !== 'stall' || usingAndroidHls.value) return null
+  const settled = new Promise<boolean>((resolve) => { settleAttempt = resolve })
+  const limit = setTimeout(() => finishAttempt(false), RECOVERY_LOAD_LIMIT_MS)
+  markOwnSeek()
+  try { v.currentTime = target } catch { /* not seekable now */ }
+  try { void (v.play() as Promise<void> | undefined)?.catch?.(() => {}) } catch { /* jsdom */ }
+  const ok = await settled
+  clearTimeout(limit)
+  return id === launchId ? ok : true
 }
 function giveUpRecovery(attempt: RecoveryAttempt) {
   logRecovery('stream recovery gave up', { attempts: attempt.attempt, reason: attempt.reason, position: Math.round(attempt.position) })
@@ -758,7 +841,14 @@ function onPause() {
 /** 0.4.10: a seek starts its own stall clock: one that never lands (cold torrent) reopens at the target. */
 function onSeeking() {
   const v = video.value
-  if (v && filmPlayed && resumeAt === null && !recovery.busy) recovery.noteSeeking(v.currentTime)
+  // Phones on HLS: the viewer's own seek wins over the landing guard (it never pulls the film back).
+  if (mobile && usingHls.value && hlsLanding && Date.now() - ownSeekAt > OWN_SEEK_MS) hlsLanding = null
+  if (!v || !filmPlayed || resumeAt !== null || recovery.busy) return
+  // Phones on HLS: no 20 s seek clock (a cold segment of a big release may take longer on the node, and a
+  // reopen would only restart the seek); the target becomes the resume point and the regular stall clock
+  // (45 s without progress) stays the only watchdog.
+  if (mobile && usingHls.value) recovery.notePosition(v.currentTime)
+  else recovery.noteSeeking(v.currentTime)
 }
 function onSeeked() {
   const v = video.value
@@ -823,6 +913,9 @@ function autoplayRefused(v: HTMLVideoElement) {
   // The film's metadata is in (its bytes are ready), only play() is not allowed. The refusal never bypasses the
   // intro gate (minimum / whole clip) nor a pre-roll: the same flow runs, the film then gets its own play control.
   refusedReady = true
+  // iOS native HLS that may not play yet loads only its playlist: the node prepares the first segment meanwhile,
+  // so the viewer's own Play finds it ready (TZ Block 4 п.3). A playing film fetches it itself (no double fetch).
+  if (mobile && usingHls.value && !usingAndroidHls.value && streamUrl.value) startHlsPrewarm(streamUrl.value)
   const preroll = adsRef.value?.preroll
   const flowPending = (introOn && !introGone.value && !adsSettled.value) || (adsRequested.value && !adsSettled.value)
     || (!adsSettled.value && !!props.kind && (preroll === 'ready' || preroll === 'pending'))
@@ -845,13 +938,16 @@ function onMetadata() {
     // The reopened stream: back to the second the viewer was at, with sound (never through the intro).
     const at = resumeAt
     resumeAt = null
+    markOwnSeek()
     try { v.currentTime = Number.isFinite(v.duration) && v.duration > 0 ? Math.min(at, Math.max(0, v.duration - 0.1)) : at } catch { /* not seekable yet */ }
     recovery.notePosition(at)
     if (adsRef.value?.busy) { finishAttempt(true); return }
     playFilm(v, () => { v.muted = true; filmMuted.value = true; soundLocked.value = true; playFilm(v) })
     return
   }
-  if (!ignoreSilent && missingPicture(v)) return silent('video')
+  // Desktop only: progressive files report their picture size with the metadata. Phones judge the picture on
+  // real playback (onTime / picture), since iOS native HLS has no size before its first decoded frame.
+  if (!mobile && !ignoreSilent && missingPicture(v)) return silent('video')
   if (!launching.value) return
   // Silent under the intro until the dissolve brings the sound in; started explicitly next to `autoplay`.
   try { v.volume = 0 } catch { /* read-only volume (iOS) */ }
@@ -1043,6 +1139,9 @@ function onTime() {
   if (v && settleAttempt && resumeAt === null && !v.paused && v.readyState >= 3) finishAttempt(true)
   adsRef.value?.tick()
   if (v && !ignoreSilent && !issue.value && sound.check(v)) silent('audio')
+  // Phones: the film really plays (its own clock ran 2.5 s, also muted under the intro) and still has no picture:
+  // only then is its video codec judged unsupported (never at loadedmetadata). Never while an ad holds it.
+  if (mobile && v && !ignoreSilent && !issue.value && !adsRef.value?.busy && picture.check(v)) silent('video')
 }
 /** Post-roll (when planned) before the player closes. */
 async function onEnded() {
@@ -1071,6 +1170,7 @@ function browseAnyway() {
   issue.value = null
   if (current && !current.stopped && video.value) {
     ignoreSilent = true
+    picture.finish()
     unmuteFilm(video.value)
     const played = video.value.play() as Promise<void> | undefined
     played?.catch?.(() => {})
@@ -1127,13 +1227,14 @@ defineExpose({ startPlayback, playInBrowser })
         poster, no duplicate «Смотреть в браузере», no ✕), then intro / ads / film in the same frame, every
         joint through the black veil; a decode failure shows one honest notice inside the stage.
       -->
-      <div v-if="mobile" class="torrent-video-wrap is-stage" :class="{ 'has-notice': issue }" :aria-busy="launching || starting" data-testid="torrent-video-wrap">
+      <div v-if="mobile" class="torrent-video-wrap is-stage" :class="{ 'has-notice': issue }" :aria-busy="launching || starting" :data-stage="stage" data-testid="torrent-video-wrap">
+        <!-- No native controls on the prestart, the intro or an ad: only the film stage has them. -->
         <video
           v-if="streamUrl || starting || launching"
           ref="video"
           :muted="filmMuted"
           :src="usingAndroidHls ? undefined : (streamUrl || undefined)"
-          :controls="Boolean(streamUrl)"
+          :controls="stage === 'film'"
           autoplay
           playsinline
           preload="auto"

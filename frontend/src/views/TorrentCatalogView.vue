@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
+import { timeoutSignal } from '@/lib/mobileCompat'
 import { torrentsApi, torrentPath, type TorrentItem, type TorrentPage, type TorrentKind, type TorrentPerson } from '@/api/torrents'
 import { SlidersHorizontal, RotateCcw, ChevronDown, ArrowLeft, ArrowRight, Play } from 'lucide-vue-next'
 import LibraryButton from '@/components/LibraryButton.vue'
@@ -105,7 +106,7 @@ async function loadAccess(version:number,signal:AbortSignal){
  const check=++accessGeneration
  playbackAccess.value=null;accessError.value=false
  // A hung check never locks the page: after 5 s it counts as failed and the viewer can retry.
- const limit=AbortSignal.any?AbortSignal.any([signal,AbortSignal.timeout(5000)]):signal
+ const limit=timeoutSignal(5000,signal)??signal
  try{const result=await torrentsApi.access(limit);if(version===generation&&check===accessGeneration)playbackAccess.value=result.allowed}
  catch{if(version===generation&&check===accessGeneration&&!signal.aborted)accessError.value=true}
 }

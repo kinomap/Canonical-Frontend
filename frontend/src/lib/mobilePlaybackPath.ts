@@ -109,7 +109,11 @@ export function chooseMobilePlaybackPath(input: MobilePlaybackPathInput): Mobile
     if (mseSupports('audio/mp4; codecs="ec-3"')) caps.push('eac3')
     const hlsAudio = new Set(['ac3', 'eac3', 'dts', 'truehd', 'pcm'])
     const hlsAvailable = probes.mediaSourceAvailable
-    const mode = hlsAvailable && container !== 'unknown' && codec !== null && hlsAudio.has(codec) ? 'hls' : 'progressive'
+    // TZ «mobile Safari» Block 3 п.2: a Matroska file whose tracks are unknown (`audio_tracks` null / [] in the DB)
+    // goes over HLS too — the node reads the real track from the file header and copies AAC or transcodes
+    // AC-3 / DTS…, so a first track Chrome cannot decode never plays silently. Unknown MP4 stays progressive.
+    const audioWantsHls = codec === null ? container === 'matroska' : hlsAudio.has(codec)
+    const mode = hlsAvailable && container !== 'unknown' && audioWantsHls ? 'hls' : 'progressive'
     return {
       mode,
       caps: caps.join(','),
