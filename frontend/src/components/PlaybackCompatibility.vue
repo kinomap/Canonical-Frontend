@@ -33,6 +33,9 @@ const emit = defineEmits<{ desktop: []; browser: []; close: [] }>()
 /** Only the sound is named (AC-3, DTS…, no video codec): the browser shows the picture without sound. */
 const audioOnly = computed(() => !!props.codecs && /AC-3|DTS|TrueHD|PCM|FLAC|Layer II/.test(props.codecs) && !/HEVC|AV1|VC-1|MPEG-2|XviD|формат файла/.test(props.codecs))
 const lead = computed(() => {
+  // Phones (TZ «unified mobile player» Блок Г): one honest message, known before any intro.
+  if (mobile && props.issue === 'format') return `Формат этой раздачи${props.codecs ? ` (${props.codecs})` : ''} не поддерживается на этом устройстве.`
+  if (mobile && props.issue === 'unavailable') return 'Эта раздача сейчас недоступна.'
   if (audioOnly.value) return mobile
     ? `Аудиокодеки этого фильма не поддерживаются браузером телефона: ${props.codecs}. В браузере он пойдёт без звука — выберите другую раздачу или смотрите без звука.`
     : `Аудиокодеки этого фильма не поддерживаются вашим браузером: ${props.codecs}. В браузере он пойдёт без звука — продолжите в KINOSOTA Player или смотрите без звука.`
@@ -58,7 +61,9 @@ const voiceText = computed(() => {
     : `${instead}Выбранная озвучка «${props.voice}» звучит только в KINOSOTA Player.`
 })
 /** iPhone / iPad + MKV (Release 1): no desktop app on a phone, the format is coming to the browser itself. */
-const iosMatroska = computed(() => mobile && /MKV/.test(props.codecs))
+const iosMatroska = computed(() => mobile && /MKV/.test(props.codecs) && props.issue !== 'format')
+/** Phones: the picture can never be shown here — no «Смотреть в браузере»; it stays only for a sound problem or a voice notice. */
+const phoneFatal = computed(() => mobile && ((!!props.issue && props.issue !== 'audio') || (!!props.codecs && !audioOnly.value)))
 const browseLabel = computed(() => {
   if (audioOnly.value) return 'Смотреть в браузере без звука'
   if (props.issue === 'audio') return 'Смотреть в браузере без звука'
@@ -81,7 +86,7 @@ const browseLabel = computed(() => {
    <div class="compatibility-actions">
     <router-link v-if="!mobile && pro === false" class="primary" to="/profile?tab=billing">Оформить PRO</router-link>
     <button v-else-if="!mobile" type="button" class="primary" data-testid="codec-notice-desktop" :disabled="busy" :aria-busy="busy" @click="emit('desktop')">{{ busy ? 'Открываем KINOSOTA Player…' : '▶ Продолжить в KINOSOTA Player' }}</button>
-    <button v-if="canBrowse && issue !== 'hls-video'" type="button" :class="mobile ? 'primary' : 'secondary'" data-testid="codec-notice-browser" @click="emit('browser')">{{ browseLabel }}</button>
+    <button v-if="canBrowse && issue !== 'hls-video' && !phoneFatal" type="button" :class="mobile ? 'primary' : 'secondary'" data-testid="codec-notice-browser" @click="emit('browser')">{{ browseLabel }}</button>
    </div>
    <p v-if="!mobile && pro === false" class="compatibility-note">KINOSOTA Player — приложение для Windows, macOS и Linux, доступно с подпиской PRO.</p>
    <p v-if="status" class="compatibility-status" role="status">{{ status }}</p>

@@ -15,6 +15,9 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { tr } from '@/i18n'
 import { DISSOLVE_MS, HOLD_LEAD_S, attachIntroAudio, introConfig, introEnabledFor, introSources, loadIntroConfig, prefersReducedMotion, startIntro, type IntroAudio, type IntroConfig, type IntroStart, type IntroTarget } from '@/lib/cinemaIntro'
+// Phones (TZ «unified mobile player» Блок Б п.2): the intro goes into the stage AudioContext unlocked in the ▶ tap.
+import { routeThroughGain } from '@/lib/mobileAudioFade'
+import { mobileStageEnabled, stageLog } from '@/lib/mobileStageLog'
 
 /** `target`: the playback surface; the intro plays only where the admin enabled it. */
 const props = withDefaults(defineProps<{ active?: boolean; fadeMs?: number; target?: IntroTarget }>(), { active: true, fadeMs: DISSOLVE_MS, target: undefined })
@@ -43,8 +46,10 @@ async function begin() {
   if (!media || still || !enabled.value || begun) return
   begun = true
   frozen.value = introConfig.value
-  audio = attachIntroAudio(media)
+  const route = mobileStageEnabled() ? routeThroughGain(media, 'intro') : null
+  audio = route ? { webAudio: true, fadeOut: (ms: number) => route.fadeTo(0, ms) } : attachIntroAudio(media)
   const result = await startIntro(media)
+  stageLog('intro:start', { result, gain: !!route })
   // A strict autoplay policy started the intro muted: the viewer's next gesture brings the sound in.
   if (result === 'muted') { soundBlocked.value = true; armUnmute(media) }
   emit('started', result)
@@ -63,6 +68,7 @@ function armUnmute(media: HTMLMediaElement) {
 function end(): Promise<void> {
   const media = video.value
   if (!media) return Promise.resolve()
+  if (!ending) stageLog('intro:fade-out', { ms: props.fadeMs })
   ending ??= (audio ? audio.fadeOut(props.fadeMs) : Promise.resolve())
     .catch(() => {})
     .finally(() => { try { media.pause() } catch { /* jsdom */ } })

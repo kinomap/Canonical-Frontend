@@ -11,8 +11,12 @@ import { reactive } from 'vue'
 export type CodecKind = 'video' | 'audio'
 export type CodecRisk = { label: string; kind: CodecKind }
 export type SilentIssue = CodecKind
-/** Why the player window shows the incompatibility notice (null: codecs named by the release). */
-export type CompatibilityIssue = 'container' | 'codec' | 'pixel' | 'video' | 'audio' | 'hls-video' | null
+/**
+ * Why the player window shows the incompatibility notice (null: codecs named by the release).
+ * Phones only (TZ «unified mobile player» Блок Г): 'format' — the release can never show its picture on this
+ * device (known before the intro); 'unavailable' — the node / server says the source is gone (404 / 410).
+ */
+export type CompatibilityIssue = 'container' | 'codec' | 'pixel' | 'video' | 'audio' | 'hls-video' | 'format' | 'unavailable' | null
 
 type Hint = { re: RegExp; label: string; kind: CodecKind; mime: readonly string[]; audio?: string }
 

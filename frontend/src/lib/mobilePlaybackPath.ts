@@ -23,9 +23,10 @@ type MediaSourceLike = { isTypeSupported?: (mime: string) => boolean }
 /**
  * Audio codecs the node serves over HLS (kinomap/node 2.4.0): copied when the phone decodes them
  * (AAC / MP3, AC-3 / E-AC-3 advertised in `caps`), otherwise transcoded to AAC. Anything else (an
- * unknown codec, rows cached before the codec parser) is no proof of sound.
+ * unknown codec, rows cached before the codec parser) is no proof of sound. MPEG-1 Layer II (`mp2`,
+ * DVB / TS rips) is transcoded to AAC like DTS (TZ «unified mobile player» Блок Г п.2.3).
  */
-export const HLS_AUDIO_CODECS: ReadonlySet<string> = new Set(['aac', 'mp3', 'ac3', 'eac3', 'dts', 'truehd', 'pcm', 'opus', 'flac', 'vorbis'])
+export const HLS_AUDIO_CODECS: ReadonlySet<string> = new Set(['aac', 'mp3', 'mp2', 'ac3', 'eac3', 'dts', 'truehd', 'pcm', 'opus', 'flac', 'vorbis'])
 
 /** Normalize parser aliases and release labels to the short names used by browserCodecs. */
 export function normalizeAudioCodec(codec: string | null | undefined): string | null {
@@ -38,7 +39,9 @@ export function normalizeAudioCodec(codec: string | null | undefined): string | 
   if (/^(?:truehd|atruehd|mlp)$/.test(compact) || /truehd|dolby truehd/.test(value)) return 'truehd'
   if (/^(?:pcm|apcm|lpcm|alpcm)$/.test(compact) || /\bpcm\b/.test(value)) return 'pcm'
   if (/^(?:aac|aaac|mp4a)$/.test(compact) || /\baac\b|mp4a/.test(value)) return 'aac'
-  if (/^(?:mp3|amp3|mp2|mpga|mpeg1audio|mpeg2audio)$/.test(compact) || /\bmp3\b|mpeg audio layer iii/.test(value)) return 'mp3'
+  // MPEG-1 Layer II is its own codec: WebKit plays MP3 in MP4, never MP2 (it went progressive and silent).
+  if (/^(?:mp2|amp2|mp2a)$/.test(compact) || /mpeg audio layer (?:ii|2)(?!i)|\blayer ?ii\b(?!i)/.test(value)) return 'mp2'
+  if (/^(?:mp3|amp3|mpga|mpeg1audio|mpeg2audio)$/.test(compact) || /\bmp3\b|mpeg audio layer iii/.test(value)) return 'mp3'
   if (/\bopus\b/.test(value) || compact === 'aopus') return 'opus'
   if (/\bvorbis\b/.test(value) || compact === 'avorbis') return 'vorbis'
   if (/\bflac\b/.test(value) || compact === 'aflac') return 'flac'
@@ -125,7 +128,7 @@ export function chooseMobilePlaybackPath(input: MobilePlaybackPathInput): Mobile
   if (canPlay('audio/mp4; codecs="ec-3"')) caps.push('eac3')
   const nativeHls = canPlay('application/vnd.apple.mpegurl')
   // WebKit never opens Matroska (HLS remuxes it), and MP4 goes over HLS only for a codec iOS cannot decode.
-  const hlsAudio = new Set(['dts', 'truehd', 'pcm', 'opus', 'flac', 'vorbis'])
+  const hlsAudio = new Set(['dts', 'truehd', 'pcm', 'opus', 'flac', 'vorbis', 'mp2'])
   const mode: MobilePlaybackMode = nativeHls && (container === 'matroska' || (container === 'mp4' && hlsAudio.has(codec ?? '')))
     ? 'hls'
     : 'progressive'
