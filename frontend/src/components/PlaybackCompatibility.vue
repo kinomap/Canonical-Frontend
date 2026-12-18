@@ -49,7 +49,7 @@ const lead = computed(() => {
 })
 /** Only the voice is the problem: the browser plays the file, but another track. */
 const voiceOnly = computed(() => !!props.voice && !props.codecs && !props.issue)
-const heading = computed(() => voiceOnly.value ? 'Выбранная озвучка недоступна в браузере' : 'Фильм несовместим с вашим браузером')
+const heading = computed(() => voiceOnly.value ? 'Выбранная озвучка недоступна в браузере' : mobile ? 'Этот формат не воспроизводится в браузере телефона' : 'Фильм несовместим с вашим браузером')
 const voiceText = computed(() => {
   if (!props.voice) return ''
   const instead = props.playing ? `В браузере звучит: «${props.playing}». ` : ''
@@ -67,7 +67,7 @@ const browseLabel = computed(() => {
 })
 </script>
 <template>
- <section class="compatibility" :class="{ 'is-overlay': overlay }" role="alert" aria-labelledby="compatibility-title" data-testid="codec-notice">
+ <section class="compatibility" :class="{ 'is-overlay': overlay, 'is-mobile': mobile }" role="alert" aria-labelledby="compatibility-title" data-testid="codec-notice">
   <img v-if="poster && !overlay" :src="poster" alt="" class="compatibility-backdrop" loading="lazy" />
   <div class="compatibility-card">
    <div class="compatibility-badge" aria-hidden="true">!</div>
@@ -75,7 +75,8 @@ const browseLabel = computed(() => {
    <p v-if="!voiceOnly" class="compatibility-lead">{{ lead }}</p>
    <p v-if="voiceText" class="compatibility-lead" data-testid="codec-notice-voice">{{ voiceText }}</p>
    <p v-if="iosMatroska" data-testid="codec-notice-ios-mkv">Этот формат на iPhone скоро заработает прямо в браузере.</p>
-   <p v-if="mobile" data-testid="codec-notice-mobile">Выберите другое качество или озвучку: раздачи в MP4 (H.264) со звуком AAC воспроизводятся на любом телефоне.</p>
+   <!-- TZ «mobile player redesign» Block Б: one honest notice — another quality below, or Smart TV / a computer (no desktop CTA on a phone). -->
+   <p v-if="mobile" data-testid="codec-notice-mobile">Выберите ниже другое качество или озвучку — просмотр запустится сразу. Этот фильм также можно посмотреть на Smart TV или на компьютере.</p>
    <p v-else>В KINOSOTA Player таких ограничений нет: продолжите просмотр в нём — плеер откроется автоматически, запускать его отдельно на компьютере не нужно.</p>
    <div class="compatibility-actions">
     <router-link v-if="!mobile && pro === false" class="primary" to="/profile?tab=billing">Оформить PRO</router-link>
@@ -119,4 +120,14 @@ const browseLabel = computed(() => {
 .compatibility-close:hover{background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.6)}
 .compatibility-close:focus-visible{outline:2px solid #fff;outline-offset:2px}
 @media(max-width:600px){.compatibility{aspect-ratio:auto;min-height:56.25vw;padding:20px 14px}}
+/* Phones (320–430 px): the notice inside the 16:9 stage — compact, never wider than the screen, nothing clipped. */
+.compatibility.is-mobile{max-width:100%;min-width:0;padding:16px 12px 14px}
+.compatibility.is-mobile .compatibility-card{gap:8px;max-width:100%;min-width:0;padding:0 26px}
+.compatibility.is-mobile .compatibility-badge{display:none}
+.compatibility.is-mobile h2{font-size:17px}
+.compatibility.is-mobile p{font-size:14px;line-height:1.45}
+.compatibility.is-mobile h2,.compatibility.is-mobile p{overflow-wrap:anywhere;max-width:100%}
+.compatibility.is-mobile .compatibility-actions{width:100%}
+.compatibility.is-mobile .primary,.compatibility.is-mobile .secondary{max-width:100%;white-space:normal;text-align:center;min-height:44px;padding:8px 14px}
+.compatibility.is-mobile .compatibility-close{top:8px;right:8px;width:32px;height:32px}
 </style>

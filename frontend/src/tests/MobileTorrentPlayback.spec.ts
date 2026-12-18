@@ -72,7 +72,7 @@ describe('torrent «Смотреть» on a phone',()=>{
  it('plays on the page: no desktop launch, no kinosota://, no desktop modal',async()=>{
   phone(ANDROID)
   const w=await at()
-  await w.find('[data-testid="watch-button"]').trigger('click');await flushPromises()
+  await w.find('[data-testid="stage-play"]').trigger('click');await flushPromises()
   expect(torrentPlaybackApi.desktopLaunch).not.toHaveBeenCalled()
   expect(openDeepLink).not.toHaveBeenCalled()
   expect(driveLaunch).not.toHaveBeenCalled()
@@ -84,21 +84,21 @@ describe('torrent «Смотреть» on a phone',()=>{
  it('iPhone: the same on-page start',async()=>{
   phone(IPHONE)
   const w=await at()
-  await w.find('[data-testid="watch-button"]').trigger('click');await flushPromises()
+  await w.find('[data-testid="stage-play"]').trigger('click');await flushPromises()
   expect(openDeepLink).not.toHaveBeenCalled()
   expect(torrentPlaybackApi.playbackTicket).toHaveBeenCalledTimes(1)
  })
  it('first voice: the ticket URL is untouched',async()=>{
   phone(ANDROID)
   const w=await at()
-  await w.find('[data-testid="watch-button"]').trigger('click');await flushPromises()
+  await w.find('[data-testid="stage-play"]').trigger('click');await flushPromises()
   expect(videoSrc(w)).toBe('https://torrent-node-1.scenrix.com/stream/0f6c1e8e-1b2c-4d3e-8f00-000000000155')
  })
  it('a later voice the phone decodes plays via ?a=N, without a «Player» mismatch notice',async()=>{
   phone(ANDROID)
   const w=await at()
   await pickVoice(w,'LeDoyen')
-  await w.find('[data-testid="watch-button"]').trigger('click');await flushPromises()
+  await w.find('[data-testid="stage-play"]').trigger('click');await flushPromises()
   expect(videoSrc(w)).toBe('https://torrent-node-1.scenrix.com/stream/0f6c1e8e-1b2c-4d3e-8f00-000000000155?a=2')
   expect(document.body.querySelector('[data-testid="audio-modal-desktop"]')).toBeNull()
   expect(document.body.querySelector('[data-testid="voice-banner-desktop"]')).toBeNull()
@@ -116,7 +116,7 @@ describe('torrent «Смотреть» on a phone',()=>{
   vi.mocked(torrentPlaybackApi.playbackTicket).mockResolvedValue({stream_url:'https://torrent-node-1.scenrix.com/stream/token',hls_url:null,hls_available:false,expires_at:'x'} as any)
   const w=await at([{...dtsSecond,file_name:'Film.2026.mkv'}])
   await pickVoice(w,'LeDoyen')
-  await w.find('[data-testid="watch-button"]').trigger('click');await flushPromises()
+  await w.find('[data-testid="stage-play"]').trigger('click');await flushPromises()
   expect(torrentPlaybackApi.playbackTicket).toHaveBeenCalledWith('movie',1,{source_id:'s-dts',season:null,episode:null},undefined,{mobile_hls:true,needs_transcode:true})
  })
 })
@@ -182,7 +182,7 @@ describe('Release 2: phones count the node\'s HLS as browser playback (TZ §1.B)
   await openVoices(w)
   expect(voiceItem('Дубляж')?.querySelector('[data-testid="audio-browser-badge"]')).toBeTruthy()
   expect(document.body.querySelector('[data-testid="audio-browser-silent"]')).toBeNull()
-  await w.find('[data-testid="watch-button"]').trigger('click');await flushPromises()
+  await w.find('[data-testid="stage-play"]').trigger('click');await flushPromises()
   expect(torrentPlaybackApi.playbackTicket).toHaveBeenCalledWith('movie',1,{source_id:'s-ac3',season:null,episode:null},undefined,{mobile_hls:true,needs_transcode:true})
  })
  it('picking the AC-3 dub over the AAC lead takes HLS with that very track',async()=>{
@@ -191,14 +191,14 @@ describe('Release 2: phones count the node\'s HLS as browser playback (TZ §1.B)
   const w=await at([ac3First])
   await pickVoice(w,'Дубляж')
   expect(document.body.querySelector('[data-testid="audio-browser-mismatch"]')).toBeNull()
-  await w.find('[data-testid="watch-button"]').trigger('click');await flushPromises()
+  await w.find('[data-testid="stage-play"]').trigger('click');await flushPromises()
   expect(torrentPlaybackApi.playbackTicket).toHaveBeenCalledWith('movie',1,{source_id:'s-ac3-aac',season:null,episode:null},undefined,{mobile_hls:true,needs_transcode:true})
  })
  it('the AAC voice of the same release stays progressive (no HLS slot spent)',async()=>{
   phone(ANDROID);mse()
   const w=await at([ac3First])
   await pickVoice(w,'Original')
-  await w.find('[data-testid="watch-button"]').trigger('click');await flushPromises()
+  await w.find('[data-testid="stage-play"]').trigger('click');await flushPromises()
   expect(vi.mocked(torrentPlaybackApi.playbackTicket).mock.calls.at(-1)).toEqual(['movie',1,{source_id:'s-ac3-aac',season:null,episode:null}])
  })
 })
@@ -226,5 +226,60 @@ describe('desktop is unchanged',()=>{
   const item=voiceItem('LeDoyen')!
   expect(item.querySelector('[data-testid="audio-browser-badge"]')).not.toBeNull()
   expect(item.querySelector('[data-testid="audio-desktop-badge"]')).toBeNull()
+ })
+})
+
+/** TZ-mobile-player-redesign-continue §1.3: one Play control on a phone; §1.1: the Android «prestart → intro» joint. */
+describe('phone torrent page: one Play control, veiled start',()=>{
+ it('a ready release: the panel shows no second «Смотреть» (the 16:9 stage Play is the only one)',async()=>{
+  phone(IPHONE)
+  const w=await at()
+  expect(w.find('[data-testid="stage-play"]').exists()).toBe(true)
+  expect(w.find('[data-testid="watch-button"]').exists()).toBe(false)
+  expect(w.find('.poster-col').exists()).toBe(false)
+ })
+ it('a release that is not ready keeps the panel action (prepare / PRO / retry are not Play)',async()=>{
+  phone(ANDROID)
+  vi.mocked(torrentPlaybackApi.sources).mockResolvedValue(view({sources:[{...twoVoices,state:'not_prepared',progress:0}],status:{status:'not_prepared',playable:false,progress:0}}) as any)
+  const router=createRouter({history:createMemoryHistory(),routes:[{path:'/torrents/:kind/:id',component:View},{path:'/:any(.*)',component:{template:'<p />'}}]})
+  await router.push('/torrents/movie/1');await router.isReady()
+  const w=mount(View,{global:{plugins:[router]},attachTo:document.body});mounted.push(w);await flushPromises()
+  const btn=w.find('[data-testid="watch-button"]')
+  expect(btn.exists()).toBe(true)
+  expect(btn.text()).not.toBe('▶ Смотреть')
+ })
+ it('Android: the tap covers the prestart with the veil; the prestart goes only under the opaque veil, which stays black for the hold',async()=>{
+  phone(ANDROID)
+  const w=await at()
+  vi.useFakeTimers()
+  try{
+   await w.find('[data-testid="stage-play"]').trigger('click')
+   await vi.advanceTimersByTimeAsync(0)
+   const veil=()=>w.find('[data-testid="stage-veil"]')
+   const pre=()=>w.find('[data-testid="mobile-prestart"]').exists()||w.find('[data-testid="stage-hold"]').exists()
+   expect(veil().exists()).toBe(true)
+   expect(veil().classes()).toContain('on')
+   expect(pre()).toBe(true)
+   let t=0
+   while(pre()&&t<3000){await vi.advanceTimersByTimeAsync(10);t+=10}
+   expect(pre()).toBe(false)
+   expect(t).toBeGreaterThanOrEqual(400) // never before the CSS fade could reach opacity 1
+   expect(veil().classes()).toContain('on') // the switch is under black…
+   await vi.advanceTimersByTimeAsync(100)
+   expect(veil().classes()).toContain('on') // …and stays black at least VEIL_HOLD_MS
+  }finally{vi.useRealTimers()}
+ })
+})
+
+describe('desktop PC torrent page is pinned unchanged (regression)',()=>{
+ it('poster column, panel «Смотреть», no phone stage / veil / prestart',async()=>{
+  vi.stubGlobal('navigator',{userAgent:WINDOWS,maxTouchPoints:0})
+  const w=await at()
+  expect(w.find('.poster-col').exists()).toBe(true)
+  expect(w.find('[data-testid="watch-button"]').exists()).toBe(true)
+  expect(w.find('[data-testid="stage-play"]').exists()).toBe(false)
+  expect(w.find('[data-testid="stage-veil"]').exists()).toBe(false)
+  expect(w.find('[data-testid="mobile-prestart"]').exists()).toBe(false)
+  expect(w.find('.torrent-player.is-mobile').exists()).toBe(false)
  })
 })

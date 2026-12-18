@@ -166,13 +166,21 @@ function browser() {
   props.state.closeInstall()
   emit('browser')
 }
+/** Phones: the top 16:9 player runs the same action as the panel's main button when the release is not ready yet. */
+async function primaryFromPlayer() { if (!disabled.value) await primary() }
+/**
+ * Phones (TZ Block А «один плеер, без дублирующих кнопок»): with a ready release the top 16:9 stage has the
+ * one Play control, so the panel shows no second «Смотреть»; every other action (PRO, prepare, retry…) stays.
+ */
+const primaryShown = computed(() => !(props.state.mobile && props.state.action === 'launch'))
+defineExpose({ primary: primaryFromPlayer })
 </script>
 
 <template>
   <div class="watch-panel" data-testid="watch-panel">
     <div class="watch-card" data-testid="watch-card">
       <div class="watch-actions">
-        <button type="button" class="watch-button" data-testid="watch-button" :disabled="disabled" :aria-busy="waiting || !!state.busy" @click="primary">
+        <button v-if="primaryShown" type="button" class="watch-button" data-testid="watch-button" :disabled="disabled" :aria-busy="waiting || !!state.busy" @click="primary">
           <RotateCw v-if="again" class="watch-icon" :size="20" aria-hidden="true" />
           <Play v-else class="watch-icon" :size="20" fill="currentColor" :stroke-width="0" aria-hidden="true" />
           <span>{{ label }}</span>
@@ -353,6 +361,9 @@ function browser() {
 .audio-modal-legend{display:flex;align-items:center;gap:8px;margin:12px 0 0;padding:0 24px 12px;font-size:12px;line-height:16px;color:rgba(255,255,255,.55)}
 .audio-modal-tip{margin:0;padding:16px 24px 20px;font-size:13px;line-height:18px;color:rgba(255,255,255,.5);border-top:1px solid rgba(255,255,255,.07)}
 
+/* Phones: the library error flows on its own line under the buttons (never over the status, never off-screen);
+   hover tooltips make no sense on a touch screen. Desktop keeps the floating tooltip / feedback. */
+@media(max-width:640px){.watch-actions :deep(.library-control){display:contents}.watch-actions :deep(.library-tooltip){display:none}.watch-actions :deep(.library-feedback){position:static;order:10;flex:1 0 100%;width:auto;max-width:none;box-sizing:border-box;margin:0;overflow-wrap:anywhere}}
 @media(max-width:640px){.watch-actions{flex-wrap:wrap}.watch-button{flex:1 1 0;min-width:0;padding:0 16px;font-size:14px;white-space:normal}.watch-pill{max-width:none;padding:4px 9px;font-size:11px}.watch-season,.watch-episode{flex:1 1 140px;width:auto}}
 @media(prefers-reduced-motion:reduce){.watch-button,.watch-pill,.watch-refresh,.watch-toast-enter-active,.watch-toast-leave-active{transition:none}.spinning{animation:none}}
 </style>

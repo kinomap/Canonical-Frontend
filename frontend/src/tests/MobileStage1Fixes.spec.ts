@@ -103,17 +103,20 @@ describe('TorrentPlayer: the Play tap unlocks the film and the ad before any net
   expect(w.get('video.torrent-video').attributes('controls')).toBeDefined()
   expect(w.get('[data-testid="ad-media"]').element).toBe(ad)
  })
- it('phone: «Закрыть плеер» and a failed ticket drop the box',async()=>{
+ // TZ «mobile player redesign» Block А: the phone keeps ONE 16:9 stage at the top — a failed ticket returns it
+ // to the backdrop with ▶ (no ✕ on phones any more), the next tap starts again.
+ it('phone: a failed ticket returns the stage to the backdrop with ▶, no ✕',async()=>{
   device(IPHONE);useNodeIntro()
   api.playbackTicket.mockRejectedValueOnce(new Error('503'))
   const w=keep(mount(Player,{...options,props:playerProps,attachTo:document.body}))
   await w.find('.browser-play').trigger('click');await flushPromises()
-  expect(w.find('[data-testid="torrent-video-wrap"]').exists()).toBe(false)
+  expect(w.find('[data-testid="torrent-video-wrap"] video').exists()).toBe(false)
+  expect(w.find('[data-testid="mobile-prestart"]').exists()).toBe(true)
   expect(w.find('[role="alert"]').text()).toContain('Не удалось получить ссылку')
   api.playbackTicket.mockImplementation(()=>new Promise(()=>{}))
   await w.find('.browser-play').trigger('click')
-  await w.get('.stop-btn').trigger('click')
-  expect(w.find('[data-testid="torrent-video-wrap"]').exists()).toBe(false)
+  expect(w.find('[data-testid="torrent-video-wrap"] video').exists()).toBe(true)
+  expect(w.find('.stop-btn').exists()).toBe(false)
  })
  it('desktop: nothing is mounted or loaded before the ticket answers (unchanged)',async()=>{
   device(WINDOWS);useNodeIntro()
@@ -143,12 +146,13 @@ describe('torrent layout: ✕ never covers the ad controls (defect 4)',()=>{
   expect(adSource).toContain('Реклама · <span class="ad-wide">осталось </span>{{remaining}} сек')
   expect(adSource).toContain('aria-label="Включить звук"')
  })
- it('the close button keeps its accessible name',async()=>{
+ it('desktop keeps the named ✕; phones have none (TZ Block А: it covered the iOS sound controls)',async()=>{
+  expect(playerSource).toContain('aria-label="Закрыть плеер"')
   device(IPHONE);useNodeIntro()
   api.playbackTicket.mockImplementation(()=>new Promise(()=>{}))
   const w=keep(mount(Player,{...options,props:playerProps,attachTo:document.body}))
   await w.find('.browser-play').trigger('click')
-  expect(w.get('.stop-btn').attributes('aria-label')).toBe('Закрыть плеер')
+  expect(w.find('.stop-btn').exists()).toBe(false)
  })
 })
 

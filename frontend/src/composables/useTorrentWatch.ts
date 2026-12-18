@@ -315,10 +315,14 @@ function preferredTrack(s: TorrentSource, lang: TorrentLanguage | 'und'): Source
 export function phonePlayablePick(
   auto: TorrentSource | null, list: TorrentSource[], prefs: Prefs = {}, mobile = isMobileBrowser(),
 ): TorrentSource | null {
-  if (!auto || !mobile || matroskaPlayable() || !containerRisk(releaseName(auto))) return auto
-  if (releaseBrowserCompatible(auto)) return auto
+  if (!auto || !mobile) return auto
+  // TZ «mobile player redesign» Block Б: a video codec this phone cannot decode (e.g. HEVC without a decoder)
+  // is swapped for a ready release of the SAME quality whose picture plays; the container rule stays as it was.
+  const videoRisk = (s: TorrentSource) => unsupportedCodecs(releaseName(s)).some((r) => r.kind === 'video')
+  if (!videoRisk(auto) && (matroskaPlayable() || !containerRisk(releaseName(auto)))) return auto
+  if (!videoRisk(auto) && releaseBrowserCompatible(auto)) return auto
   const alternatives = list.filter((s) => s.source_id !== auto.source_id && s.state === 'ready' && s.quality === auto.quality
-    && (!prefs.episode || hasEpisode(s, prefs.episode)) && releaseBrowserCompatible(s))
+    && (!prefs.episode || hasEpisode(s, prefs.episode)) && releaseBrowserCompatible(s) && !videoRisk(s))
   return bestSource(alternatives, { language: prefs.language }) ?? auto
 }
 
