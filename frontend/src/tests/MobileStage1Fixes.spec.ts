@@ -112,7 +112,8 @@ describe('TorrentPlayer: the Play tap unlocks the film and the ad before any net
   api.playbackTicket.mockRejectedValueOnce(new Error('503'))
   const w=keep(mount(Player,{...options,props:playerProps,attachTo:document.body}))
   await w.find('.browser-play').trigger('click');await flushPromises()
-  expect(w.find('[data-testid="torrent-video-wrap"] video').exists()).toBe(false)
+  // TZ «unified mobile player» Блок Б п.3: the film shell <video> stays pre-mounted (unlocked in the tap) — no stream on it.
+  expect(w.get('[data-testid="torrent-video-wrap"] video').attributes('src')).toBeUndefined()
   expect(w.find('[data-testid="mobile-prestart"]').exists()).toBe(true)
   expect(w.find('[role="alert"]').text()).toContain('Не удалось получить ссылку')
   api.playbackTicket.mockImplementation(()=>new Promise(()=>{}))

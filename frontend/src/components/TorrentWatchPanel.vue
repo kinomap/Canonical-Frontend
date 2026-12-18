@@ -171,8 +171,11 @@ async function primaryFromPlayer() { if (!disabled.value) await primary() }
 /**
  * Phones (TZ Block А «один плеер, без дублирующих кнопок»): with a ready release the top 16:9 stage has the
  * one Play control, so the panel shows no second «Смотреть»; every other action (PRO, prepare, retry…) stays.
+ * TZ «unified mobile player» Блок А п.2: neither while the page still checks the access / loads the sources
+ * (`checking` → `loading` → `launch`): the big yellow desktop «▶ Смотреть» never flashes on a phone.
  */
-const primaryShown = computed(() => !(props.state.mobile && props.state.action === 'launch'))
+const MOBILE_HIDDEN_ACTIONS: ReadonlySet<string> = new Set(['checking', 'loading', 'launch'])
+const primaryShown = computed(() => !(props.state.mobile && MOBILE_HIDDEN_ACTIONS.has(props.state.action)))
 defineExpose({ primary: primaryFromPlayer })
 </script>
 

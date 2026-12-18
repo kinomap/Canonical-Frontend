@@ -6,6 +6,9 @@ import { isMobileBrowser } from '@/lib/browserCodecs'
 import { exitFilmFullscreen, type StageVeil } from '@/lib/stageVeil'
 // iOS 15 has no AbortSignal.timeout (Safari 16+): it threw before the first ad request (TZ Block 1).
 import { timeoutSignal } from '@/lib/mobileCompat'
+// TZ «unified mobile player» Блок Б п.2 (phones): the ad's sound fades in / out through the stage GainNode.
+import { AD_FADE_IN_MS, AD_FADE_OUT_MS, fadeMedia, routeThroughGain } from '@/lib/mobileAudioFade'
+import { stageLog } from '@/lib/mobileStageLog'
 /**
  * surface: where this playback happens (Ad Studio «Среды показа»); the plan holds only ads enabled there.
  * Smart TV players pass tv_telegram / tv_torrent. Creatives always come straight from a Media Node.
@@ -29,9 +32,14 @@ import { timeoutSignal } from '@/lib/mobileCompat'
  * stage switches under the veil, the veil lifts on the ad's first frame (`playing`), and after the last ad
  * the layer fades into black again before the film comes back (lifted on the film's first frame).
  * Desktop and Smart TV never pass a veil: their flow is unchanged.
+ * prepareAllowed (phones, TZ «unified mobile player» Блок Б п.3): `/ads/prepare` (it writes an `ad_deliveries` row) is
+ * held back while false — the plan may be read, but no delivery is created before ▶ was tapped and the stream was
+ * not refused (no idle delivery with started_at NULL). Default true: desktop / TV are unchanged.
+ * manual (phones, TorrentPlayer): the container never starts on its own; the host calls restart() inside the ▶ tap
+ * and halt() on stop, so the SAME pre-mounted ad <video> (unlocked in the tap) serves every viewing.
  */
 type AdSurface='telegram_browser'|'torrent_browser'|'tv_telegram'|'tv_torrent'
-const props=withDefaults(defineProps<{main:HTMLVideoElement|null; targetId?:string; targetType?:'movie'|'episode'; source:string;requested?:boolean;surface?:AdSurface;torrentKind?:'movie'|'tv';tmdbId?:number;season?:number;episode?:number;hostStarts?:boolean;covered?:boolean;veil?:StageVeil|null}>(),{requested:true,hostStarts:false,covered:false,surface:'telegram_browser',targetId:undefined,targetType:undefined,torrentKind:undefined,tmdbId:undefined,season:undefined,episode:undefined,veil:null})
+const props=withDefaults(defineProps<{main:HTMLVideoElement|null; targetId?:string; targetType?:'movie'|'episode'; source:string;requested?:boolean;surface?:AdSurface;torrentKind?:'movie'|'tv';tmdbId?:number;season?:number;episode?:number;hostStarts?:boolean;covered?:boolean;veil?:StageVeil|null;beforeBreak?:(()=>Promise<void>|void|undefined)|null;prepareAllowed?:boolean;manual?:boolean}>(),{requested:true,hostStarts:false,covered:false,surface:'telegram_browser',targetId:undefined,targetType:undefined,torrentKind:undefined,tmdbId:undefined,season:undefined,episode:undefined,veil:null,beforeBreak:null,prepareAllowed:true,manual:false})
 const planPath=computed(()=>{
  const surface='surface='+encodeURIComponent(props.surface)
  if(props.torrentKind&&props.tmdbId){const extra=props.season!=null&&props.episode!=null?'&season='+props.season+'&episode='+props.episode:'';return '/ads/plan/torrent/'+props.torrentKind+'/'+props.tmdbId+'?'+surface+extra}
@@ -63,10 +71,21 @@ function clearTimer(){if(watchdog)clearTimeout(watchdog);watchdog=null}
 function arm(){clearTimer();watchdog=setTimeout(()=>complete('error'),20000)}
 let telemetry:Promise<void>=Promise.resolve()
 function event(kind:string){const id=ad.value?.delivery_id;if(!id)return Promise.resolve();telemetry=telemetry.then(async()=>{try{await adRequest('/ads/events/'+id,{method:'POST',body:JSON.stringify({event:kind}),signal:timeoutSignal(5000)})}catch{/* Never fake completion or interrupt the movie on telemetry failure. */}});return telemetry}
+/** Phones: resolves once `/ads/prepare` may run (prepareAllowed); at once on desktop / TV. */
+let allowWaiters:(()=>void)[]=[]
+function allowed():Promise<void>{if(props.prepareAllowed!==false)return Promise.resolve();return new Promise<void>(resolve=>{allowWaiters.push(resolve)})}
+watch(()=>props.prepareAllowed,(on)=>{if(on===false)return;const waiting=allowWaiters;allowWaiters=[];waiting.forEach(resolve=>resolve())})
 function prepare(cue:Cue):Promise<Ad|null>{
  if(!prepared||prepared.id!==cue.id||Date.now()-prepared.at>=prepared.maxAge){
-  const t=token
-  prepared={id:cue.id,at:Date.now(),maxAge:30000,value:adRequest<{ad:Ad|null}>('/ads/prepare',{method:'POST',body:JSON.stringify({plan_token:t,cue_id:cue.id}),signal:timeoutSignal(6000)}).then(x=>{if(prepared?.id===cue.id)prepared.maxAge=Math.max(1,Math.min(30000,x.ad?.cache_ttl_ms??30000));return x.ad}).catch(()=>null)}
+  const t=token,g=generation,held=props.prepareAllowed===false
+  if(held&&mobile)stageLog('ad:prepare-held',{cue:cue.kind})
+  prepared={id:cue.id,at:Date.now(),maxAge:held?Number.POSITIVE_INFINITY:30000,value:allowed().then(()=>{
+   // A start that was stopped / restarted while the prepare was held never creates a delivery.
+   if(g!==generation||disposed)return null
+   if(prepared?.id===cue.id){prepared.at=Date.now();prepared.maxAge=30000}
+   if(mobile)stageLog('ad:prepare',{cue:cue.kind})
+   return adRequest<{ad:Ad|null}>('/ads/prepare',{method:'POST',body:JSON.stringify({plan_token:t,cue_id:cue.id}),signal:timeoutSignal(6000)}).then(x=>{if(prepared?.id===cue.id)prepared.maxAge=Math.max(1,Math.min(30000,x.ad?.cache_ttl_ms??30000));return x.ad}).catch(()=>null)
+  })}
  }
  return prepared.value
 }
@@ -100,6 +119,8 @@ function start(){
  if(!m)return
  m.muted=adMuted.value
  try{m.volume=1}catch{/* read-only volume (iOS) */}
+ // Phones: routed through the stage GainNode (CORS creative) and started at gain 0; `playing` fades it in.
+ if(mobile){const route=routeThroughGain(m,'ad');if(route)route.set(0)}
  const refused=()=>{blocked.value=true;clearTimer();props.veil?.lift()}
  let p:Promise<void>|undefined
  try{p=m.play() as Promise<void>|undefined}catch{return}
@@ -151,7 +172,7 @@ async function runVeiled(list:Cue[],g:number,veil:StageVeil):Promise<boolean>{
   if(!value)continue
   // Never behind the system fullscreen of the film: the ad layer would be invisible there.
   exitFilmFullscreen(props.main)
-  await veil.cover(paused?null:props.main)
+  await Promise.all([veil.cover(paused?null:props.main),paused?undefined:props.beforeBreak?.()]) // the OUTGOING layer fades (intro hook / playing film)
   if(disposed||g!==generation)break
   if(!paused){props.main?.pause();paused=true}
   ad.value=value;elapsed.value=0;started=false;retried=false;blocked.value=false;playing.value=false;active.value=true;loading.value=false
@@ -199,20 +220,38 @@ function tick(){
  if(next&&prepared?.id!==next.id)void preload(next)
 }
 async function end(){await running;if(disposed)return;const duration=props.main?.duration||Infinity;await (running=run([...pendingCues(cues,played,duration,duration),...cues.filter(c=>c.kind==='post'&&!played.has(c.id))],generation))}
-function onPlaying(){blocked.value=false;if(!active.value)return;playing.value=true;arm();props.veil?.lift();if(!started){started=true;void event('impression');emit('started')}}
-function progress(){elapsed.value=media.value?.currentTime||0;if(!media.value?.paused)arm()}
+function onPlaying(){blocked.value=false;if(!active.value)return;playing.value=true;arm();props.veil?.lift();if(mobile){stageLog('ad:playing',{fadeInMs:AD_FADE_IN_MS});void fadeMedia(media.value,1,AD_FADE_IN_MS,'ad')}if(!started){started=true;void event('impression');emit('started')}}
+/** Phones: the sound starts fading out over the last AD_FADE_OUT_MS of the creative (never cut at 100 %). */
+let tailFade=false
+function progress(){elapsed.value=media.value?.currentTime||0;if(!media.value?.paused)arm()
+ const m=media.value,d=ad.value?.duration_sec||0
+ if(mobile&&m&&active.value&&!tailFade&&d>0&&d-elapsed.value<=AD_FADE_OUT_MS/1000){tailFade=true;void fadeMedia(m,0,AD_FADE_OUT_MS,'ad')}}
 function complete(kind:'completion'|'skip'|'error'){
  if(kind==='skip'&&!canSkip.value)return
+ /* Phones (Блок Б п.2): sound and picture go to 0 together (gain fade + black veil) BEFORE pause() — never a pause
+    at full volume. Desktop keeps its immediate pause. */
+ if(mobile){
+  const done=finish;if(!done)return
+  finish=null;clearTimer();if(kind!=='error'&&started)void event(kind)
+  const m=media.value
+  stageLog('ad:fade-out',{kind,ms:AD_FADE_OUT_MS})
+  void Promise.all([fadeMedia(m,0,AD_FADE_OUT_MS,'ad'),props.veil?.cover()]).catch(()=>{}).finally(()=>{try{m?.pause()}catch{/* jsdom */}tailFade=false;stageLog('ad:paused',{kind});done()})
+  return
+ }
  clearTimer();media.value?.pause();if(kind!=='error'&&started)void event(kind)
  const done=finish;finish=null;done?.()
 }
 function play(){try{void (media.value?.play() as Promise<void>|undefined)?.catch?.(()=>{blocked.value=true})}catch{blocked.value=true}}
 // Main URL is resolved independently; changing it must not restart pre-roll.
 // A host-started film may mount later than the plan: the plan is requested at once and `main` is read lazily.
-watch(()=>[planPath.value,props.hostStarts?null:props.main],()=>{if(props.main||props.hostStarts)initialReady=initialize()},{immediate:true,flush:'post'})
+watch(()=>[planPath.value,props.hostStarts?null:props.main],()=>{if(props.manual)return;if(props.main||props.hostStarts)initialReady=initialize()},{immediate:true,flush:'post'})
 watch(()=>props.source,()=>{if(props.source&&requested.value&&!busy.value&&!props.hostStarts)props.main?.play()?.catch(()=>{})},{flush:'post'})
 watch(requested,value=>{if(!value){media.value?.pause();props.main?.pause();return}if(active.value){start();return}if(preStarted&&props.source){if(!props.hostStarts)props.main?.play()?.catch(()=>{});return}void initialReady.then(()=>startInitial(generation))},{flush:'post'})
-onBeforeUnmount(()=>{disposed=true;generation++;clearTimer();clearTimeout(warmTimer);finish?.();media.value?.pause()})
+onBeforeUnmount(()=>{disposed=true;generation++;clearTimer();clearTimeout(warmTimer);finish?.();media.value?.pause();const waiting=allowWaiters;allowWaiters=[];waiting.forEach(resolve=>resolve())})
+/** Phones (manual host): a fresh plan for a new viewing on the same, already unlocked element. */
+function restart(){halt();initialReady=initialize()}
+/** Phones (manual host): the viewing stopped — nothing of it survives, nothing is prepared afterwards. */
+function halt(){generation++;preStarted=false;settledSent=false;clearTimer();const done=finish;finish=null;done?.();cues=[];token='';prepared=null;played=new Set();ad.value=null;active.value=false;loading.value=false;playing.value=false;blocked.value=false;adMuted.value=false;warmingPre=null;clearTimeout(warmTimer);preroll.value='pending';tailFade=false;try{media.value?.pause()}catch{/* jsdom */}}
 /**
  * Phones: the ad <video> exists from the mount on (source-less until /ads/prepare answers), so the
  * viewer's Play tap can unlock it: `load()` under a user gesture lifts the element's «gesture
@@ -224,11 +263,11 @@ const mobile=isMobileBrowser()
 function unlock(){const el=media.value;if(!el)return;try{el.load()}catch{/* jsdom */}}
 /** Phones with a veil: the layer shows only with an ad on (or a break loading under the black veil); it fades (opacity), never jumps. */
 const layerOn=computed(()=>mobile&&props.veil?active.value||(loading.value&&props.veil.shown.value):busy.value)
-defineExpose({busy,active,playing,blocked,adMuted,preroll,tick,end,unlock})
+defineExpose({busy,active,playing,blocked,adMuted,preroll,tick,end,unlock,restart,halt})
 </script>
 <template>
  <div class="ad-playback-container" :class="{visible:layerOn,'is-mobile':mobile}" :aria-hidden="!layerOn" @click.stop>
-  <video v-if="ad || mobile" ref="media" :src="ad?.media_url || undefined" preload="auto" playsinline :muted="adMuted" :volume="1" :class="{preload:!active}" data-testid="ad-media" @canplay="onCanPlay" @canplaythrough="onCanPlay" @playing="onPlaying" @timeupdate="progress" @waiting="arm" @error="onMediaError" @ended="complete('completion')"></video>
+  <video v-if="ad || mobile" ref="media" :src="ad?.media_url || undefined" :crossorigin="mobile ? 'anonymous' : undefined" preload="auto" playsinline :muted="adMuted" :volume="1" :class="{preload:!active}" data-testid="ad-media" @canplay="onCanPlay" @canplaythrough="onCanPlay" @playing="onPlaying" @timeupdate="progress" @waiting="arm" @error="onMediaError" @ended="complete('completion')"></video>
   <div v-if="loading && !covered" class="ad-loading">Загрузка рекламы…</div>
   <div v-if="active" class="ad-label" role="status">Реклама · <span class="ad-wide">осталось </span>{{remaining}} сек</div>
   <button v-if="blocked" class="ad-play" @click="play">Продолжить просмотр рекламы</button>

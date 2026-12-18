@@ -65,8 +65,10 @@ describe('phone: Play tap',()=>{
   // (primeIntro is idempotent; the post-resume call of the shared path is a no-op in the real player.)
   expect(calls.slice(0,2)).toEqual(['unlock','prime'])
   expect(calls.at(-1)).toBe('cancel')
-  expect(playerShown()).toBe(false)
-  expect(wrapper.find('.player-container').exists()).toBe(true)
+  // TZ «unified mobile player» Блок А п.1: on phones the player stays mounted in the ONE 16:9 stage (no v-show swap);
+  // the prestart (backdrop + ▶) comes back over it.
+  expect(playerShown()).toBe(true)
+  expect(wrapper.find('[data-testid="mobile-prestart"]').exists()).toBe(true)
  })
 })
 

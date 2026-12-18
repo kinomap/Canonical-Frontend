@@ -187,13 +187,21 @@ describe('Block 2: no false «no picture» on iOS native HLS, no ✕ on phones',
     // The first frames come: the film takes the stage with its own controls, no notice ever.
     state.ready = 4; state.paused = false; state.width = 1920
     await el.trigger('playing'); state.time = 0.05; await el.trigger('timeupdate'); state.time = 0.3; await el.trigger('timeupdate')
-    await new Promise((r) => setTimeout(r, 1200))               // the black veil covers the joint
-    await flushPromises()
-    for (let t = 0.5; t <= 4; t += 0.5) { state.time = t; await el.trigger('timeupdate') }
+    // The shared phone intro gate (mobileStageFlow.createPhoneIntroGate) now decides the exit: >= 5 s (the
+    // intro clock is mocked +5 s per read) AND first bytes / frames, then the black veil (real timers)
+    // covers the joint. Drive the film on until the gate has let it through instead of a fixed 1.2 s
+    // sleep (which was too short on a loaded full-suite run); the point stays: no notice, no stop.
+    let t = 0.5
+    await vi.waitFor(async () => {
+      state.time = t; t += 0.25; await el.trigger('timeupdate'); await flushPromises()
+      expect(w.find('[data-testid="codec-notice"]').exists()).toBe(false)
+      expect(stageOf(w)).toBe('film')
+    }, { timeout: 8000, interval: 100 })
+    for (let k = 0; k < 8; k += 1) { state.time = t; t += 0.5; await el.trigger('timeupdate') }
     expect(w.find('[data-testid="codec-notice"]').exists()).toBe(false)
     expect(stageOf(w)).toBe('film')
     expect(w.get('video.torrent-video').attributes('controls')).toBeDefined()
-  })
+  }, 15000)
 
   it('a film that really plays for 2.5 s without any picture gets the one honest notice, without ✕', async () => {
     const w = await phoneHls()

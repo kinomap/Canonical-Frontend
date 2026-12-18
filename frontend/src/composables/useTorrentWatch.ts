@@ -101,7 +101,11 @@ export type WatchAction =
   | 'prepare' | 'wait' | 'stalled' | 'missing' | 'launch'
 /** The access check of the page: a failure or a hang becomes a clickable retry, never a dead button. */
 export type WatchAccessOptions = { accessError?: Ref<boolean>; retryAccess?: () => void }
-type Prefs = { quality?: string | null; language?: LanguagePill | null; episode?: TorrentEpisode | null }
+/**
+ * `episodeBytes` (phones): the size of the chosen episode's file in a release (the episode grid knows it),
+ * null when unknown — phoneWeight then divides a season pack by its episode count.
+ */
+type Prefs = { quality?: string | null; language?: LanguagePill | null; episode?: TorrentEpisode | null; episodeBytes?: ((s: TorrentSource) => number | null) | null }
 
 /** Titles already re-searched in this tab (the server also enforces a cooldown). */
 const autoDiscovered = new Set<string>()
@@ -359,15 +363,26 @@ function phoneNoIndex(s: TorrentSource): boolean {
   const file = String(s.file_name || '').trim()
   return PHONE_NO_INDEX.test(file || releaseName(s))
 }
-/** 0 normal, 1 heavy (a remux, or > 20 GB), 2 giant (> 25 GB). */
-function phoneWeight(s: TorrentSource): number {
-  if (s.size_bytes > PHONE_GIANT_BYTES) return 2
-  if (s.size_bytes > PHONE_HEAVY_BYTES || REMUX.test(s.source_type || '') || REMUX.test(s.title || '')) return 1
+/**
+ * TZ «unified mobile player» Блок В п.2: what a phone really streams of a release — for a series pack ONE
+ * episode (the chosen episode's file when its size is known, else the pack size / its episode count), never
+ * the 55–891 GB of the whole pack; a film is its own size.
+ */
+export function phoneStreamBytes(s: TorrentSource, episodeBytes?: number | null): number {
+  if (episodeBytes && episodeBytes > 0) return episodeBytes
+  const episodes = Array.isArray(s.episodes) ? s.episodes.length : 0
+  return episodes > 1 ? s.size_bytes / Math.max(1, episodes) : s.size_bytes
+}
+/** 0 normal, 1 heavy (a remux, or > 20 GB per film / episode), 2 giant (> 25 GB). */
+export function phoneWeight(s: TorrentSource, p: Prefs = {}): number {
+  const bytes = phoneStreamBytes(s, p.episodeBytes?.(s) ?? null)
+  if (bytes > PHONE_GIANT_BYTES) return 2
+  if (bytes > PHONE_HEAVY_BYTES || REMUX.test(s.source_type || '') || REMUX.test(s.title || '')) return 1
   return 0
 }
 /** What a phone pays for a release, compared element by element (lower wins). */
-export function phoneCost(s: TorrentSource): number[] {
-  return [phoneNoIndex(s) ? 1 : 0, videoRisk(s) ? 1 : 0, phoneWeight(s)]
+export function phoneCost(s: TorrentSource, p: Prefs = {}): number[] {
+  return [phoneNoIndex(s) ? 1 : 0, videoRisk(s) ? 1 : 0, phoneWeight(s, p)]
 }
 /** The phone opens this release with picture (the same rule as phoneDecodablePick). */
 function phoneOpens(s: TorrentSource): boolean {
@@ -377,7 +392,7 @@ function phoneOpens(s: TorrentSource): boolean {
 /** The phone rank: readiness and the page's wishes first, then the phone cost, then the server rank. */
 function phoneRank(s: TorrentSource, p: Prefs): number[] {
   const base = rank(s, p)
-  return [...base.slice(0, 5), ...phoneCost(s), ...base.slice(5)]
+  return [...base.slice(0, 5), ...phoneCost(s, p), ...base.slice(5)]
 }
 /** bestSource for a phone: among equally ready releases the lighter, indexable one wins. */
 export function phoneBestSource(list: TorrentSource[], prefs: Prefs = {}): TorrentSource | null {
@@ -391,21 +406,21 @@ export function phoneBestSource(list: TorrentSource[], prefs: Prefs = {}): Torre
 }
 const PHONE_QUALITY_ORDER = ['1080p', '720p']
 function lighterPhoneRelease(pick: TorrentSource, list: TorrentSource[], prefs: Prefs): TorrentSource | null {
-  const cost = phoneCost(pick)
+  const cost = phoneCost(pick, prefs)
   if (cost.every((c) => c === 0)) return null
   const voice = prefs.language && prefs.language !== 'und' ? prefs.language : pick.languages.includes('ru') ? 'ru' : null
   const lighter = list.filter((s) => s.source_id !== pick.source_id && s.state === 'ready'
     && (!prefs.episode || hasEpisode(s, prefs.episode)) && (!voice || s.languages.includes(voice))
-    && phoneOpens(s) && compareRank(phoneCost(s), cost) < 0)
+    && phoneOpens(s) && compareRank(phoneCost(s, prefs), cost) < 0)
   const same = lighter.filter((s) => s.quality === pick.quality)
-  if (same.length) return phoneBestSource(same, { language: prefs.language })
+  if (same.length) return phoneBestSource(same, { language: prefs.language, episodeBytes: prefs.episodeBytes })
   // A giant remux or a file the phone cannot open: a normal release of another quality is better than it.
   if (!(cost[0] || cost[2] === 2)) return null
   for (const quality of PHONE_QUALITY_ORDER) {
-    const hit = phoneBestSource(lighter.filter((s) => s.quality === quality && phoneWeight(s) === 0), { language: prefs.language })
+    const hit = phoneBestSource(lighter.filter((s) => s.quality === quality && phoneWeight(s, prefs) === 0), { language: prefs.language, episodeBytes: prefs.episodeBytes })
     if (hit) return hit
   }
-  return cost[0] ? phoneBestSource(lighter, { language: prefs.language }) : null
+  return cost[0] ? phoneBestSource(lighter, { language: prefs.language, episodeBytes: prefs.episodeBytes }) : null
 }
 
 /** Prefer working, matching, already prepared, then best-seeded sources. */
@@ -489,8 +504,13 @@ export function rebuiltSummary(source: TorrentSource | null): string {
 export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boolean | null>, options: WatchAccessOptions = {}) {
   /** Phone/tablet: «Смотреть» plays on the page, never `kinosota://`; a later decodable voice plays via `?a=N`. */
   const mobile = isMobileBrowser()
+  /** Phones (Блок В п.2): the chosen episode's file size in a release, from the episode grid of the view. */
+  const episodeBytesOf = (ep: TorrentEpisode | null | undefined) => (ep ? (s: TorrentSource) => {
+    const cell = (view.value?.seasons ?? []).find((x) => x.season === ep.season)?.episodes.find((e) => e.episode === ep.episode)
+    return cell && cell.source_id === s.source_id && cell.size_bytes > 0 ? cell.size_bytes : null
+  } : null)
   /** An explicit quality pick on a phone still prefers the light, indexable release of it (never PC / TV). */
-  const pickBest = (list: TorrentSource[], prefs: Prefs = {}) => (mobile && !isSmartTvClient() ? phoneBestSource(list, prefs) : bestSource(list, prefs))
+  const pickBest = (list: TorrentSource[], prefs: Prefs = {}) => (mobile && !isSmartTvClient() ? phoneBestSource(list, { ...prefs, episodeBytes: episodeBytesOf(prefs.episode) }) : bestSource(list, prefs))
   const library = useLibrary()
   /** The access check took longer than ACCESS_TIMEOUT_MS (or failed): offer «Повторить». */
   const accessStalled = ref(false)
@@ -544,7 +564,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     const auto = (recommended ? list.find((s) => s.source_id === recommended) : undefined) ?? list.find((s) => s.default) ?? bestSource(list)
     if (!mobile) return auto
     const ep = season.value !== null && episode.value !== null ? { season: season.value, episode: episode.value } : null
-    return phonePlayablePick(auto, list, { language: language.value, episode: ep }, mobile)
+    return phonePlayablePick(auto, list, { language: language.value, episode: ep, episodeBytes: episodeBytesOf(ep) }, mobile)
   })
   /** Voice sent to the player: the user's pick when the source has it, Russian first otherwise. */
   const audioLanguage = computed<TorrentLanguage | null>(() => {
