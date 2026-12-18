@@ -43,7 +43,9 @@ describe('2. the PRO offer leaves the ad picture on phones', () => {
     expect(adSource).toMatch(/\.ad-pro-below\{[^}]*font:11px/)
     for (const page of [movieSource, seriesSource]) expect(page).toContain('<div v-if="mobileStage" class="ad-pro-slot" data-ad-pro-slot></div>')
     expect(torrentSource).toContain('<div v-if="mobile" class="ad-pro-slot" data-ad-pro-slot></div>')
-    expect(movieSource).toContain('.yt-layout.is-mobile .ad-pro-slot{order:-1}')
+    expect(movieSource).toContain('.yt-layout.is-mobile .ad-pro-slot{order:-1;margin-top:-14px}')
+    // no ad: the empty slot takes no room (no extra flex gap under the stage)
+    for (const src of [movieSource, seriesSource, torrentSource]) expect(src).toContain('.ad-pro-slot:empty{display:none}')
   })
 })
 

@@ -1515,6 +1515,7 @@ defineExpose({ startPlayback, playInBrowser })
 .player-note{font-size:14px!important;line-height:20px!important;color:#cfd8dc!important}
 /* Phones: the top 16:9 stage (edge to edge), its prestart backdrop, the black transition veil and the in-stage notice. */
 .torrent-player.is-mobile{margin-top:0;border:0;border-radius:0;background:#000}
+.ad-pro-slot:empty{display:none}
 .torrent-video-wrap.is-stage{min-height:0;border-radius:0;touch-action:manipulation}
 /* Phones: no ✕ in the corner any more — the ad's sound button takes the top-right corner itself. */
 .torrent-video-wrap.is-stage :deep(.ad-sound){top:12px;right:12px}
