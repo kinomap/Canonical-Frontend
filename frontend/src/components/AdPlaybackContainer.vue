@@ -3,6 +3,7 @@ import { ref, computed, watch, onBeforeUnmount, nextTick } from 'vue'
 import { adRequest } from '@/api/client'
 import { pendingCues, resolvedCues, type Cue } from '@/utils/adTimeline'
 import { isMobileBrowser } from '@/lib/browserCodecs'
+import { exitFilmFullscreen, type StageVeil } from '@/lib/stageVeil'
 /**
  * surface: where this playback happens (Ad Studio «Среды показа»); the plan holds only ads enabled there.
  * Smart TV players pass tv_telegram / tv_torrent. Creatives always come straight from a Media Node.
@@ -20,9 +21,15 @@ import { isMobileBrowser } from '@/lib/browserCodecs'
  * its frames) and `preroll` turns 'ready' only once it can play (canplay / readyState >= 3).
  * `playing` (and the `started` event) mark the real start of the ad picture: a host intro dissolves on it.
  * covered: a host intro is above the container; no «Загрузка рекламы…» caption then.
+ * veil (phones only, TZ «mobile player redesign» Blocks В/Г): the host's black transition veil. An ad break
+ * then runs strictly in sequence like the Smart TV player: the creative is resolved while the film still
+ * plays, the system fullscreen of the film is left, the film (or the previous ad) fades into black, the
+ * stage switches under the veil, the veil lifts on the ad's first frame (`playing`), and after the last ad
+ * the layer fades into black again before the film comes back (lifted on the film's first frame).
+ * Desktop and Smart TV never pass a veil: their flow is unchanged.
  */
 type AdSurface='telegram_browser'|'torrent_browser'|'tv_telegram'|'tv_torrent'
-const props=withDefaults(defineProps<{main:HTMLVideoElement|null; targetId?:string; targetType?:'movie'|'episode'; source:string;requested?:boolean;surface?:AdSurface;torrentKind?:'movie'|'tv';tmdbId?:number;season?:number;episode?:number;hostStarts?:boolean;covered?:boolean}>(),{requested:true,hostStarts:false,covered:false,surface:'telegram_browser',targetId:undefined,targetType:undefined,torrentKind:undefined,tmdbId:undefined,season:undefined,episode:undefined})
+const props=withDefaults(defineProps<{main:HTMLVideoElement|null; targetId?:string; targetType?:'movie'|'episode'; source:string;requested?:boolean;surface?:AdSurface;torrentKind?:'movie'|'tv';tmdbId?:number;season?:number;episode?:number;hostStarts?:boolean;covered?:boolean;veil?:StageVeil|null}>(),{requested:true,hostStarts:false,covered:false,surface:'telegram_browser',targetId:undefined,targetType:undefined,torrentKind:undefined,tmdbId:undefined,season:undefined,episode:undefined,veil:null})
 const planPath=computed(()=>{
  const surface='surface='+encodeURIComponent(props.surface)
  if(props.torrentKind&&props.tmdbId){const extra=props.season!=null&&props.episode!=null?'&season='+props.season+'&episode='+props.episode:'';return '/ads/plan/torrent/'+props.torrentKind+'/'+props.tmdbId+'?'+surface+extra}
@@ -47,7 +54,7 @@ const busy=computed(()=>active.value||loading.value)
 const remaining=computed(()=>Math.max(0,Math.ceil((ad.value?.duration_sec||0)-elapsed.value)))
 const canSkip=computed(()=>ad.value?.skip_after!=null&&elapsed.value>=ad.value.skip_after)
 let cues:Cue[]=[], token='', played=new Set<string>(), generation=0, disposed=false, finish:(()=>void)|null=null, watchdog:ReturnType<typeof setTimeout>|null=null, started=false
-let initialReady:Promise<void>=Promise.resolve(),preStarted=false
+let initialReady:Promise<void>=Promise.resolve(),preStarted=false,retried=false
 let running:Promise<unknown>=Promise.resolve()
 let prepared:{id:string;at:number;maxAge:number;value:Promise<Ad|null>}|null=null
 function clearTimer(){if(watchdog)clearTimeout(watchdog);watchdog=null}
@@ -61,12 +68,19 @@ function prepare(cue:Cue):Promise<Ad|null>{
  }
  return prepared.value
 }
-async function preload(cue:Cue){const g=generation;const value=await prepare(cue);if(g!==generation||busy.value)return;ad.value=value;await nextTick();try{media.value?.load()}catch{/* jsdom */}}
+async function preload(cue:Cue){const g=generation;const value=await prepare(cue);if(g!==generation||busy.value)return;ad.value=value;await nextTick()
+ /* Phones: the src binding already starts the load; a second load() outside the tap would abort a play() that
+    began meanwhile (AbortError) and reset the element the tap unlocked. Desktop keeps its explicit load(). */
+ if(mobile)return
+ try{media.value?.load()}catch{/* jsdom */}}
 /** The pre-roll counts as ready only once its first frames are decoded, so the intro hands over to a moving picture. */
 function markWarm(g:number){
  if(g!==generation)return
  if(!ad.value){warmingPre=null;preroll.value='none';return}
- if((media.value?.readyState??0)>=3)return warmed()
+ /* Phones: iOS WebKit never buffers a paused, never-played <video> (preload is ignored), so readyState >= 3
+    would only come from the 8 s timer: a prepared creative is offered at once (the host keeps its intro /
+    veil over it until the ad really plays). */
+ if(mobile||(media.value?.readyState??0)>=3)return warmed()
  clearTimeout(warmTimer);warmTimer=setTimeout(()=>{if(g===generation)warmed()},WARM_TIMEOUT_MS)
 }
 function warmed(){clearTimeout(warmTimer);if(!warmingPre)return;warmingPre=null;if(preroll.value==='pending'&&ad.value)preroll.value='ready'}
@@ -84,10 +98,13 @@ function start(){
  if(!m)return
  m.muted=adMuted.value
  try{m.volume=1}catch{/* read-only volume (iOS) */}
- const refused=()=>{blocked.value=true;clearTimer()}
+ const refused=()=>{blocked.value=true;clearTimer();props.veil?.lift()}
  let p:Promise<void>|undefined
  try{p=m.play() as Promise<void>|undefined}catch{return}
  p?.catch?.((e:DOMException)=>{
+  /* Phones: an AbortError (a load restarted under the play, a system interruption) is not a broken creative:
+     the same ad is started once more before it may count as failed. */
+  if(e?.name==='AbortError'&&mobile&&!retried&&active.value){retried=true;setTimeout(()=>{if(active.value&&media.value===m&&m.paused)start()},150);return}
   if(e?.name!=='NotAllowedError')return complete('error')
   if(m.muted)return refused()
   adMuted.value=true;m.muted=true
@@ -99,6 +116,7 @@ function unmute(){const m=media.value;adMuted.value=false;if(!m)return;m.muted=f
 /** Plays the listed cues; true when it paused `main` for them (so the caller must resume it). */
 async function run(list:Cue[],g:number):Promise<boolean>{
  if(!list.length)return false
+ if(mobile&&props.veil)return runVeiled(list,g,props.veil)
  loading.value=true;props.main?.pause()
  for(const cue of list){
   if(disposed||g!==generation)break
@@ -106,7 +124,7 @@ async function run(list:Cue[],g:number):Promise<boolean>{
   const value=await prepare(cue)
   if(disposed||g!==generation)break
   if(!value)continue
-  ad.value=value;elapsed.value=0;started=false;blocked.value=false;playing.value=false;active.value=true;loading.value=false
+  ad.value=value;elapsed.value=0;started=false;retried=false;blocked.value=false;playing.value=false;active.value=true;loading.value=false
   await nextTick()
   await new Promise<void>(resolve=>{finish=resolve;arm();start()})
   if(g!==generation)break
@@ -115,6 +133,39 @@ async function run(list:Cue[],g:number):Promise<boolean>{
  if(g===generation){loading.value=false;active.value=false}
  return true
 }
+/**
+ * Phones with a host veil: the strictly sequential break (see `veil` above). The film keeps playing while the
+ * creative is resolved; it is paused only under the black veil, right before the ad starts. True when it
+ * paused `main` (the caller resumes it and lifts the veil on its first frame).
+ */
+async function runVeiled(list:Cue[],g:number,veil:StageVeil):Promise<boolean>{
+ let paused=false
+ for(const cue of list){
+  if(disposed||g!==generation)break
+  played.add(cue.id)
+  loading.value=true
+  const value=await prepare(cue)
+  if(disposed||g!==generation)break
+  if(!value)continue
+  // Never behind the system fullscreen of the film: the ad layer would be invisible there.
+  exitFilmFullscreen(props.main)
+  await veil.cover(paused?null:props.main)
+  if(disposed||g!==generation)break
+  if(!paused){props.main?.pause();paused=true}
+  ad.value=value;elapsed.value=0;started=false;retried=false;blocked.value=false;playing.value=false;active.value=true;loading.value=false
+  await nextTick()
+  await new Promise<void>(resolve=>{finish=resolve;arm();start()})
+  if(disposed||g!==generation)break
+  // The ad fades into black before whatever comes next (another ad, the film, the end screen).
+  await veil.cover()
+  if(g!==generation)break
+  active.value=false;playing.value=false;ad.value=null;prepared=null;loading.value=true
+ }
+ if(g===generation){loading.value=false;active.value=false}
+ return paused
+}
+/** The film is resumed by this container after a break: the veil lifts on its first frame. */
+function resumed(){if(props.veil&&props.main)props.veil.liftOn(props.main)}
 async function initialize(){
  const g=++generation;preStarted=false;settledSent=false;clearTimer();finish?.();finish=null;played=new Set();cues=[];token='';prepared=null;ad.value=null;active.value=false;playing.value=false;adMuted.value=false;warmingPre=null;clearTimeout(warmTimer);preroll.value='pending'
  const path=planPath.value
@@ -134,19 +185,19 @@ async function startInitial(g:number){
  preStarted=true
  let paused=false
  await (running=run(cues.filter(c=>c.kind==='pre'&&!played.has(c.id)),g).then(x=>{paused=x}))
- if(g===generation&&!disposed&&requested.value){loading.value=false;if(props.source&&(paused||!props.hostStarts))props.main?.play()?.catch(()=>{})}
+ if(g===generation&&!disposed&&requested.value){loading.value=false;if(props.source&&(paused||!props.hostStarts)){props.main?.play()?.catch(()=>{});if(!props.hostStarts&&(paused||props.veil?.shown.value))resumed()}}
  settle(g)
 }
 function tick(){
  if(!requested.value||!props.main||busy.value)return
  const time=props.main.currentTime,duration=props.main.duration
  const due=pendingCues(cues,played,time,duration)
- if(due.length){void (running=run(due,generation)).then(()=>{if(!disposed&&!busy.value&&props.source)props.main?.play()?.catch(()=>{})});return}
+ if(due.length){void (running=run(due,generation)).then((paused)=>{if(!disposed&&!busy.value&&props.source){props.main?.play()?.catch(()=>{});if(paused)resumed()}});return}
  const next=resolvedCues(cues,duration).filter(c=>c.kind==='mid'&&!played.has(c.id)&&c.at_sec>time&&c.at_sec-time<=15&&(!Number.isFinite(duration)||c.at_sec<duration)).sort((a,b)=>a.at_sec-b.at_sec)[0]
  if(next&&prepared?.id!==next.id)void preload(next)
 }
 async function end(){await running;if(disposed)return;const duration=props.main?.duration||Infinity;await (running=run([...pendingCues(cues,played,duration,duration),...cues.filter(c=>c.kind==='post'&&!played.has(c.id))],generation))}
-function onPlaying(){blocked.value=false;if(!active.value)return;playing.value=true;arm();if(!started){started=true;void event('impression');emit('started')}}
+function onPlaying(){blocked.value=false;if(!active.value)return;playing.value=true;arm();props.veil?.lift();if(!started){started=true;void event('impression');emit('started')}}
 function progress(){elapsed.value=media.value?.currentTime||0;if(!media.value?.paused)arm()}
 function complete(kind:'completion'|'skip'|'error'){
  if(kind==='skip'&&!canSkip.value)return
@@ -169,10 +220,12 @@ onBeforeUnmount(()=>{disposed=true;generation++;clearTimer();clearTimeout(warmTi
  */
 const mobile=isMobileBrowser()
 function unlock(){const el=media.value;if(!el)return;try{el.load()}catch{/* jsdom */}}
+/** Phones with a veil: the layer shows only with an ad on (or a break loading under the black veil); it fades (opacity), never jumps. */
+const layerOn=computed(()=>mobile&&props.veil?active.value||(loading.value&&props.veil.shown.value):busy.value)
 defineExpose({busy,active,playing,blocked,adMuted,preroll,tick,end,unlock})
 </script>
 <template>
- <div class="ad-playback-container" :class="{visible:busy}" :aria-hidden="!busy" @click.stop>
+ <div class="ad-playback-container" :class="{visible:layerOn,'is-mobile':mobile}" :aria-hidden="!layerOn" @click.stop>
   <video v-if="ad || mobile" ref="media" :src="ad?.media_url || undefined" preload="auto" playsinline :muted="adMuted" :volume="1" :class="{preload:!active}" data-testid="ad-media" @canplay="onCanPlay" @canplaythrough="onCanPlay" @playing="onPlaying" @timeupdate="progress" @waiting="arm" @error="onMediaError" @ended="complete('completion')"></video>
   <div v-if="loading && !covered" class="ad-loading">Загрузка рекламы…</div>
   <div v-if="active" class="ad-label" role="status">Реклама · <span class="ad-wide">осталось </span>{{remaining}} сек</div>
@@ -191,6 +244,9 @@ defineExpose({busy,active,playing,blocked,adMuted,preroll,tick,end,unlock})
 .ad-playback-container video.preload{visibility:visible;opacity:.001;pointer-events:none}
 .ad-sound{position:absolute;top:20px;right:20px;border:1px solid var(--ui-control);border-radius:var(--ui-radius);background:var(--ui-raised);color:white;padding:8px 12px;font:14px var(--ui-font);cursor:pointer}
 .ad-label{position:absolute;top:20px;left:20px;border-radius:var(--ui-radius);padding:8px 12px;background:#111c;color:white;font:14px var(--ui-font)}.ad-actions{position:absolute;bottom:24px;right:20px;left:20px;display:flex;justify-content:flex-end;gap:12px;flex-wrap:wrap}.ad-actions a,.ad-actions button,.ad-play{border:1px solid var(--ui-control);border-radius:var(--ui-radius);background:var(--ui-raised);color:white;padding:10px 14px;text-decoration:none;font:14px var(--ui-font);cursor:pointer}.ad-actions button:disabled{opacity:.6;cursor:default}.ad-loading,.ad-play{position:absolute;top:45%;left:50%;transform:translate(-50%,-50%);color:var(--ui-text)}
+/* Phones: the layer fades in / out (opacity) instead of jumping between hidden and visible. */
+.ad-playback-container.is-mobile{opacity:0;transition:opacity .5s ease,visibility 0s linear .5s}.ad-playback-container.is-mobile.visible{opacity:1;transition:opacity .5s ease,visibility 0s}
+@media (prefers-reduced-motion:reduce){.ad-playback-container.is-mobile,.ad-playback-container.is-mobile.visible{transition:none}}
 /* Phones (<= 480px): the label (left) and «Включить звук» (right) share the top row without overlapping. */
 @media (max-width:480px){.ad-wide{display:none}.ad-sound:before{content:'🔊 '}.ad-label{top:12px;left:12px;max-width:calc(100% - 140px);padding:6px 8px;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-sizing:border-box}.ad-sound{top:12px;right:12px;padding:6px 10px;font-size:12px}.ad-actions{bottom:12px;left:12px;right:12px;gap:6px}.ad-actions a,.ad-actions button{flex:0 0 auto;white-space:nowrap;padding:6px 10px;font-size:12px;line-height:1.25}}
 </style>

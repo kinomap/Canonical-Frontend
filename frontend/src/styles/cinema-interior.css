@@ -58,3 +58,5 @@
  .telegram-promo{padding:22px;max-width:none;border-radius:14px;margin-top:12px}.telegram-heading h2{font-size:22px}.telegram-icon{width:48px;height:48px}.telegram-promo>p{font-size:15px}.telegram-subscribe{font-size:15px;min-height:54px}
  .footer-filmstrip{min-height:70px;object-fit:cover;object-position:left;margin-top:20px}
 }
+/* 320–360 px phones: the gold swash under the brand ends inside the screen (16 + 174 + 140 > 320) */
+@media (max-width: 360px){.footer-brand-block .gold-swash{width:min(140px, calc(100vw - 206px))}}

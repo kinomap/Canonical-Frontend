@@ -44,6 +44,7 @@ import { torrentPlaybackApi, type MobilePlaybackTicketOptions, type PlaybackTick
 import { codecList, containerRisk, isMobileBrowser, missingPicture, soundWatcher, unsupportedCodecs, type CodecRisk, type CompatibilityIssue } from '@/lib/browserCodecs'
 import { detectMobilePlatform, type MobilePlaybackSelection } from '@/lib/mobilePlaybackPath'
 import { isSmartTvClient } from '@/lib/tvClient'
+import { VEIL_SAFETY_MS, createStageVeil, type StageVeil } from '@/lib/stageVeil'
 import { StreamRecovery, isFinalRecoveryError, recoverableMediaError, resumeTarget, type RecoveryAttempt, type RecoveryResult } from '@/lib/streamRecovery'
 import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, fadeInFilm, firstFrameWatcher, holdWarm, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, prefersReducedMotion, type IntroGate } from '@/lib/cinemaIntro'
 const props = withDefaults(defineProps<{
@@ -84,7 +85,7 @@ const props = withDefaults(defineProps<{
   launchError?: string
 }>(), { poster: undefined, tmdbId: undefined, torrentStatus: undefined, ready: undefined, choice: undefined, mobilePlaybackPath: null, sourceTitle: undefined, audioRisk: undefined, voiceNotice: null, browserNote: '', launchBusy: false, launchMessage: '', launchError: '' })
 /** «silent»: the browser played the stream without sound — the page drops that release's browser badge. */
-const emit = defineEmits<{retry: []; desktop: []; silent: [kind: 'audio']}>()
+const emit = defineEmits<{retry: []; desktop: []; silent: [kind: 'audio']; prestart: [] }>()
 
 const streamUrl = ref<string | null>(null)
 /** Phone/tablet: no «KINOSOTA Player» prompts (there is no desktop player on a phone). */
@@ -232,6 +233,27 @@ const waitingFilm = ref(false)
 /** A fresh intro for every start: it restarts from its first frame with full sound. */
 const introKey = ref(0)
 const root = ref<HTMLElement | null>(null)
+/**
+ * Phones (TZ «mobile player redesign», Blocks А/Г): ONE 16:9 stage at the top of the title page — the
+ * backdrop with ▶ before the start, then Intro → Pre-roll → Film → Mid-roll → Film → Post-roll, every joint
+ * through the black veil (`.tv-veil` pattern: fade out → switch under black → fade in on the first frame).
+ * Desktop never creates a veil and keeps its layout and cross-dissolves.
+ */
+const veil: StageVeil | null = mobile ? createStageVeil() : null
+/** Phones: the prestart backdrop stays over the stage while the veil fades in after the tap. */
+const stageHold = ref(false)
+/** Phones: the intro overlay stays on screen (film already on) until the veil covers it. */
+const overlayHold = ref(false)
+/** Phones: nothing runs on the stage yet (backdrop + ▶). */
+const prestart = computed(() => !streamUrl.value && !launching.value && !starting.value)
+/** A black veil never stays up longer than this, whatever went wrong (the stage is never stuck black). */
+const VEIL_STUCK_MS = 10000
+let veilGuard: ReturnType<typeof setTimeout> | undefined
+let stageSafety: ReturnType<typeof setTimeout> | undefined
+/** Phones: the intro of this start reported its first frame. */
+let introPlaying = false
+/** Phones: Intro → Film is fading into black right now. */
+let revealing = false
 const video = ref<HTMLVideoElement | null>(null)
 /** Ads for torrent streams in the browser (Ad Studio surface «torrent_browser»): Intro → Pre-roll → film. */
 const adsRef = ref<InstanceType<typeof AdPlaybackContainer> | null>(null)
@@ -265,7 +287,8 @@ let filmWarm = false
 const introGone = ref(false)
 const router = inject(routerKey, null)
 const isPlayable = computed(() => props.ready !== undefined ? props.ready : props.torrentStatus === 'playable' || props.torrentStatus === 'partial')
-const visible = computed(() => props.access !== true || props.accessError || isPlayable.value)
+/** Phones: the top 16:9 stage is always there (backdrop + status while the release is being prepared). */
+const visible = computed(() => mobile || props.access !== true || props.accessError || isPlayable.value)
 /**
  * What this browser cannot play, asked of the browser itself: a file format it cannot open, the
  * video codecs named by the release, and for the sound the codec of the track the browser plays
@@ -284,7 +307,11 @@ const riskText = computed(() => codecList(risks.value))
 const riskAccepted = ref(false)
 /** The browser failed to decode (stream stopped) or silently lost picture / sound (video paused). */
 const issue = ref<null | { kind: CompatibilityIssue; stopped: boolean }>(null)
-const warnBefore = computed(() => risks.value.length > 0 && !riskAccepted.value)
+/**
+ * Desktop only: the codec warning before the start. Phones start on the FIRST tap (TZ Block Б) — a real
+ * decode failure then shows one honest notice inside the 16:9 stage instead.
+ */
+const warnBefore = computed(() => !mobile && risks.value.length > 0 && !riskAccepted.value)
 /** The notice names the voice problem (the codecs, when any, come first). */
 const noticeVoice = computed(() => props.voiceNotice ?? null)
 let ignoreSilent = false
@@ -486,7 +513,7 @@ async function startPlayback(force = false) {
   streamLoading.value = true
   // Phones: the box (film + ad elements) mounts at the tap with a fresh ad plan and is unlocked in it;
   // desktop keeps its order (fresh plan once launching, below).
-  if (mobile) { resetAds(); starting.value = true; void nextTick(unlockMedia) }
+  if (mobile) { resetAds(); starting.value = true; void nextTick(unlockMedia); coverStage(id) }
   // A known «on» starts the intro at once (the Play click keeps its user gesture); only a cached «off» waits
   // for the fresh admin answer, so a stale tab still sees a newly enabled intro and never reads it half loaded.
   const configured = loadIntroConfig().catch(() => {})
@@ -515,6 +542,7 @@ async function startPlayback(force = false) {
   clearTimeout(adWait)
   clearTimeout(adReveal)
   if (!mobile) resetAds()
+  liftStage(id)
   // The mark decides: the gate latches "film ready or not" exactly at MIN_INTRO_MS.
   if (introOn) introHold = setTimeout(() => { introHold = undefined; handoff() }, MIN_INTRO_MS)
   // The admin switched the intro off meanwhile (fresh answer after a cached «on»): it gives way as if it were off.
@@ -585,6 +613,13 @@ function stopPlayback() {
   streamLoading.value = false
   launching.value = false
   starting.value = false
+  // Phones: any stop ends a transition; the veil fades away over the backdrop / the notice.
+  stageHold.value = false
+  overlayHold.value = false
+  introPlaying = false
+  revealing = false
+  clearTimeout(stageSafety)
+  veil?.lift()
 }
 
 function reset() {
@@ -599,7 +634,9 @@ function reset() {
  * A release with codecs this browser lacks shows its notice (KINOSOTA Player / browse anyway) first.
  */
 async function playInBrowser() {
-  root.value?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+  // Phones: the stage is at the top of the page — no scroll jump (only when it is entirely out of view).
+  if (!mobile) root.value?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+  else if ((root.value?.getBoundingClientRect?.().bottom ?? 1) <= 0) root.value?.scrollIntoView?.({ block: 'start' })
   if (warnBefore.value) return
   await startPlayback(true)
 }
@@ -874,7 +911,9 @@ function handoff() {
   if (v) holdFilm(v)
   adsRequested.value = true
   clearTimeout(adWait)
-  adWait = setTimeout(() => { if (!adsSettled.value && !adsRef.value?.active) onAdsSettled() }, AD_WAIT_MS)
+  // Phones: a pre-roll the container is still resolving / fading in (busy) is never dropped by this timer —
+  // the container bounds itself (plan 5 s, prepare 6 s, watchdog) and always settles.
+  adWait = setTimeout(() => { if (!adsSettled.value && !(mobile ? adsRef.value?.busy : adsRef.value?.active)) onAdsSettled() }, AD_WAIT_MS)
 }
 /** The pre-roll is over (or there is none): the film starts with sound — never through the intro again. */
 function onAdsSettled() {
@@ -897,9 +936,57 @@ function startFilmAfterAd(v: HTMLVideoElement) {
   launching.value = false
   unmuteFilm(v)
   playFilm(v, () => { v.muted = true; filmMuted.value = true; soundLocked.value = true; playFilm(v) })
+  // Phones, Pre-roll → Film: the ad faded into black (container); the film's sound fades in and the veil
+  // lifts on its first frame.
+  if (veil) { fadeInFilm(v, veil.ms); veil.liftOn(v, VEIL_SAFETY_MS, false) }
   guardSound(v)
 }
+/**
+ * Phones, Intro → Film: the film is on at once (launching off: progress, recovery and controls run as on
+ * desktop) while the intro overlay is only held on screen until the veil covers it; under the black the
+ * overlay goes, the film's sound fades in and the veil lifts on its first frame.
+ */
+function revealFilmVeiled(v: HTMLVideoElement, stage: StageVeil) {
+  if (revealing) return
+  revealing = true
+  overlayHold.value = true
+  launching.value = false
+  const id = launchId
+  void stage.cover().then(() => {
+    revealing = false
+    overlayHold.value = false
+    if (id !== launchId || video.value !== v) return
+    filmMuted.value = false
+    fadeInFilm(v, stage.ms)
+    guardSound(v)
+    stage.liftOn(v, VEIL_SAFETY_MS, false)
+  })
+}
+/** Phones, Prestart → Intro: the backdrop fades into black at the tap; the intro starts under the veil. */
+function coverStage(id: number) {
+  if (!veil) return
+  introPlaying = false
+  stageHold.value = true
+  void veil.cover().then(() => {
+    if (id !== launchId) return
+    stageHold.value = false
+    liftStage(id)
+  })
+}
+/** Phones: the veil of the Prestart → Intro joint lifts on the intro's first frame (or at once without an intro). */
+function liftStage(id = launchId) {
+  if (!veil || id !== launchId || stageHold.value || !veil.shown.value) return
+  if (!launching.value || introGone.value || adsRequested.value || revealing) return
+  clearTimeout(stageSafety)
+  if (introOn && !introPlaying) {
+    stageSafety = setTimeout(() => { introPlaying = true; liftStage(id) }, VEIL_SAFETY_MS)
+    return
+  }
+  if (!introOn) waitingFilm.value = true
+  veil.lift()
+}
 function revealFilm(v: HTMLVideoElement) {
+  if (veil) return revealFilmVeiled(v, veil)
   launching.value = false
   filmMuted.value = false
   fadeInFilm(v, introOn ? DISSOLVE_MS : 0)
@@ -921,7 +1008,11 @@ function guardSound(v: HTMLVideoElement) {
 watch(() => adsRef.value?.preroll, () => handoff())
 function onIntroClip() { clipEnded = true; handoff() }
 /** An intro that cannot play at all (autoplay refused) has no clip to wait for. */
-function onIntroStarted(result: string) { if (result === 'blocked') onIntroClip() }
+function onIntroStarted(result: string) {
+  introPlaying = true
+  liftStage()
+  if (result === 'blocked') onIntroClip()
+}
 // The pre-roll is on screen: the intro dissolves away over it and its layer is done for this start.
 // Zero-Gap: the intro stays over the ad until the ad picture really moves (`playing`), then dissolves over it.
 function dropIntro() {
@@ -932,6 +1023,8 @@ function dropIntro() {
 watch(() => !!(adsRef.value?.playing || adsRef.value?.blocked), (on) => { if (on) dropIntro() })
 watch(() => adsRef.value?.active, (on) => {
   clearTimeout(adReveal)
+  // Phones, Intro → Pre-roll: the container turns the ad on only under the black veil — the intro goes at once.
+  if (on && veil && launching.value && adsRequested.value) { dropIntro(); return }
   if (on && launching.value && adsRequested.value && !introGone.value) adReveal = setTimeout(dropIntro, AD_REVEAL_GRACE_MS)
 })
 /** «Включить звук»: the tap is a user gesture, so the sound may come in now. */
@@ -968,6 +1061,8 @@ async function onEnded() {
     }
   }
   try { await adsRef.value?.end() } catch { /* ads never block closing */ }
+  // Phones, Film / Post-roll → backdrop: through black (stopPlayback lifts the veil over the backdrop).
+  if (veil && !issue.value) await veil.cover()
   stopPlayback()
 }
 /** «Смотреть в браузере» on the notice: resume the paused video, or try the stream again. */
@@ -997,7 +1092,8 @@ function closeNotice() {
 // Another quality / voice / episode: never keep playing the previous stream. A viewer watching in
 // the browser goes on with the new pick (a release the browser cannot decode shows its notice instead).
 watch(() => JSON.stringify(props.choice ?? {}), () => {
-  const watching = !!streamUrl.value || launching.value
+  // Phones: another pick after the format notice starts the new release at once (the notice goes).
+  const watching = !!streamUrl.value || launching.value || (mobile && (starting.value || !!issue.value))
   reset()
   if (watching) void startPlayback()
 })
@@ -1009,16 +1105,68 @@ watch(() => props.audioRisk ?? '', () => {
   if (watching) void startPlayback()
 })
 watch(isPlayable, (ready) => { if (!ready) reset() })
-onBeforeUnmount(() => { destroyHls(); clearTimeout(soundGuard); clearTimeout(adWait); clearTimeout(adReveal); clearTimeout(introHold); releaseHold(); clearInterval(stallTimer); recovery.dispose(); finishAttempt(false) })
+/** Phones: a stop-gap — the veil can never keep the stage black for long. */
+if (veil) watch(() => veil.shown.value, (on) => { clearTimeout(veilGuard); if (on) veilGuard = setTimeout(() => veil.lift(), VEIL_STUCK_MS) })
+/** Phones: a tap on the stage (backdrop / ▶) — the film starts at once when ready; else the page's action runs. */
+function onStageTap() {
+  if (streamLoading.value || !prestart.value) return
+  if (!isPlayable.value) { emit('prestart'); return }
+  void playInBrowser()
+}
+onBeforeUnmount(() => { veil?.dispose(); clearTimeout(veilGuard); clearTimeout(stageSafety); destroyHls(); clearTimeout(soundGuard); clearTimeout(adWait); clearTimeout(adReveal); clearTimeout(introHold); releaseHold(); clearInterval(stallTimer); recovery.dispose(); finishAttempt(false) })
 defineExpose({ startPlayback, playInBrowser })
 </script>
 <template>
-  <section v-if="visible" ref="root" class="torrent-player" data-testid="torrent-player" aria-label="Плеер фильма">
+  <section v-if="visible" ref="root" class="torrent-player" :class="{ 'is-mobile': mobile }" data-testid="torrent-player" aria-label="Плеер фильма">
     <TorrentPlaybackSubscription v-if="access===false&&!accessError" :poster="poster" />
     <div v-else-if="accessError" class="torrent-player-state" role="alert"><h2>Не удалось проверить доступ к просмотру</h2><p>Каталог и описание доступны. Повторите проверку перед воспроизведением.</p><button type="button" @click="$emit('retry')">Повторить проверку</button></div>
     <div v-else-if="access===null" class="torrent-player-state is-compact" role="status"><p>Проверяем доступ к просмотру…</p></div>
     <template v-else>
-      <div v-if="streamUrl || launching || starting" class="torrent-video-wrap" :class="{ 'has-notice': issue }" :aria-busy="launching || starting" data-testid="torrent-video-wrap">
+      <!--
+        Phones (TZ «mobile player redesign»): ONE 16:9 stage — the backdrop with ▶ before the start (no 2:3
+        poster, no duplicate «Смотреть в браузере», no ✕), then intro / ads / film in the same frame, every
+        joint through the black veil; a decode failure shows one honest notice inside the stage.
+      -->
+      <div v-if="mobile" class="torrent-video-wrap is-stage" :class="{ 'has-notice': issue }" :aria-busy="launching || starting" data-testid="torrent-video-wrap">
+        <video
+          v-if="streamUrl || starting || launching"
+          ref="video"
+          :muted="filmMuted"
+          :src="usingAndroidHls ? undefined : (streamUrl || undefined)"
+          :controls="Boolean(streamUrl)"
+          autoplay
+          playsinline
+          preload="auto"
+          class="torrent-video"
+          aria-label="Видеоплеер"
+          @ended="onEnded"
+          @error="onVideoError"
+          @loadedmetadata="onMetadata"
+          @playing="onPlaying"
+          @pause="onPause"
+          @seeking="onSeeking"
+          @seeked="onSeeked"
+          @timeupdate="onTime"
+        />
+        <div v-if="streamUrl || launching || starting" class="launch-overlay" :class="{ 'is-hidden': !(launching || overlayHold) || introGone }" style="transition-duration:0ms" role="status" aria-live="polite" :aria-hidden="launching && !introGone ? undefined : 'true'" data-testid="launch-overlay">
+          <CinemaIntro :key="introKey" :active="(launching || overlayHold) && !introGone" :fade-ms="DISSOLVE_MS" target="browser_torrents" class="launch-intro" @started="onIntroStarted" @finished="onIntroClip" />
+          <div v-if="waitingFilm && !introGone" class="launch-wait" data-testid="launch-wait"><span class="launch-wait__dot"></span>Загружаем фильм…</div>
+        </div>
+        <button v-if="soundLocked && !issue && !launching" type="button" class="sound-btn" @click="enableSound">Включить звук</button>
+        <p v-if="reconnecting && !issue" class="reconnect-notice" role="status" data-testid="torrent-reconnecting">Связь прервалась — восстанавливаем воспроизведение…</p>
+        <AdPlaybackContainer v-if="tmdbId && (streamUrl || launching || starting)" :key="adKey" ref="adsRef" :main="video" :source="streamUrl || ''" :requested="adsRequested || (!launching && !starting && !!streamUrl)" :covered="launching && !introGone" :veil="veil" host-starts surface="torrent_browser" :torrent-kind="kind" :tmdb-id="tmdbId" :season="adSeason" :episode="adEpisode" @settled="onAdsSettled" />
+        <div v-if="prestart || stageHold" class="stage-prestart" :class="{ 'is-holding': !prestart }" data-testid="mobile-prestart" @click="onStageTap">
+          <img v-if="poster" :src="poster" alt="" class="stage-backdrop" data-testid="stage-backdrop" />
+          <template v-if="prestart && !issue">
+            <button type="button" class="browser-play stage-play" data-testid="stage-play" :disabled="streamLoading" :aria-label="streamLoading ? 'Подготовка…' : 'Смотреть'" @click.stop="onStageTap"><span class="stage-play__icon" aria-hidden="true"></span></button>
+            <p v-if="streamError" role="alert" class="stage-status stream-error">{{ streamError }}</p>
+            <p v-else-if="torrentStatus==='partial'" class="stage-status status-hint">Доступны не все серии — остальные появятся позже.</p>
+          </template>
+        </div>
+        <div v-if="veil" :ref="veil.bind" class="stage-veil" :class="{ on: veil.shown.value }" :style="{ transitionDuration: veil.ms + 'ms' }" aria-hidden="true" data-testid="stage-veil" />
+        <PlaybackCompatibility v-if="issue" overlay :can-browse="!issue.stopped" :issue="issue.kind" :busy="launchBusy" :status="launchMessage" :error="launchError" @desktop="emit('desktop')" @browser="browseAnyway" @close="closeNotice" />
+      </div>
+      <div v-else-if="streamUrl || launching || starting" class="torrent-video-wrap" :class="{ 'has-notice': issue }" :aria-busy="launching || starting" data-testid="torrent-video-wrap">
         <!-- Phones: the element exists source-less from the tap on (unlockMedia); desktop only with a stream. -->
         <video
           v-if="streamUrl || (mobile && (starting || launching))"
@@ -1122,4 +1270,24 @@ defineExpose({ startPlayback, playInBrowser })
 .torrent-player-state .browser-play{background:rgba(9,11,14,.6);color:#fff;border:1px solid rgba(255,255,255,.55);min-height:48px;padding:10px 22px;font-weight:600}
 .torrent-player-state .browser-play:hover:not(:disabled){border-color:#fff;background:rgba(9,11,14,.8)}
 .player-note{font-size:14px!important;line-height:20px!important;color:#cfd8dc!important}
+/* Phones: the top 16:9 stage (edge to edge), its prestart backdrop, the black transition veil and the in-stage notice. */
+.torrent-player.is-mobile{margin-top:0;border:0;border-radius:0;background:#000}
+.torrent-video-wrap.is-stage{min-height:0;border-radius:0;touch-action:manipulation}
+/* Phones: no ✕ in the corner any more — the ad's sound button takes the top-right corner itself. */
+.torrent-video-wrap.is-stage :deep(.ad-sound){top:12px;right:12px}
+.stage-prestart{position:absolute;inset:0;z-index:32;display:grid;place-items:center;background:#000;cursor:pointer;-webkit-tap-highlight-color:transparent}
+.stage-prestart.is-holding{cursor:default;pointer-events:none}
+.stage-backdrop{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
+.stage-prestart:after{content:'';position:absolute;inset:0;background:linear-gradient(to bottom,rgba(0,0,0,0) 45%,rgba(0,0,0,.55) 100%);pointer-events:none}
+.stage-play{position:relative;z-index:1;width:68px;height:68px;min-height:0;padding:0;border-radius:50%;border:2px solid rgba(255,255,255,.9);background:rgba(0,0,0,.5);color:#fff;display:grid;place-items:center;cursor:pointer;box-shadow:0 4px 18px rgba(0,0,0,.45)}
+.stage-play:disabled{opacity:.6;cursor:wait}
+.stage-play:focus-visible{outline:2px solid #fff;outline-offset:3px}
+.stage-play__icon{display:block;width:0;height:0;margin-left:5px;border-style:solid;border-width:12px 0 12px 20px;border-color:transparent transparent transparent #fff}
+.stage-status{position:absolute;left:12px;right:12px;bottom:10px;z-index:1;margin:0;font-size:13px;line-height:1.35;color:#fff;text-align:center;text-shadow:0 1px 3px rgba(0,0,0,.9);overflow-wrap:anywhere}
+.stage-veil{position:absolute;inset:0;z-index:36;background:#000;opacity:0;pointer-events:none;transition-property:opacity;transition-timing-function:ease}
+.stage-veil.on{opacity:1}
+.torrent-video-wrap.is-stage.has-notice{aspect-ratio:auto;min-height:56.25vw;display:block}
+.torrent-video-wrap.is-stage.has-notice .torrent-video{position:absolute;inset:0}
+.torrent-video-wrap.is-stage.has-notice :deep(.compatibility.is-overlay){position:relative;inset:auto;min-height:56.25vw;z-index:40}
+@media (prefers-reduced-motion:reduce){.stage-veil{transition:none}}
 </style>

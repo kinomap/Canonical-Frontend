@@ -9,6 +9,7 @@ import TorrentPlayer from '@/components/TorrentPlayer.vue'
 import TorrentWatchPanel from '@/components/TorrentWatchPanel.vue'
 import TorrentPosterStatus from '@/components/TorrentPosterStatus.vue'
 import { browserTrack, markBrowserSilent, releaseName, useTorrentWatch } from '@/composables/useTorrentWatch'
+import { isMobileBrowser } from '@/lib/browserCodecs'
 import { useAuthStore } from '@/stores/auth'
 import { NEW_RELEASE_YEAR } from '@/router/catalogSections'
 import { formatBudget, formatClock, formatDate, plural } from '@/utils/ruFormat'
@@ -27,6 +28,15 @@ let accessGeneration=0
 const playbackAccess=ref<boolean|null>(null),accessError=ref(false)
 const watchState=useTorrentWatch(detail,playbackAccess,{accessError,retryAccess:()=>retryAccess()})
 const player=ref<InstanceType<typeof TorrentPlayer>|null>(null)
+/**
+ * Phones / tablets (TZ «mobile player redesign» Block А): ONE 16:9 player at the very top (backdrop on the
+ * prestart frame), then title / facts / the watch panel, then the description — no 2:3 poster at the top, no
+ * second player further down. Desktop keeps its poster column and the player under the panel.
+ */
+const mobile=isMobileBrowser()
+const panel=ref<InstanceType<typeof TorrentWatchPanel>|null>(null)
+/** Phones: a tap on the top player while the release is not ready yet runs the panel's own action. */
+function mobilePrestart(){void panel.value?.primary()}
 function playInBrowser(){void player.value?.playInBrowser()}
 /** The browser played this release silently: its badge never lights again in this tab. */
 function browserSilent(){const s=watchState.browserPlan.source;markBrowserSilent(s?.source_id,s?browserTrack(s)?.codec:null)}
@@ -165,8 +175,11 @@ onBeforeUnmount(()=>{++generation;controller?.abort();clearTimeout(heroTimer)})
    <div v-if="detail.backdrop" class="title-backdrop" aria-hidden="true"><img :src="detail.backdrop" alt="" width="1280" height="720" fetchpriority="high" /></div>
    <div class="title-inner" data-testid="title-hero">
     <div class="title-topbar"><a class="back-link" :href="backHref" @click="goBack"><ArrowLeft :size="15" aria-hidden="true" />Назад</a></div>
-    <div class="torrent-detail">
-     <aside class="poster-col">
+    <div v-if="mobile" class="mobile-stage" data-testid="mobile-stage">
+     <TorrentPlayer ref="player" :access="playbackAccess" :access-error="accessError" :poster="detail.backdrop||detail.poster||undefined" :kind="detail.kind" :tmdb-id="detail.tmdb_id" :torrent-status="watchState.view?.status.status" :ready="watchState.action==='launch'" :choice="watchState.browserChoice" :audio-ordinal="watchState.browserPlan.audioOrdinal" :mobile-playback-path="watchState.mobilePlaybackPath" :source-title="releaseName(watchState.browserPlan.source)" :audio-risk="watchState.browserPlan.audioRisk" :voice-notice="watchState.browserPlan.voiceMatches || !watchState.browserPlan.wanted ? null : { wanted: watchState.browserPlan.wanted, playing: watchState.browserPlan.playing || '', browser: watchState.browserPlan.compatible }" :browser-note="watchState.browserPlan.note" :launch-busy="watchState.busy==='launch'" :launch-message="watchState.message" :launch-error="watchState.error" @retry="retryAccess" @desktop="watchState.launch()" @silent="browserSilent" @prestart="mobilePrestart" />
+    </div>
+    <div class="torrent-detail" :class="{ 'is-mobile': mobile }">
+     <aside v-if="!mobile" class="poster-col">
       <div class="detail-poster"><img v-if="detail.poster" :src="detail.poster" :alt="`Постер «${detail.title}»`" width="342" height="513" /><span v-else class="poster-empty" aria-hidden="true">{{initials(detail.title)}}</span></div>
       <TorrentPosterStatus :state="watchState" />
      </aside>
@@ -176,11 +189,12 @@ onBeforeUnmount(()=>{++generation;controller?.abort();clearTimeout(heroTimer)})
       <p v-if="titleTagline" class="title-tagline">{{titleTagline}}</p>
       <div v-if="detail.rating||statusBadge" class="title-badges"><span v-if="detail.rating" class="title-score">{{detail.rating.toFixed(1)}}<span class="source-label">TMDB</span></span><span v-if="statusBadge" class="title-status">{{statusBadge}}</span></div>
       <p v-if="lengthFact||detail.genres?.length" class="title-facts"><span v-if="lengthFact" class="title-length">{{lengthFact}}</span><span v-if="lengthFact&&detail.genres?.length" class="title-dot" aria-hidden="true">•</span><template v-for="(g,i) in detail.genres" :key="g.id"><span v-if="i" class="title-sep" aria-hidden="true">|</span><router-link class="title-genre" :to="{path:'/torrents',query:{kind:detail.kind,genre:String(g.id)}}">{{genreName(g.name)}}</router-link></template></p>
-      <TorrentWatchPanel :item="detail" :state="watchState" @browser="playInBrowser" />
+      <TorrentPosterStatus v-if="mobile" :state="watchState" />
+      <TorrentWatchPanel ref="panel" :item="detail" :state="watchState" @browser="playInBrowser" />
      </div>
     </div>
     <div class="title-details">
-     <TorrentPlayer ref="player" :access="playbackAccess" :access-error="accessError" :poster="detail.backdrop||detail.poster||undefined" :kind="detail.kind" :tmdb-id="detail.tmdb_id" :torrent-status="watchState.view?.status.status" :ready="watchState.action==='launch'" :choice="watchState.browserChoice" :audio-ordinal="watchState.browserPlan.audioOrdinal" :mobile-playback-path="watchState.mobilePlaybackPath" :source-title="releaseName(watchState.browserPlan.source)" :audio-risk="watchState.browserPlan.audioRisk" :voice-notice="watchState.browserPlan.voiceMatches || !watchState.browserPlan.wanted ? null : { wanted: watchState.browserPlan.wanted, playing: watchState.browserPlan.playing || '', browser: watchState.browserPlan.compatible }" :browser-note="watchState.browserPlan.note" :launch-busy="watchState.busy==='launch'" :launch-message="watchState.message" :launch-error="watchState.error" @retry="retryAccess" @desktop="watchState.launch()" @silent="browserSilent" />
+     <TorrentPlayer v-if="!mobile" ref="player" :access="playbackAccess" :access-error="accessError" :poster="detail.backdrop||detail.poster||undefined" :kind="detail.kind" :tmdb-id="detail.tmdb_id" :torrent-status="watchState.view?.status.status" :ready="watchState.action==='launch'" :choice="watchState.browserChoice" :audio-ordinal="watchState.browserPlan.audioOrdinal" :mobile-playback-path="watchState.mobilePlaybackPath" :source-title="releaseName(watchState.browserPlan.source)" :audio-risk="watchState.browserPlan.audioRisk" :voice-notice="watchState.browserPlan.voiceMatches || !watchState.browserPlan.wanted ? null : { wanted: watchState.browserPlan.wanted, playing: watchState.browserPlan.playing || '', browser: watchState.browserPlan.compatible }" :browser-note="watchState.browserPlan.note" :launch-busy="watchState.busy==='launch'" :launch-message="watchState.message" :launch-error="watchState.error" @retry="retryAccess" @desktop="watchState.launch()" @silent="browserSilent" />
      <section class="title-block" aria-labelledby="title-about-heading"><h2 id="title-about-heading">{{detail.kind==='tv'?'О сериале':'О фильме'}}</h2><p class="overview">{{detail.overview||'Описание на русском языке пока недоступно.'}}</p><ul v-if="titleChips.length" class="title-chips" data-testid="title-chips"><li v-for="c in titleChips" :key="c" class="title-chip">{{c}}</li></ul></section>
      <section v-if="directorCards.length" class="title-block" aria-labelledby="title-directors-heading"><h2 id="title-directors-heading">{{directorHeading}}</h2><ul class="title-people" data-testid="title-directors" @wheel="stripWheel"><li v-for="p in directorCards" :key="p.name" class="person"><img v-if="p.photo" :src="p.photo" alt="" width="88" height="88" loading="lazy" /><span v-else class="person-ph" aria-hidden="true">{{initials(p.name)}}</span><span class="person-text"><b>{{p.name}}</b><span>{{directorRole}}</span></span></li></ul></section>
      <section v-if="detail.cast?.length" class="title-block" aria-labelledby="title-cast-heading"><h2 id="title-cast-heading">В ролях</h2><ul class="title-people" data-testid="title-cast" @wheel="stripWheel"><li v-for="p in detail.cast" :key="`${p.name}-${p.character}`" class="person"><img v-if="p.photo" :src="p.photo" alt="" width="88" height="88" loading="lazy" /><span v-else class="person-ph" aria-hidden="true">{{initials(p.name)}}</span><span class="person-text"><b>{{p.name}}</b><span v-if="p.character">{{p.character}}</span></span></li></ul></section>
@@ -264,4 +278,7 @@ onBeforeUnmount(()=>{++generation;controller?.abort();clearTimeout(heroTimer)})
 @media(min-width:900px){.detail-info{min-height:510px}}@media(max-width:900px){.torrent-detail{grid-template-columns:180px minmax(0,1fr);gap:28px;padding:16px 24px 40px}.detail-info{padding:20px 0}.detail-info h1{font-size:clamp(1.6rem,5vw,2.4rem)}.title-details{padding:0 24px 48px}.title-topbar{padding:10px 24px 0}.torrent-title .tmdb-credit{padding:24px 24px 0}}
 @media(max-width:640px){.poster-col{position:static;padding-top:0}.torrent-detail{grid-template-columns:minmax(0,1fr);gap:20px;padding:12px 16px 32px}.detail-poster{width:100%;max-width:160px;margin:0 auto}.detail-info{padding:0}.title-details{padding:0 16px 40px}.title-topbar{padding:8px 16px 0}.person{padding-right:16px}.person img,.person-ph{width:72px;height:72px}.person-text b{font-size:17px}.person-text span{font-size:13px}.torrent-title .tmdb-credit{padding:24px 16px 0}}
 @media(prefers-reduced-motion:reduce){.title-people{scroll-behavior:auto}}
+/* Phones / tablets: the top 16:9 player edge to edge, then one column (no poster column). */
+.mobile-stage{position:relative;z-index:21;width:100%;max-width:1240px;margin:8px auto 0;box-sizing:border-box}
+.torrent-detail.is-mobile{grid-template-columns:minmax(0,1fr);gap:16px;padding-top:16px}
 </style>

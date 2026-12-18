@@ -367,7 +367,9 @@ onBeforeUnmount(() => {
 @media (max-width: 600px) {
   .comment-input-area { gap: 10px; margin-bottom: 24px; }
   .comment-item { gap: 10px; }
-  .comment-input { font-size: 16px; padding: 10px 0; }
+  /* a long placeholder ends in «…» on 320–375 px instead of being cut mid-word */
+  .comment-input { font-size: 16px; padding: 10px 0; text-overflow: ellipsis; }
+  .comments-section { min-width: 0; max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere; }
   .comment-header { flex-wrap: wrap; gap: 4px 10px; }
 }
 

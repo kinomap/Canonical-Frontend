@@ -5,6 +5,7 @@ import {createHistoryWriter} from '@/api/watchHistory'
 import AdPlaybackContainer from './AdPlaybackContainer.vue'
 import CinemaIntro from './CinemaIntro.vue'
 import { isMobileBrowser, missingPicture, soundWatcher } from '@/lib/browserCodecs'
+import { VEIL_SAFETY_MS, createStageVeil } from '@/lib/stageVeil'
 import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, pausedFilmReady, prefersReducedMotion, probeFilmBytes, type IntroGate } from '@/lib/cinemaIntro'
 import { StreamRecovery, isFinalRecoveryError, recoverableMediaError, resumeTarget, type RecoveryAttempt, type RecoveryReason, type RecoveryResult } from '@/lib/streamRecovery'
 import { computed, nextTick, ref, onMounted, onBeforeUnmount, watch } from 'vue'
@@ -32,6 +33,87 @@ const emit = defineEmits(['close', 'ended', 'media-error', 'codec-issue'])
 
 const videoRef = ref<HTMLVideoElement | null>(null)
 const adsRef=ref<InstanceType<typeof AdPlaybackContainer>|null>(null)
+/**
+ * Phones (TZ «mobile player redesign», Block Г): every joint of a viewing — Prestart → Intro → Pre-roll →
+ * Film → Mid-roll → Film → Post-roll — goes through a black veil (`.tv-veil` pattern): the outgoing stream
+ * fades into black, the stage switches under it, the veil lifts on the next stream's first frame. Desktop
+ * never creates one (its dissolves are unchanged).
+ */
+const phone = isMobileBrowser()
+const veil = phone ? createStageVeil() : null
+/** Phones: the poster stays over the stage while the veil fades in after the Play tap. */
+const stageHold = ref(false)
+let introOnScreen = false
+let stageSafety: ReturnType<typeof setTimeout> | undefined, veilGuard: ReturnType<typeof setTimeout> | undefined
+/**
+ * Phones: the Play tap covered the poster while no intro runs (admin intro off, or the fresh config turned the
+ * primed intro off): the veil stays black until the pre-roll (ad container) or the film's first frame lifts it.
+ */
+let stagePrimed = false
+/** Phones, episode switch: the previous picture is being covered; its source stays on the element meanwhile. */
+const heldSrc = ref<string | null>(null)
+let switching = 0
+/** Phones, Prestart → Intro: the poster fades into black, the intro (started in the tap) comes up under the veil. */
+function coverStage() {
+  if (!veil) return
+  introOnScreen = false
+  stageHold.value = true
+  void veil.cover().then(() => {
+    if (!stageHold.value) return
+    stageHold.value = false
+    liftForIntro()
+    // No intro under the veil but the film already plays (a fast stream): its frame lifts the veil now.
+    if (stagePrimed && !introShown.value) liftForFilm()
+  })
+}
+function liftForIntro() {
+  if (!veil || stageHold.value || !veil.shown.value || !introShown.value || !introPlaying.value) return
+  clearTimeout(stageSafety)
+  if (!introOnScreen) { stageSafety = setTimeout(() => { introOnScreen = true; liftForIntro() }, VEIL_SAFETY_MS); return }
+  veil.lift()
+}
+/**
+ * Phones: the film itself comes up under the veil (no intro on screen, no ad running): the veil lifts on its
+ * first frame. Never while the poster is still held, an episode switch is covering, or an ad owns the stage.
+ */
+function liftForFilm() {
+  if (!veil || !veil.shown.value || stageHold.value || switching || introShown.value || adsRef.value?.busy) return
+  const v = videoRef.value
+  // Only a film that is really being played lifts it (a source still on its way keeps the stage black).
+  if (!v || v.paused || !props.src || props.requested !== true) return
+  stagePrimed = false
+  veil.liftOn(v)
+}
+/** The film / ad / intro was on screen (the previous episode): a switch must go through black. */
+function pictureOnScreen() {
+  const v = videoRef.value
+  if (introShown.value) return true
+  return !!v && !!v.getAttribute('src') && (v.currentTime > 0 || !v.paused)
+}
+/**
+ * Phones, episode switch (SeriesDetailsView keeps `requested` and swaps `src`): the previous picture keeps its
+ * source and fades into black with its sound; only under the opaque veil the new source goes on and its intro
+ * (or pre-roll, or film) starts — the veil lifts on that next first frame.
+ */
+function switchVeiled(src: string) {
+  // An ad break owns the veiled flow already (runVeiled): nothing to hold then.
+  if (!veil || adsRef.value?.busy) return startIntroFor(src)
+  const v = videoRef.value
+  const id = ++switching
+  heldSrc.value = v?.getAttribute('src') || null
+  stageHold.value = false; clearTimeout(stageSafety)
+  void veil.cover(v).then(() => {
+    if (id !== switching) return
+    switching = 0
+    heldSrc.value = null
+    if (props.src !== src || props.requested !== true) return
+    videoRef.value?.pause()
+    stagePrimed = true
+    startIntroFor(src)
+  })
+}
+/** A black veil never stays up for long, whatever went wrong. */
+if (veil) watch(() => veil.shown.value, (on) => { clearTimeout(veilGuard); if (on) veilGuard = setTimeout(() => veil.lift(), 10000) })
 /**
  * Prestart intro for Telegram streams in the browser (admin target «browser_telegram»).
  * Strict order: Intro → Pre-roll → film. While the intro plays the film and the pre-roll wait;
@@ -138,31 +220,64 @@ function decideIntro(src: string, decision: number) {
   if (!introEnabledFor(introConfig.value, 'browser_telegram')) {
     introPlaying.value = false
     // No ads for this video: the film starts itself; otherwise the released ad container starts it.
-    if (!props.targetId) resilientPlay(videoRef.value)
+    // Phones: the veil of the tap / episode switch lifts on the film's first frame (an ad lifts it itself).
+    if (!props.targetId) { resilientPlay(videoRef.value); liftForFilm() }
     return
   }
+  stagePrimed = false
   beginIntro()
   void probeFilm(src, decision)
 }
 /**
  * Called by the details view synchronously inside the Play click, BEFORE the resume / stream requests: the intro
  * (and its sound) then starts within the user gesture, not seconds later when the gesture has expired.
+ * Phones without an intro (admin «browser_telegram» off): the poster still fades into black inside the tap,
+ * so Prestart → Pre-roll / Film is a veiled joint too, never a cut.
  */
 function primeIntro() {
-  if (props.requested === true || introShown.value || !introEnabledFor(introConfig.value, 'browser_telegram')) return
+  if (props.requested === true || introShown.value) return
+  if (!introEnabledFor(introConfig.value, 'browser_telegram')) {
+    if (veil && !stagePrimed) { stagePrimed = true; coverStage() }
+    return
+  }
   primed = true
+  stagePrimed = false
   introPlaying.value = true
   beginIntro()
+  coverStage()
   // The fresh admin answer overrules the stored copy this early start was based on.
-  void loadIntroConfig().then(() => { if (primed && !introEnabledFor(introConfig.value, "browser_telegram")) cancelPrimedIntro() }, () => {})
+  void loadIntroConfig().then(() => { if (primed && !introEnabledFor(introConfig.value, "browser_telegram")) introTurnedOff() }, () => {})
   clearTimeout(primeTimer)
   primeTimer = setTimeout(cancelPrimedIntro, PRIME_LIMIT_MS)
 }
-/** The stream could not be started: the primed intro goes away (its sound stops with it). */
+/** The stream could not be started: the primed intro goes away (its sound stops with it), the veil lifts. */
 function cancelPrimedIntro() {
+  if (stagePrimed && !primed) {
+    stagePrimed = false
+    stageHold.value = false; clearTimeout(stageSafety)
+    veil?.lift()
+    return
+  }
   if (!primed) return
   primed = false; clearTimeout(primeTimer)
   stopIntro()
+}
+/**
+ * The fresh admin answer turned the primed intro off before the stream arrived. Desktop: the intro simply goes.
+ * Phones: the poster already went under the veil — the intro goes under it and the stage stays black until the
+ * pre-roll or the film's first frame (or a failed start: cancelPrimedIntro) lifts it.
+ */
+function introTurnedOff() {
+  if (!primed) return
+  if (!veil) return cancelPrimedIntro()
+  primed = false; clearTimeout(primeTimer)
+  clearIntroTimers(); resetProbe(); waitingFilm.value = false
+  ++introDecision
+  introPlaying.value = false
+  introShown.value = false
+  awaitingAd.value = false
+  stagePrimed = true
+  if (!stageHold.value) liftForFilm()
 }
 function introSafety() {
   if (!introPlaying.value) return
@@ -205,7 +320,8 @@ function finishIntro(force: boolean | Event = false) {
   clearTimeout(introMin); clearInterval(introPoll); introMin = undefined; introPoll = undefined
   waitingFilm.value = false
   // A warmed-up pre-roll takes over: the intro stays on until the ad picture moves, then dissolves over it.
-  awaitingAd.value = !!props.targetId && adsRef.value?.preroll === 'ready'
+  // Phones: no dissolve over the ad — the veil covers the joint instead (see watch(introLeaving)).
+  awaitingAd.value = !veil && !!props.targetId && adsRef.value?.preroll === 'ready'
   if (awaitingAd.value) adReveal = setTimeout(() => { awaitingAd.value = false }, AD_REVEAL_GRACE_MS)
   introPlaying.value = false
   // No ads for this video: the film starts itself; otherwise the ad container starts the pre-roll, then the film.
@@ -257,12 +373,26 @@ function onFilmError() {
   emit('media-error', code)
   if (introPlaying.value && introShown.value) finishIntro(true)
 }
-function introStarted(result: string) { if (result === 'blocked') finishIntro() }
+function introStarted(result: string) {
+  introOnScreen = true
+  liftForIntro()
+  if (result === 'blocked') finishIntro()
+}
 /** The clip reached its final picture: hand over only to something ready (the intro rests on its last frame meanwhile). */
 function introClipDone() { clipEnded = true; if (introRemaining(introStartedAt) <= 0) introHandoff() }
 watch(introLeaving, (leaving) => {
   if (!leaving || !introShown.value) return
   clearTimeout(adReveal); clearTimeout(introFade)
+  if (veil) {
+    // Phones, Intro → Pre-roll / Film: the intro fades into black and goes under it; the ad container lifts
+    // the veil on the ad's first frame, otherwise the film's first frame does.
+    void veil.cover().then(() => {
+      if (!introLeaving.value || !introShown.value) return
+      introShown.value = false; awaitingAd.value = false
+      if (!adsRef.value?.busy) veil.liftOn(videoRef.value)
+    })
+    return
+  }
   introFade = setTimeout(() => { introShown.value = false; awaitingAd.value = false }, DISSOLVE_MS)
 })
 /**
@@ -272,16 +402,20 @@ watch(introLeaving, (leaving) => {
  */
 function stopIntro() {
   clearIntroTimers(); resetProbe(); waitingFilm.value = false; primed = false; clearTimeout(primeTimer)
+  stageHold.value = false; clearTimeout(stageSafety); stagePrimed = false; switching = 0; heldSrc.value = null; veil?.lift()
   ++introDecision
   introPlaying.value = false
   introShown.value = false
   awaitingAd.value = false
 }
-watch([() => props.src, () => props.requested], ([src, requested]) => {
+watch([() => props.src, () => props.requested], ([src, requested], old) => {
   if (!src || requested !== true) { stopIntro(); videoRef.value?.pause(); return }
+  // Phones: another episode while one is on screen goes through black (the old source is held meanwhile).
+  const [oldSrc, oldRequested] = (old || []) as [string | undefined, boolean | undefined]
+  if (veil && oldSrc && oldSrc !== src && oldRequested === true && !primed && !stagePrimed && pictureOnScreen()) return switchVeiled(src)
   startIntroFor(src)
 }, { immediate: true })
-onBeforeUnmount(() => { clearIntroTimers(); resetProbe(); clearTimeout(primeTimer) })
+onBeforeUnmount(() => { clearIntroTimers(); resetProbe(); clearTimeout(primeTimer); clearTimeout(stageSafety); clearTimeout(veilGuard); switching = 0; veil?.dispose() })
 /**
  * Stream recovery (0.4.9): a film that already played is never closed by a broken stream. An engine
  * error, a premature «ended» (the browser's view of a cut connection), a frozen position while
@@ -291,7 +425,7 @@ onBeforeUnmount(() => { clearIntroTimers(); resetProbe(); clearTimeout(primeTime
  * The fresh URL replaces `src` on the element only: intro and pre-roll never run again.
  */
 const recoverySrc = ref<string | null>(null)
-const filmSrc = computed(() => (props.src ? recoverySrc.value || props.src : '') || undefined)
+const filmSrc = computed(() => heldSrc.value || (props.src ? recoverySrc.value || props.src : '') || undefined)
 const reconnecting = ref(false)
 /** The film really played (moving frames, no ad on): from now on a broken stream is reopened. */
 let filmPlayed = false
@@ -518,6 +652,8 @@ function handlePlaying() {
   if(adsRef.value?.busy){videoRef.value?.pause();return}
   isBuffering.value = false
   isPlaying.value = true
+  // Phones: the film came up under the veil of the tap / episode switch (no intro, no ad): it lifts now.
+  if (stagePrimed) liftForFilm()
   if (!introPlaying.value) filmPlayed = true
   recovery.setExpectPlaying(true)
   if (settleAttempt && resumeAt === null) finishAttempt(true)
@@ -551,6 +687,8 @@ async function handleEnded() {
   }
   historyEnded=true;void saveHistory(true)
   await adsRef.value?.end()
+  // Phones: a post-roll ended under the black veil — it lifts over the film's last frame.
+  veil?.lift()
   isPlaying.value = false
   // Playback finished on its own: the owner can release the playback session.
   emit('ended')
@@ -728,11 +866,13 @@ onBeforeUnmount(() => {
         @seeked="handleSeeked"
       ></video>
       
-      <AdPlaybackContainer ref="adsRef" :main="videoRef" :target-id="targetId" :target-type="targetType" :source="src" :requested="requested && Boolean(src) && !introPlaying" :covered="(introPlaying || introShown) && !introLeaving" surface="telegram_browser" @settled="awaitingAd = false; guardFilmStart()" />
-      <div v-if="introShown" class="vp-intro" :class="{ 'is-leaving': introLeaving }" :style="{ transitionDuration: DISSOLVE_MS + 'ms' }" data-testid="telegram-intro" @click.stop>
+      <AdPlaybackContainer ref="adsRef" :main="videoRef" :target-id="targetId" :target-type="targetType" :source="src" :requested="requested && Boolean(src) && !introPlaying" :covered="(introPlaying || introShown) && !introLeaving" surface="telegram_browser" :veil="veil" @settled="awaitingAd = false; guardFilmStart()" />
+      <div v-if="introShown" class="vp-intro" :class="{ 'is-leaving': introLeaving && !veil }" :style="{ transitionDuration: DISSOLVE_MS + 'ms' }" data-testid="telegram-intro" @click.stop>
         <CinemaIntro :key="introKey" :active="introPlaying" :fade-ms="DISSOLVE_MS" target="browser_telegram" @started="introStarted" @finished="introClipDone" />
         <div v-if="waitingFilm" class="vp-intro-wait" role="status" data-testid="intro-film-wait"><span class="spinner"></span>{{ tr('Загружаем фильм…', 'Loading the film…') }}</div>
       </div>
+      <img v-if="stageHold && poster" :src="poster" alt="" class="vp-stage-hold" data-testid="stage-hold" />
+      <div v-if="veil" :ref="veil.bind" class="vp-veil" :class="{ on: veil.shown.value }" :style="{ transitionDuration: veil.ms + 'ms' }" aria-hidden="true" data-testid="stage-veil" />
       <slot name="overlay" />
       <!-- Buffering overlay -->
       <div class="buf-overlay" :class="{ show: isBuffering || reconnecting }">
@@ -1021,4 +1161,10 @@ input[type="range"].vol-slider::-webkit-slider-thumb {
 }
 </style>
 
-<style scoped>.vp-sound-chip{position:absolute;top:12px;right:12px;z-index:31;display:inline-flex;align-items:center;gap:6px;border:1px solid #ffffff59;border-radius:999px;background:#111c;color:#fff;padding:7px 12px;font-family:inherit;font-weight:600;font-size:13px;line-height:1.2;cursor:pointer;max-width:calc(100% - 24px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.vp-sound-chip:before{content:'🔇';font-size:14px}.reconnect-notice{position:absolute;left:50%;bottom:96px;transform:translateX(-50%);z-index:31;background:#181818e6;color:#fff;padding:8px 14px;font-size:13px;border:1px solid #313131;border-radius:8px;pointer-events:none;white-space:nowrap;max-width:calc(100% - 24px);overflow:hidden;text-overflow:ellipsis}.history-save-notice{position:absolute;top:8px;left:8px;right:8px;z-index:30;background:#181818e6;color:#fff;padding:8px 12px;font-size:12px;border:1px solid #313131;border-radius:8px;pointer-events:none}</style>
+<style scoped>
+/* Phones: the poster held over the stage during the first fade, and the black transition veil (above the intro and ads). */
+.vp-stage-hold{position:absolute;inset:0;z-index:44;width:100%;height:100%;object-fit:cover;pointer-events:none}
+.vp-veil{position:absolute;inset:0;z-index:45;background:#000;opacity:0;pointer-events:none;transition-property:opacity;transition-timing-function:ease}
+.vp-veil.on{opacity:1}
+@media (prefers-reduced-motion:reduce){.vp-veil{transition:none}}
+.vp-sound-chip{position:absolute;top:12px;right:12px;z-index:31;display:inline-flex;align-items:center;gap:6px;border:1px solid #ffffff59;border-radius:999px;background:#111c;color:#fff;padding:7px 12px;font-family:inherit;font-weight:600;font-size:13px;line-height:1.2;cursor:pointer;max-width:calc(100% - 24px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.vp-sound-chip:before{content:'🔇';font-size:14px}.reconnect-notice{position:absolute;left:50%;bottom:96px;transform:translateX(-50%);z-index:31;background:#181818e6;color:#fff;padding:8px 14px;font-size:13px;border:1px solid #313131;border-radius:8px;pointer-events:none;white-space:nowrap;max-width:calc(100% - 24px);overflow:hidden;text-overflow:ellipsis}.history-save-notice{position:absolute;top:8px;left:8px;right:8px;z-index:30;background:#181818e6;color:#fff;padding:8px 12px;font-size:12px;border:1px solid #313131;border-radius:8px;pointer-events:none}</style>
