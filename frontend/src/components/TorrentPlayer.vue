@@ -1262,6 +1262,11 @@ function onTime() {
   if (v && hlsLanding) checkHlsLanding(v)
   onProgress()
   if (v) markFilmPlaying(v)
+  // Phones: a seek / rebuffer that ended without «seeked» / «playing» (WebKit) is over when the element says so.
+  if (mobile && v && !v.seeking && !v.paused && v.readyState >= 3) {
+    seekIndicator.clear()
+    if (recovery.seeking && filmPlayed && resumeAt === null && !recovery.busy) recovery.noteSeeked(v.currentTime)
+  }
   if (v && filmPlayed && resumeAt === null && !recovery.busy && !adsRef.value?.busy) recovery.noteProgress(v.currentTime)
   if (v && settleAttempt && resumeAt === null && !v.paused && v.readyState >= 3) finishAttempt(true)
   adsRef.value?.tick()
@@ -1456,6 +1461,8 @@ defineExpose({ startPlayback, playInBrowser })
         <p class="voice-banner-text">{{ hlsNotice }}</p>
       </div>
     </template>
+    <!-- Phones: the ad's PRO offer (AdPlaybackContainer teleports it here, under the stage, never over the ad). -->
+    <div v-if="mobile" class="ad-pro-slot" data-ad-pro-slot></div>
   </section>
 </template>
 <style scoped>

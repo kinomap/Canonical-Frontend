@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onBeforeUnmount, nextTick } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { adRequest } from '@/api/client'
 import { pendingCues, resolvedCues, type Cue } from '@/utils/adTimeline'
 import { isMobileBrowser } from '@/lib/browserCodecs'
@@ -262,6 +262,11 @@ function halt(){generation++;preStarted=false;settledSent=false;clearTimer();con
  * Desktop keeps the element mounted only with an ad (unchanged DOM) and never calls this.
  */
 const mobile=isMobileBrowser()
+/** Phones: the page's slot right under the 16:9 stage; the PRO offer is shown there, never over the ad picture. */
+const proSlot=ref<HTMLElement|null>(null)
+function findProSlot(){if(mobile&&!proSlot.value&&typeof document!=='undefined')proSlot.value=document.querySelector<HTMLElement>('[data-ad-pro-slot]')}
+onMounted(findProSlot)
+watch(active,on=>{if(on)findProSlot()})
 function unlock(){const el=media.value;if(!el)return;try{el.load()}catch{/* jsdom */}
  /* WebKit: a MediaElementAudioSource created right before play() (start()) stalled the first pre-roll for the whole
     watchdog (~20 s, then «error»). Route the still source-less element in the tap itself, at gain 0; start() reuses it. */
@@ -280,8 +285,9 @@ defineExpose({busy,active,playing,blocked,adMuted,preroll,tick,end,unlock,restar
   <div v-if="active" class="ad-actions">
    <a v-if="ad?.cta_url && ad?.cta_text" :href="ad.cta_url" target="_blank" rel="noopener noreferrer" @click="event('click')">{{ad.cta_text}}</a>
    <button v-if="ad?.skip_after!=null" :disabled="!canSkip" @click="complete('skip')">{{canSkip?'Пропустить':`Пропустить через ${Math.ceil((ad?.skip_after||0)-elapsed)} сек`}}</button>
-   <a href="/profile?tab=subscription" target="_blank" rel="noopener noreferrer">Отключить рекламу с PRO</a>
+   <a v-if="!(mobile&&proSlot)" href="/profile?tab=subscription" target="_blank" rel="noopener noreferrer">Отключить рекламу с PRO</a>
   </div>
+  <Teleport v-if="mobile&&proSlot" :to="proSlot"><a v-if="active" class="ad-pro-below" data-testid="ad-pro-below" href="/profile?tab=subscription" target="_blank" rel="noopener noreferrer">Отключить рекламу с PRO</a></Teleport>
  </div>
 </template>
 <style scoped>
@@ -290,6 +296,8 @@ defineExpose({busy,active,playing,blocked,adMuted,preroll,tick,end,unlock,restar
 .ad-playback-container video.preload{visibility:visible;opacity:.001;pointer-events:none}
 .ad-sound{position:absolute;top:20px;right:20px;border:1px solid var(--ui-control);border-radius:var(--ui-radius);background:var(--ui-raised);color:white;padding:8px 12px;font:14px var(--ui-font);cursor:pointer}
 .ad-label{position:absolute;top:20px;left:20px;border-radius:var(--ui-radius);padding:8px 12px;background:#111c;color:white;font:14px var(--ui-font)}.ad-actions{position:absolute;bottom:24px;right:20px;left:20px;display:flex;justify-content:flex-end;gap:12px;flex-wrap:wrap}.ad-actions a,.ad-actions button,.ad-play{border:1px solid var(--ui-control);border-radius:var(--ui-radius);background:var(--ui-raised);color:white;padding:10px 14px;text-decoration:none;font:14px var(--ui-font);cursor:pointer}.ad-actions button:disabled{opacity:.6;cursor:default}.ad-loading,.ad-play{position:absolute;top:45%;left:50%;transform:translate(-50%,-50%);color:var(--ui-text)}
+/* Phones: the PRO offer under the stage (owner, release mobile-unified-player-20261218: it covered the ad), smaller. */
+.ad-pro-below{display:block;width:max-content;max-width:calc(100% - 24px);margin:6px 12px 0 auto;padding:2px 0;font:11px/1.4 var(--ui-font);color:#ffffffb3;text-decoration:underline;text-underline-offset:2px;box-sizing:border-box}
 /* Phones: the layer fades in / out (opacity) instead of jumping between hidden and visible. */
 .ad-playback-container.is-mobile{opacity:0;transition:opacity .5s ease,visibility 0s linear .5s}.ad-playback-container.is-mobile.visible{opacity:1;transition:opacity .5s ease,visibility 0s}
 @media (prefers-reduced-motion:reduce){.ad-playback-container.is-mobile,.ad-playback-container.is-mobile.visible{transition:none}}

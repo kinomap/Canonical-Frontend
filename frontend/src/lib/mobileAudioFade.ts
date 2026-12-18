@@ -61,8 +61,8 @@ export interface GainRoute {
 let ctx: ContextLike | null = null
 const routes = new WeakMap<HTMLMediaElement, GainRoute>()
 
-function contextClass(): (new () => ContextLike) | null {
-  const scope = globalThis as unknown as { AudioContext?: new () => ContextLike; webkitAudioContext?: new () => ContextLike }
+function contextClass(): (new (options?: { latencyHint?: string }) => ContextLike) | null {
+  const scope = globalThis as unknown as { AudioContext?: new (options?: { latencyHint?: string }) => ContextLike; webkitAudioContext?: new (options?: { latencyHint?: string }) => ContextLike }
   return scope.AudioContext ?? scope.webkitAudioContext ?? null
 }
 
@@ -74,7 +74,9 @@ export function unlockStageAudio(): boolean {
   const Context = contextClass()
   if (!Context) return false
   try {
-    ctx ??= new Context()
+    // 'playback': the larger render buffer of a media page (owner: the intro sound crackled / tore at the start on the
+    // phone; the default 'interactive' latency underruns while the page is busy starting the stream and the ad).
+    if (!ctx) { try { ctx = new Context({ latencyHint: 'playback' }) } catch { ctx = new Context() } }
     if (ctx.state !== 'running') void ctx.resume?.()?.catch?.(() => {})
     const buffer = ctx.createBuffer?.(1, 1, 22050)
     const source = ctx.createBufferSource?.()

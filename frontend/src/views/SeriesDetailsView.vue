@@ -353,6 +353,8 @@ onMounted(() => {
           </div>
         </div>
 
+        <!-- Phones: the ad's PRO offer (AdPlaybackContainer teleports it here, under the stage, never over the ad). -->
+        <div v-if="mobileStage" class="ad-pro-slot" data-ad-pro-slot></div>
         <VideoPlayer v-if="!mobileStage" ref="videoPlayer" :traffic-id="trafficId" :target-id="isAuthenticated?selectedEpisode?.id:undefined" target-type="episode"
           v-show="shouldPlay || introStarting" :requested="shouldPlay"
           :src="shouldPlay ? (streamUrl || '') : ''"
