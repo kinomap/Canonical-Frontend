@@ -16,6 +16,7 @@
  * share (first bytes, fatal reason, timing markers). Desktop and Smart TV never use this module.
  */
 import { browserDecodes, containerRisk, unsupportedCodecs } from '@/lib/browserCodecs'
+import { introClock } from '@/lib/cinemaIntro'
 import { parseMediaPlaylist } from '@/lib/hlsPrewarm'
 import type { MobilePlatform } from '@/lib/mobilePlaybackPath'
 import { stageLog } from '@/lib/mobileStageLog'
@@ -242,6 +243,70 @@ export function introExitDecision(s: IntroExitInput): IntroExit {
   if (s.preroll === 'ready') return 'to-ad'
   if (s.preroll === 'pending') return s.elapsedMs >= MOBILE_MIN_INTRO_MS + INTRO_GATE_GRACE_MS && s.framesReady ? 'to-film' : 'wait'
   return s.framesReady ? 'to-film' : 'wait'
+}
+
+export type PhoneIntroInput = {
+  bytesReady: boolean
+  framesReady: boolean
+  preroll: 'ready' | 'none' | 'pending'
+  clipEnded: boolean
+  fatal: boolean
+  /**
+   * Intro → Film needs a decoded frame (torrent: the film warms up muted under the intro). false (Telegram: the
+   * film is held paused under the intro and never decodes there): the first bytes are enough.
+   */
+  needFrames: boolean
+}
+/**
+ * The ONE intro-exit decision point of both phone players (TorrentPlayer and the phone VideoPlayer): it latches
+ * «cold at the 5 s mark → the whole clip» on the first evaluation past MOBILE_MIN_INTRO_MS (cinema.py
+ * `_intro_gate_open`) and then defers to `introExitDecision`. Uses the shared intro clock (tests seam).
+ */
+export function createPhoneIntroGate(startedAt: number = introClock.now(), now: () => number = () => introClock.now()) {
+  let fullClip: boolean | null = null
+  let last: IntroExit | null = null
+  return {
+    startedAt,
+    get fullClip() { return fullClip === true },
+    decide(s: PhoneIntroInput): IntroExit {
+      const elapsedMs = Math.max(0, now() - startedAt)
+      const ready = s.bytesReady || s.framesReady
+      if (!s.fatal && elapsedMs >= MOBILE_MIN_INTRO_MS && fullClip === null) fullClip = !ready
+      const decision = introExitDecision({
+        elapsedMs,
+        bytesReady: s.bytesReady,
+        framesReady: s.needFrames ? s.framesReady : ready,
+        preroll: s.preroll,
+        clipEnded: s.clipEnded,
+        fullClip: fullClip === true,
+        fatal: s.fatal,
+      })
+      if (decision !== last) { last = decision; stageLog('intro:decision', { decision, ms: elapsedMs, bytes: s.bytesReady, frames: s.framesReady, preroll: s.preroll, fullClip: fullClip === true }) }
+      return decision
+    },
+  }
+}
+export type PhoneIntroGate = ReturnType<typeof createPhoneIntroGate>
+
+// ── Блок Г п.2.4: the Telegram film / episode known unplayable before the intro ──────────────────────────────────
+
+/** MIME types of Telegram sources → the container they carry (no phone plays these progressively). */
+const MIME_CONTAINER: Readonly<Record<string, string>> = {
+  'video/x-msvideo': 'avi', 'video/avi': 'avi', 'video/x-ms-wmv': 'wmv', 'video/x-flv': 'flv', 'video/mp2t': 'ts',
+  'video/mpeg': 'mpg', 'video/x-matroska': 'mkv', 'video/quicktime': 'mov', 'video/mp4': 'mp4', 'video/webm': 'webm',
+}
+/**
+ * Telegram (MovieDetailsView / SeriesDetailsView, phones): the catalogue already says the film cannot play here —
+ * `status: 'unavailable'` (no live source) or a source MIME no phone browser opens (image/*, AVI / WMV / TS…, MKV on
+ * WebKit) — so the notice shows on ▶ at once: no intro, no playback session, no `/ads/prepare`.
+ */
+export function telegramPhoneVerdict(input: { status?: string | null; mime?: string | null }): ReleaseVerdict {
+  if (String(input.status ?? '').toLowerCase() === 'unavailable') return fatal('unavailable', 'фильм недоступен')
+  const mime = String(input.mime ?? '').split(';')[0].trim().toLowerCase()
+  if (!mime) return OK
+  if (!mime.startsWith('video/')) return fatal('container', `формат файла ${mime}`)
+  const ext = MIME_CONTAINER[mime]
+  return ext ? phoneReleaseVerdict({ name: `source.${ext}`, hlsPath: false }) : OK
 }
 
 // ── Per-start state shared by TorrentPlayer and the phone VideoPlayer ──────────────────────────────────────────────

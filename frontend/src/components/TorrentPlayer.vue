@@ -50,7 +50,7 @@ import { VEIL_SAFETY_MS, createStageVeil, type StageVeil } from '@/lib/stageVeil
 import { StreamRecovery, isFinalRecoveryError, recoverableMediaError, resumeTarget, type RecoveryAttempt, type RecoveryResult } from '@/lib/streamRecovery'
 import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, fadeInFilm, firstFrameWatcher, holdWarm, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, prefersReducedMotion, type IntroGate } from '@/lib/cinemaIntro'
 // TZ «unified mobile player» (phones only): the shared stage orchestrator, the gain manager and the stage log.
-import { createSeekIndicator, createStageFlow, hlsFailureFatal, phoneReleaseVerdict, probeHlsStart, stageLog, withVideoCodecs, type ReleaseMedia } from '@/lib/mobileStageFlow'
+import { createPhoneIntroGate, createSeekIndicator, createStageFlow, hlsFailureFatal, phoneReleaseVerdict, probeHlsStart, stageLog, withVideoCodecs, type PhoneIntroGate, type ReleaseMedia } from '@/lib/mobileStageFlow'
 import { INTRO_FADE_OUT_MS, unlockStageAudio } from '@/lib/mobileAudioFade'
 const props = withDefaults(defineProps<{
   access: boolean | null
@@ -271,7 +271,7 @@ const prestart = computed(() => !streamUrl.value && !launching.value && !startin
  */
 type MobileStage = 'prestart' | 'intro' | 'preroll' | 'film' | 'break' | 'notice'
 const stage = computed<MobileStage>(() => {
-  if (issue.value) return 'notice'
+  if (issue.value || pickedFatal.value) return 'notice'
   if (adsRef.value?.active) return launching.value ? 'preroll' : 'break'
   if (starting.value || stageHold.value || (launching.value && !introGone.value) || overlayHold.value) return 'intro'
   if (launching.value) return 'preroll'
@@ -343,6 +343,30 @@ const phoneVerdict = computed(() => (mobile && !isSmartTvClient() && (props.sour
   : null))
 /** Phones: per-start state shared with the Telegram player (first bytes, fatal reason, joint markers). */
 const flow = createStageFlow('torrent')
+/**
+ * Phones (Блок Б п.1): the intro-exit decision of the shared module (>= 5 s AND first bytes; cold at the mark → the whole
+ * clip, then the first bytes / an error / the time limit). Desktop keeps createIntroGate.
+ */
+let phoneGate: PhoneIntroGate | null = null
+/**
+ * Phones (Блок Б п.3): `/ads/prepare` (an `ad_deliveries` row) only once the stream answered (first HLS bytes, the film's
+ * metadata or frames) — a release refused under the intro (415 / 404 / 422) never leaves an idle delivery behind.
+ */
+const adPrepareAllowed = ref(!mobile)
+function allowAdPrepare(source: string) {
+  if (!mobile || adPrepareAllowed.value || !launching.value) return
+  adPrepareAllowed.value = true
+  flow.allowPrepare()
+  stageLog('ad:prepare-allowed', { surface: 'torrent', source })
+}
+/**
+ * Phones (Блок Г п.1): the picked release can never show its picture on this phone — the honest notice is in the stage
+ * already on the selection screen, before ▶ (no intro, no ticket, no ad). ✕ on it hides it for this pick.
+ */
+const pickDismissed = ref('')
+const pickKey = computed(() => `${JSON.stringify(props.choice ?? {})}|${props.sourceTitle ?? ''}|${props.sourceMedia?.file_name ?? ''}`)
+const pickedFatal = computed(() => mobile && !issue.value && prestart.value && !!phoneVerdict.value?.fatal && pickDismissed.value !== pickKey.value)
+const shownIssue = computed(() => issue.value ?? (pickedFatal.value ? { kind: (phoneVerdict.value?.reason === 'unavailable' ? 'unavailable' : 'format') as CompatibilityIssue, stopped: true } : null))
 /** Phones: «Загрузка фрагмента…» over the film after ~600 ms of waiting / seeking (Блок В п.3). */
 const seekLoading = ref(false)
 const seekIndicator = createSeekIndicator((on) => { seekLoading.value = on })
@@ -401,7 +425,8 @@ const starting = ref(false)
 function resetAds() {
   adsSettled.value = false
   adsRequested.value = false
-  adKey.value++
+  // Phones: the pre-mounted container (and its unlocked ad <video>) is restarted, never re-created.
+  if (!mobile) adKey.value++
 }
 function unlockMedia() {
   try { video.value?.load() } catch { /* jsdom */ }
@@ -533,7 +558,7 @@ function startHlsProbe(url: string, id: number) {
   hlsProbeAbort = controller
   void probeHlsStart(url, controller.signal).then((result) => {
     if (id !== launchId || controller.signal.aborted) return
-    if (result.state === 'ready') { flow.firstBytes('hls'); handoff(); return }
+    if (result.state === 'ready') { flow.firstBytes('hls'); allowAdPrepare('hls-probe'); handoff(); return }
     if (result.state !== 'failed' || !result.status) return
     if (!hlsFailureFatal(result.status, mobilePlatform.value !== 'ios' || iosProgressiveOk())) return
     // A fatal answer while the intro plays aborts it at once (MIN_INTRO_MS does not apply).
@@ -638,7 +663,11 @@ async function startPlayback(force = false) {
   // desktop keeps its order (fresh plan once launching, below).
   // The pre-mounted film shell and the stage AudioContext are unlocked synchronously in the tap; the ad element
   // (mounted by this tap) once more on the same task's microtask.
-  if (mobile) { resetAds(); starting.value = true; unlockStageAudio(); unlockMedia(); void nextTick(unlockMedia); flow.begin(); coverStage(id) }
+  // The ad container is pre-mounted (manual) on phones: its new plan starts once the props of this start rendered.
+  if (mobile) {
+    resetAds(); adPrepareAllowed.value = false; starting.value = true; unlockStageAudio(); unlockMedia(); flow.begin(); coverStage(id)
+    void nextTick(() => { if (id === launchId) adsRef.value?.restart?.() })
+  }
   // A known «on» starts the intro at once (the Play click keeps its user gesture); only a cached «off» waits
   // for the fresh admin answer, so a stale tab still sees a newly enabled intro and never reads it half loaded.
   const configured = loadIntroConfig().catch(() => {})
@@ -659,6 +688,7 @@ async function startPlayback(force = false) {
   clearTimeout(refusedHold); refusedHold = undefined
   clearTimeout(filmLimit)
   introGate = createIntroGate(introStart)
+  phoneGate = mobile ? createPhoneIntroGate(introStart) : null
   clipEnded = prefersReducedMotion() // A still picture has no clip to wait for.
   filmWarm = false
   introGone.value = false
@@ -747,7 +777,7 @@ function stopPlayback() {
   revealing = false
   clearTimeout(stageSafety)
   // Phones: nothing of this start survives the stop (warm-ups, watchers) — the next tap runs the whole chain again.
-  if (mobile) { releaseHold(); stopHlsPrewarm(); picture.reset(); clipEnded = false; introGate = null; hlsProbeAbort?.abort(); hlsProbeAbort = null; seekIndicator.clear(); flow.end('stop') }
+  if (mobile) { releaseHold(); stopHlsPrewarm(); picture.reset(); clipEnded = false; introGate = null; phoneGate = null; hlsProbeAbort?.abort(); hlsProbeAbort = null; seekIndicator.clear(); flow.end('stop'); adPrepareAllowed.value = false; adsRef.value?.halt?.() }
   veil?.lift()
 }
 
@@ -991,6 +1021,7 @@ function autoplayRefused(v: HTMLVideoElement) {
   // The film's metadata is in (its bytes are ready), only play() is not allowed. The refusal never bypasses the
   // intro gate (minimum / whole clip) nor a pre-roll: the same flow runs, the film then gets its own play control.
   refusedReady = true
+  allowAdPrepare('autoplay-refused')
   // iOS native HLS that may not play yet loads only its playlist: the node prepares the first segment meanwhile,
   // so the viewer's own Play finds it ready (TZ Block 4 п.3). A playing film fetches it itself (no double fetch).
   if (mobile && usingHls.value && !usingAndroidHls.value && streamUrl.value) startHlsPrewarm(streamUrl.value)
@@ -1027,6 +1058,8 @@ function onMetadata() {
   // real playback (onTime / picture), since iOS native HLS has no size before its first decoded frame.
   if (!mobile && !ignoreSilent && missingPicture(v)) return silent('video')
   if (!launching.value) return
+  // Phones: the film's metadata = its first bytes are in; the pre-roll may now be prepared.
+  allowAdPrepare('metadata')
   // Silent under the intro until the dissolve brings the sound in; started explicitly next to `autoplay`.
   try { v.volume = 0 } catch { /* read-only volume (iOS) */ }
   // The pre-roll is on screen: the film stays paused under it (the ad container resumes it).
@@ -1041,6 +1074,7 @@ function onProgress() {
   const v = video.value
   if (!v || !launching.value || filmWarm || !frames.check(v)) return
   filmWarm = true
+  allowAdPrepare('frames')
   // The pre-roll is already on: the film waits for it, paused and muted.
   if (adsRequested.value && !adsSettled.value) return holdFilm(v)
   handoff()
@@ -1054,7 +1088,8 @@ function handoff() {
   if (!launching.value || introGone.value) return
   if (introOn) {
     // Never before the minimum, nor before the film's frames are ready; a film not ready at the mark: the clip plays to its end.
-    if (!introGate?.open(filmReady(), clipEnded)) {
+    // Phones: the shared decision point (mobileStageFlow.createPhoneIntroGate) — the same rule as the Telegram player.
+    if (!(phoneGate ? phoneIntroOpen(phoneGate) : introGate?.open(filmReady(), clipEnded))) {
       // A status only once the clip has played out and the film is still not there; never over a moving intro.
       waitingFilm.value = clipEnded && introRemaining(introStart) <= 0
       if (filmWarm && !adsRequested.value && v) holdFilm(v) // The ready film holds, paused and muted, under the intro.
@@ -1091,6 +1126,13 @@ function handoff() {
   // Phones: a pre-roll the container is still resolving / fading in (busy) is never dropped by this timer —
   // the container bounds itself (plan 5 s, prepare 6 s, watchdog) and always settles.
   adWait = setTimeout(() => { if (!adsSettled.value && !(mobile ? adsRef.value?.busy : adsRef.value?.active)) onAdsSettled() }, AD_WAIT_MS)
+}
+/** Phones: may the intro give way now (Intro → Ad / Intro → Film)? A fatal start never waits (it is stopped elsewhere). */
+function phoneIntroOpen(gate: PhoneIntroGate): boolean {
+  const preroll = adsSettled.value ? 'none' : (adsRef.value?.preroll ?? 'none')
+  const decision = gate.decide({ bytesReady: flow.bytesReady || refusedReady, framesReady: filmWarm || refusedReady, preroll, clipEnded, fatal: !!flow.fatalReason, needFrames: true })
+  if (decision === 'to-ad' || decision === 'to-film') { allowAdPrepare('intro-exit'); return true }
+  return false
 }
 /** The pre-roll is over (or there is none): the film starts with sound — never through the intro again. */
 function onAdsSettled() {
@@ -1264,6 +1306,7 @@ function browseAnyway() {
 }
 /** ✕ on the notice: close it and stay on the page; a paused video does not raise it again. */
 function closeNotice() {
+  if (!issue.value && pickedFatal.value) { pickDismissed.value = pickKey.value; return }
   const current = issue.value
   issue.value = null
   riskAccepted.value = true
@@ -1299,6 +1342,7 @@ function onStageTap() {
 }
 onBeforeUnmount(() => { veil?.dispose(); clearTimeout(veilGuard); clearTimeout(stageSafety); destroyHls(); clearTimeout(soundGuard); clearTimeout(adWait); clearTimeout(adReveal); clearTimeout(introHold); releaseHold(); clearInterval(stallTimer); recovery.dispose(); finishAttempt(false) })
 onBeforeUnmount(() => { hlsProbeAbort?.abort(); seekIndicator.dispose() })
+watch(pickedFatal, (on) => { if (on) stageLog('flow:fatal-on-pick', { surface: 'torrent', reason: phoneVerdict.value?.reason }) }, { immediate: true })
 defineExpose({ startPlayback, playInBrowser })
 </script>
 <template>
@@ -1314,7 +1358,7 @@ defineExpose({ startPlayback, playInBrowser })
         poster, no duplicate «Смотреть в браузере», no ✕), then intro / ads / film in the same frame, every
         joint through the black veil; a decode failure shows one honest notice inside the stage.
       -->
-      <div v-if="mobile" class="torrent-video-wrap is-stage" :class="{ 'has-notice': issue }" :aria-busy="launching || starting" :data-stage="stage" data-testid="torrent-video-wrap">
+      <div v-if="mobile" class="torrent-video-wrap is-stage" :class="{ 'has-notice': shownIssue }" :aria-busy="launching || starting" :data-stage="stage" data-testid="torrent-video-wrap">
         <!-- No native controls on the prestart, the intro or an ad: only the film stage has them. -->
         <video
           ref="video"
@@ -1344,17 +1388,18 @@ defineExpose({ startPlayback, playInBrowser })
         </div>
         <button v-if="soundLocked && !issue && !launching" type="button" class="sound-btn" @click="enableSound">Включить звук</button>
         <p v-if="reconnecting && !issue" class="reconnect-notice" role="status" data-testid="torrent-reconnecting">Связь прервалась — восстанавливаем воспроизведение…</p>
-        <AdPlaybackContainer v-if="tmdbId && (streamUrl || launching || starting)" :key="adKey" ref="adsRef" :main="video" :source="streamUrl || ''" :requested="adsRequested || (!launching && !starting && !!streamUrl)" :covered="launching && !introGone" :veil="veil" :before-break="fadeIntroForBreak" host-starts surface="torrent_browser" :torrent-kind="kind" :tmdb-id="tmdbId" :season="adSeason" :episode="adEpisode" @settled="onAdsSettled" />
+        <!-- Pre-mounted (Блок Б п.3): the ad <video> exists before the tap and is unlocked synchronously in it; restart() / halt() per viewing. -->
+        <AdPlaybackContainer v-if="tmdbId" :key="adKey" ref="adsRef" manual :prepare-allowed="adPrepareAllowed" :main="video" :source="streamUrl || ''" :requested="adsRequested || (!launching && !starting && !!streamUrl)" :covered="launching && !introGone" :veil="veil" :before-break="fadeIntroForBreak" host-starts surface="torrent_browser" :torrent-kind="kind" :tmdb-id="tmdbId" :season="adSeason" :episode="adEpisode" @settled="onAdsSettled" />
         <div v-if="prestart || stageHold" class="stage-prestart" :class="{ 'is-holding': !prestart }" data-testid="mobile-prestart" @click="onStageTap">
           <img v-if="poster" :src="poster" alt="" class="stage-backdrop" data-testid="stage-backdrop" />
-          <template v-if="prestart && !issue">
+          <template v-if="prestart && !shownIssue">
             <button type="button" class="browser-play stage-play" data-testid="stage-play" :disabled="streamLoading" :aria-label="streamLoading ? 'Подготовка…' : 'Смотреть'" @click.stop="onStageTap"><span class="stage-play__icon" aria-hidden="true"></span></button>
             <p v-if="streamError" role="alert" class="stage-status stream-error">{{ streamError }}</p>
             <p v-else-if="torrentStatus==='partial'" class="stage-status status-hint">Доступны не все серии — остальные появятся позже.</p>
           </template>
         </div>
         <div v-if="veil" :ref="veil.bind" class="stage-veil" :class="{ on: veil.shown.value }" :style="{ transitionDuration: veil.ms + 'ms' }" aria-hidden="true" data-testid="stage-veil" />
-        <PlaybackCompatibility v-if="issue" overlay :can-browse="!issue.stopped" :codecs="issue.kind === 'format' ? (phoneVerdict?.label || '') : ''" :issue="issue.kind" :busy="launchBusy" :status="launchMessage" :error="launchError" @desktop="emit('desktop')" @browser="browseAnyway" @close="closeNotice" />
+        <PlaybackCompatibility v-if="shownIssue" overlay :can-browse="!shownIssue.stopped" :codecs="shownIssue.kind === 'format' ? (phoneVerdict?.label || '') : ''" :issue="shownIssue.kind" :busy="launchBusy" :status="launchMessage" :error="launchError" :data-picked="pickedFatal ? 'true' : undefined" @desktop="emit('desktop')" @browser="browseAnyway" @close="closeNotice" />
       </div>
       <div v-else-if="streamUrl || launching || starting" class="torrent-video-wrap" :class="{ 'has-notice': issue }" :aria-busy="launching || starting" data-testid="torrent-video-wrap">
         <!-- Phones: the element exists source-less from the tap on (unlockMedia); desktop only with a stream. -->

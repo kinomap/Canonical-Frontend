@@ -198,6 +198,8 @@ describe('TorrentPlayer mobile HLS', () => {
     const probe = vi.fn(async () => ({ ok: false, status: 503 }))
     vi.stubGlobal('fetch', probe)
     const w = await player(IPHONE)
+    // TZ Блок Г п.2.3: iOS falls back to the progressive file only when it is an MP4 (never MKV / TS / AVI).
+    await w.setProps({ sourceTitle: 'Film.2024.1080p.WEB-DL.mp4' })
     const video = w.get('video.torrent-video').element as HTMLVideoElement
     let time = 42
     Object.defineProperty(video, 'currentTime', { configurable: true, get: () => time, set: (value: number) => { time = value } })
@@ -212,12 +214,25 @@ describe('TorrentPlayer mobile HLS', () => {
     w.unmount()
   })
 
+  it('iOS: a native HLS error (503) on an MKV never falls back to the progressive .mkv (Блок Г п.2.3)', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503 })))
+    const w = await player(IPHONE)
+    await w.setProps({ sourceTitle: 'Film.2024.1080p.BDRip.mkv' })
+    await w.get('video.torrent-video').trigger('error')
+    await flushPromises()
+    expect(w.get('video.torrent-video').attributes('src')).toBeUndefined()
+    expect(w.find('[data-testid="hls-fallback-banner"]').exists()).toBe(false)
+    expect(w.text()).toContain('Режим для телефона сейчас занят')
+    w.unmount()
+  })
+
   it('iOS 415 hls_unsupported_codec says so honestly and never retries progressively', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 415 })))
     const w = await player(IPHONE)
     await w.get('video.torrent-video').trigger('error')
     await flushPromises()
-    expect(w.find('video.torrent-video').exists()).toBe(false)
+    // TZ «unified mobile player» Блок Б п.3: the film shell stays pre-mounted on phones; no stream is left on it.
+    expect(w.get('video.torrent-video').attributes('src')).toBeUndefined()
     expect(w.text()).toContain('Видеокодек этой раздачи (например, VC-1, MPEG-2 или XviD) в браузере телефона не воспроизводится.')
     expect(w.find('[data-testid="hls-fallback-banner"]').exists()).toBe(false)
     expect(w.find('[data-testid="codec-notice-browser"]').exists()).toBe(false)
@@ -230,7 +245,8 @@ describe('TorrentPlayer mobile HLS', () => {
     const w = await player()
     hlsState.instances[0].handler?.('hlsError', { fatal: true, response: { code: 415 } })
     await flushPromises()
-    expect(w.find('video.torrent-video').exists()).toBe(false)
+    // TZ «unified mobile player» Блок Б п.3: the film shell stays pre-mounted on phones; no stream is left on it.
+    expect(w.get('video.torrent-video').attributes('src')).toBeUndefined()
     expect(w.text()).toContain('Видеокодек этой раздачи')
     expect(hlsState.instances[0].destroy).toHaveBeenCalled()
     w.unmount()

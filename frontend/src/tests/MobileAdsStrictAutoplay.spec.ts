@@ -10,6 +10,9 @@ import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest'
 import AdPlayback from '@/components/AdPlaybackContainer.vue'
 import { createStageVeil, type StageVeil } from '@/lib/stageVeil'
 import type { Cue } from '@/utils/adTimeline'
+import { AD_FADE_OUT_MS } from '@/lib/mobileAudioFade'
+/** TZ «unified mobile player» Блок Б п.2: the ad's sound fades out (AD_FADE_OUT_MS) with the veil BEFORE pause(). */
+const adFadeOut = () => new Promise((r) => setTimeout(r, AD_FADE_OUT_MS + 80))
 
 const { request } = vi.hoisted(() => ({ request: vi.fn() }))
 vi.mock('@/api/client', () => ({ adRequest: request }))
@@ -39,13 +42,18 @@ function film(playing = true) {
 function controlledVeil() {
   const veil = createStageVeil()
   let release: (() => void) | null = null
+  let pending: Promise<void> | null = null
   const cover = vi.fn((media?: HTMLMediaElement | null) => {
     order.push('veil:cover')
+    // As createStageVeil: a cover while the veil is already up returns the same promise (the ad's complete()
+    // covers before pause(), the break's own cover after it is then a no-op).
+    if (veil.shown.value && pending) return pending
     veil.shown.value = true
-    return new Promise<void>((r) => { release = () => { order.push('veil:covered'); r() } })
+    pending = new Promise<void>((r) => { release = () => { order.push('veil:covered'); r() } })
+    return pending
   })
-  const lift = vi.fn(() => { order.push('veil:lift'); veil.shown.value = false })
-  const v = { ...veil, shown: veil.shown, cover, lift, liftOn: vi.fn(() => { order.push('veil:liftOn'); veil.shown.value = false }) } as unknown as StageVeil
+  const lift = vi.fn(() => { order.push('veil:lift'); veil.shown.value = false; pending = null })
+  const v = { ...veil, shown: veil.shown, cover, lift, liftOn: vi.fn(() => { order.push('veil:liftOn'); veil.shown.value = false; pending = null }) } as unknown as StageVeil
   return { v, release: () => release?.() }
 }
 function mountPhone(main: HTMLVideoElement, veil: StageVeil, props: Record<string, unknown> = {}) {
@@ -98,7 +106,7 @@ describe('phone ad break: strictly sequential under the veil', () => {
     expect(order.indexOf('ad:play')).toBeGreaterThan(order.indexOf('film:pause'))
     await w.get('[data-testid="ad-media"]').trigger('playing')
     await w.get('[data-testid="ad-media"]').trigger('ended')
-    release(); await flushPromises()
+    release(); await adFadeOut(); await flushPromises()
     expect(main.play).toHaveBeenCalled()
     expect(v.liftOn).toHaveBeenCalledWith(main)
     Object.defineProperty(document, 'fullscreenElement', { value: null, configurable: true })
@@ -120,7 +128,7 @@ describe('phone ad break: strictly sequential under the veil', () => {
     release(); await flushPromises()
     await w.get('[data-testid="ad-media"]').trigger('playing')
     await w.get('[data-testid="ad-media"]').trigger('ended')
-    release(); await done
+    release(); await adFadeOut(); await done
     expect(ended).toBe(true)
   })
 })

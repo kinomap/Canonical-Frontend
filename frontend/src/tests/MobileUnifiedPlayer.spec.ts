@@ -99,8 +99,11 @@ describe('Блок Г: instant honest notice, no intro, no /ads/prepare', () => 
     device(IPHONE)
     const w = mountPlayer({ sourceTitle: 'UFC 324 1080p HDTV.ts' }, { global: { stubs: { RouterLink: { template: '<a><slot /></a>' }, CinemaIntro: true } } })
     await flushPromises()
-    await w.get('[data-testid="stage-play"]').trigger('click')
-    await flushPromises()
+    // TZ Блок Г п.1 («сразу на экране выбора»): the notice is in the stage already on the pick, before any ▶.
+    expect(w.find('[data-testid="stage-play"]').exists()).toBe(false)
+    expect(w.get('[data-testid="codec-notice"]').attributes('data-picked')).toBe('true')
+    expect(stageLogEntries().map((e) => e.event)).toContain('flow:fatal-on-pick')
+    await (w.vm as any).startPlayback(); await flushPromises()
     expect(w.get('[data-testid="codec-notice"]').text()).toContain('не поддерживается на этом устройстве')
     expect(w.find('[data-testid="codec-notice-browser"]').exists()).toBe(false)
     expect(w.find('[data-testid="launch-overlay"]').exists()).toBe(false)
