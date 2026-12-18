@@ -100,7 +100,9 @@ describe('TorrentPlayer: the Play tap unlocks the film and the ad before any net
   answer({stream_url:'https://torrent-node-1.scenrix.com/stream/1',expires_at:'x'});await flushPromises()
   expect(w.get('video.torrent-video').element).toBe(film)
   expect(w.get('video.torrent-video').attributes('src')).toBe('https://torrent-node-1.scenrix.com/stream/1')
-  expect(w.get('video.torrent-video').attributes('controls')).toBeDefined()
+  // TZ «mobile Safari» Block 2 п.2: the intro still plays over the film — no native controls before the film stage.
+  expect(w.get('video.torrent-video').attributes('controls')).toBeUndefined()
+  expect(w.get('[data-testid="torrent-video-wrap"]').attributes('data-stage')).toBe('intro')
   expect(w.get('[data-testid="ad-media"]').element).toBe(ad)
  })
  // TZ «mobile player redesign» Block А: the phone keeps ONE 16:9 stage at the top — a failed ticket returns it

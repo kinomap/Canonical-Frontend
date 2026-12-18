@@ -199,7 +199,18 @@ export function hlsTrack(source: Partial<Pick<TorrentSource, 'file_name'>>, trac
 }
 /** Phone + HLS: a file track of the release sounds over HLS, and this tab did not hear it play silently. */
 function hlsSounds(source: Pick<TorrentSource, 'audio_tracks'> & Partial<Pick<TorrentSource, 'source_id' | 'file_name'>>): boolean {
-  return !browserSilent(source.source_id) && (source.audio_tracks ?? []).some((t) => hlsTrack(source, t))
+  if (browserSilent(source.source_id)) return false
+  const tracks = source.audio_tracks ?? []
+  // TZ «mobile Safari» Block 3 п.2: no tracks in the DB (`audio_tracks` null / [], e.g. Breaking Bad) — a phone
+  // whose transport for this file is HLS gets its sound from the node, which reads the tracks from the file
+  // header itself (copy or AAC transcode).
+  if (!tracks.length) return unknownTracksHls(source)
+  return tracks.some((t) => hlsTrack(source, t))
+}
+/** Phones outside /tv: a file without known tracks takes the node's HLS path here (Matroska). */
+function unknownTracksHls(source: Partial<Pick<TorrentSource, 'file_name'>>): boolean {
+  if (!isMobileBrowser() || isSmartTvClient()) return false
+  return chooseMobilePlaybackPath({ platform: detectMobilePlatform(), fileName: source.file_name, audioCodec: null }).mode === 'hls'
 }
 /** Phone + HLS: the file track with this voice key goes over HLS here (hlsTrack). */
 export function hlsVoice(s: Pick<TorrentSource, 'audio_tracks'> & Partial<Pick<TorrentSource, 'source_id' | 'file_name'>>, key: string): boolean {
@@ -316,14 +327,85 @@ export function phonePlayablePick(
   auto: TorrentSource | null, list: TorrentSource[], prefs: Prefs = {}, mobile = isMobileBrowser(),
 ): TorrentSource | null {
   if (!auto || !mobile) return auto
+  const pick = phoneDecodablePick(auto, list, prefs)
+  return lighterPhoneRelease(pick, list, prefs) ?? pick
+}
+const videoRisk = (s: TorrentSource) => unsupportedCodecs(releaseName(s)).some((r) => r.kind === 'video')
+function phoneDecodablePick(auto: TorrentSource, list: TorrentSource[], prefs: Prefs): TorrentSource {
   // TZ «mobile player redesign» Block Б: a video codec this phone cannot decode (e.g. HEVC without a decoder)
   // is swapped for a ready release of the SAME quality whose picture plays; the container rule stays as it was.
-  const videoRisk = (s: TorrentSource) => unsupportedCodecs(releaseName(s)).some((r) => r.kind === 'video')
   if (!videoRisk(auto) && (matroskaPlayable() || !containerRisk(releaseName(auto)))) return auto
   if (!videoRisk(auto) && releaseBrowserCompatible(auto)) return auto
   const alternatives = list.filter((s) => s.source_id !== auto.source_id && s.state === 'ready' && s.quality === auto.quality
     && (!prefs.episode || hasEpisode(s, prefs.episode)) && releaseBrowserCompatible(s) && !videoRisk(s))
   return bestSource(alternatives, { language: prefs.language }) ?? auto
+}
+
+/**
+ * TZ «mobile Safari playback» Block 3 п.1 (phones outside /tv only). A phone streams over a mobile network
+ * from a small torrent node: a 48–55 GB BDRemux (20–30 MB per 10 s HLS segment) or an MPEG-TS / AVI file
+ * the node cannot index for HLS (422 hls_no_index, Safari does not open it progressively) must not be the
+ * default when a ready, indexable, normal-sized release exists.
+ */
+const GIB = 1024 ** 3
+/** Above this a release is heavy for a phone (a normal 1080p WEB-DL / BDRip is 4–18 GB). */
+export const PHONE_HEAVY_BYTES = 20 * GIB
+/** Above this a release is a giant remux: a lighter release of another quality (1080p, then 720p) wins. */
+export const PHONE_GIANT_BYTES = 25 * GIB
+/** File formats without an HLS index on the node and without progressive playback in a phone browser. */
+const PHONE_NO_INDEX = /\.(?:ts|m2ts|mts|avi|mpg|mpeg|vob|wmv|flv)\s*$/i
+const REMUX = /(?:^|[^a-z])(?:bd|uhd|hd)?-?remux(?:$|[^a-z])/i
+function phoneNoIndex(s: TorrentSource): boolean {
+  const file = String(s.file_name || '').trim()
+  return PHONE_NO_INDEX.test(file || releaseName(s))
+}
+/** 0 normal, 1 heavy (a remux, or > 20 GB), 2 giant (> 25 GB). */
+function phoneWeight(s: TorrentSource): number {
+  if (s.size_bytes > PHONE_GIANT_BYTES) return 2
+  if (s.size_bytes > PHONE_HEAVY_BYTES || REMUX.test(s.source_type || '') || REMUX.test(s.title || '')) return 1
+  return 0
+}
+/** What a phone pays for a release, compared element by element (lower wins). */
+export function phoneCost(s: TorrentSource): number[] {
+  return [phoneNoIndex(s) ? 1 : 0, videoRisk(s) ? 1 : 0, phoneWeight(s)]
+}
+/** The phone opens this release with picture (the same rule as phoneDecodablePick). */
+function phoneOpens(s: TorrentSource): boolean {
+  if (videoRisk(s) || phoneNoIndex(s)) return false
+  return matroskaPlayable() || !containerRisk(releaseName(s)) || releaseBrowserCompatible(s)
+}
+/** The phone rank: readiness and the page's wishes first, then the phone cost, then the server rank. */
+function phoneRank(s: TorrentSource, p: Prefs): number[] {
+  const base = rank(s, p)
+  return [...base.slice(0, 5), ...phoneCost(s), ...base.slice(5)]
+}
+/** bestSource for a phone: among equally ready releases the lighter, indexable one wins. */
+export function phoneBestSource(list: TorrentSource[], prefs: Prefs = {}): TorrentSource | null {
+  let best: TorrentSource | null = null
+  let bestRank: number[] = []
+  for (const source of list) {
+    const r = phoneRank(source, prefs)
+    if (!best || compareRank(r, bestRank) < 0) { best = source; bestRank = r }
+  }
+  return best
+}
+const PHONE_QUALITY_ORDER = ['1080p', '720p']
+function lighterPhoneRelease(pick: TorrentSource, list: TorrentSource[], prefs: Prefs): TorrentSource | null {
+  const cost = phoneCost(pick)
+  if (cost.every((c) => c === 0)) return null
+  const voice = prefs.language && prefs.language !== 'und' ? prefs.language : pick.languages.includes('ru') ? 'ru' : null
+  const lighter = list.filter((s) => s.source_id !== pick.source_id && s.state === 'ready'
+    && (!prefs.episode || hasEpisode(s, prefs.episode)) && (!voice || s.languages.includes(voice))
+    && phoneOpens(s) && compareRank(phoneCost(s), cost) < 0)
+  const same = lighter.filter((s) => s.quality === pick.quality)
+  if (same.length) return phoneBestSource(same, { language: prefs.language })
+  // A giant remux or a file the phone cannot open: a normal release of another quality is better than it.
+  if (!(cost[0] || cost[2] === 2)) return null
+  for (const quality of PHONE_QUALITY_ORDER) {
+    const hit = phoneBestSource(lighter.filter((s) => s.quality === quality && phoneWeight(s) === 0), { language: prefs.language })
+    if (hit) return hit
+  }
+  return cost[0] ? phoneBestSource(lighter, { language: prefs.language }) : null
 }
 
 /** Prefer working, matching, already prepared, then best-seeded sources. */
@@ -407,6 +489,8 @@ export function rebuiltSummary(source: TorrentSource | null): string {
 export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boolean | null>, options: WatchAccessOptions = {}) {
   /** Phone/tablet: «Смотреть» plays on the page, never `kinosota://`; a later decodable voice plays via `?a=N`. */
   const mobile = isMobileBrowser()
+  /** An explicit quality pick on a phone still prefers the light, indexable release of it (never PC / TV). */
+  const pickBest = (list: TorrentSource[], prefs: Prefs = {}) => (mobile && !isSmartTvClient() ? phoneBestSource(list, prefs) : bestSource(list, prefs))
   const library = useLibrary()
   /** The access check took longer than ACCESS_TIMEOUT_MS (or failed): offer «Повторить». */
   const accessStalled = ref(false)
@@ -684,7 +768,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
   /** Quality pills: «1080p WEB-DL» names the source a click would pick; missing ones are struck through. */
   const qualityOptions = computed<QualityOption[]>(() => (view.value?.qualities ?? []).map((q) => {
     const current = selected.value?.quality === q.value ? selected.value : null
-    const best = current ?? bestSource(offered.value.filter((s) => s.quality === q.value), { language: language.value, episode: currentEpisode.value })
+    const best = current ?? pickBest(offered.value.filter((s) => s.quality === q.value), { language: language.value, episode: currentEpisode.value })
     return { value: q.value, label: best?.source_type ? `${q.value} ${best.source_type}` : q.value, available: !!best, active: !!current }
   }))
 
@@ -893,9 +977,9 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
   function pickQuality(q: string) {
     if (selected.value?.quality === q) return
     const options = offered.value.filter((s) => s.quality === q)
-    let chosen = bestSource(options, { language: language.value, episode: currentEpisode.value })
-    if (!chosen) chosen = bestSource(options, { language: language.value })
-    if (!chosen) chosen = bestSource(options)
+    let chosen = pickBest(options, { language: language.value, episode: currentEpisode.value })
+    if (!chosen) chosen = pickBest(options, { language: language.value })
+    if (!chosen) chosen = pickBest(options)
     if (chosen) {
       if (currentEpisode.value && !hasEpisode(chosen, currentEpisode.value) && chosen.episodes.length > 0) {
         const ep = chosen.episodes[0]

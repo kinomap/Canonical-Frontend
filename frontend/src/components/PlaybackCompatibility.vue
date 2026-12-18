@@ -3,7 +3,7 @@
  * The incompatibility notice shown in the player window: the browser cannot
  * play this film's codecs, KINOSOTA Player can. «Продолжить в KINOSOTA Player»
  * hands the film over to the installed app, which opens by itself; ✕ closes
- * the notice (the page decides what stays on screen).
+ * the notice (the page decides what stays on screen). Phones get no ✕.
  */
 import { computed } from 'vue'
 import { isMobileBrowser, type CompatibilityIssue } from '@/lib/browserCodecs'
@@ -88,7 +88,8 @@ const browseLabel = computed(() => {
    <p v-if="error" class="compatibility-error" role="alert">{{ error }}</p>
    <p v-if="!mobile" class="compatibility-links"><router-link to="/profile#desktop-player">Скачать KINOSOTA Player</router-link><span aria-hidden="true">·</span><router-link to="/player">Подробнее о KINOSOTA Player</router-link></p>
   </div>
-  <button type="button" class="compatibility-close" aria-label="Закрыть" title="Закрыть" data-testid="codec-notice-close" @click="emit('close')">✕</button>
+  <!-- Phones: one honest notice without ✕ (TZ «mobile Safari» Block 2 п.3); another quality / voice below restarts the choice. -->
+  <button v-if="!mobile" type="button" class="compatibility-close" aria-label="Закрыть" title="Закрыть" data-testid="codec-notice-close" @click="emit('close')">✕</button>
  </section>
 </template>
 <style scoped>

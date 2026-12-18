@@ -5,6 +5,7 @@ import {createHistoryWriter} from '@/api/watchHistory'
 import AdPlaybackContainer from './AdPlaybackContainer.vue'
 import CinemaIntro from './CinemaIntro.vue'
 import { isMobileBrowser, missingPicture, soundWatcher } from '@/lib/browserCodecs'
+import { pictureWatcher } from '@/lib/mobileCompat'
 import { VEIL_SAFETY_MS, createStageVeil } from '@/lib/stageVeil'
 import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, pausedFilmReady, prefersReducedMotion, probeFilmBytes, type IntroGate } from '@/lib/cinemaIntro'
 import { StreamRecovery, isFinalRecoveryError, recoverableMediaError, resumeTarget, type RecoveryAttempt, type RecoveryReason, type RecoveryResult } from '@/lib/streamRecovery'
@@ -580,6 +581,8 @@ function handleTimeUpdate() {
   if (filmPlayed && resumeAt === null && !recovery.busy && !adsRef.value?.busy) recovery.noteProgress(videoRef.value.currentTime)
   if (settleAttempt && resumeAt === null && !videoRef.value.paused && videoRef.value.readyState >= 3) finishAttempt(true)
   if (!silentReported && !adsRef.value?.busy && sound.check(videoRef.value)) { silentReported = true; emit('codec-issue', 'audio') }
+  // Phones: no picture only after 2.5 s of real playback on screen (never at loadedmetadata, TZ Block 2 п.3).
+  if (phone && !silentReported && props.src && !adsRef.value?.busy && !introPlaying.value && !introShown.value && picture.check(videoRef.value)) { silentReported = true; emit('codec-issue', 'video') }
   
   if (videoRef.value.buffered.length > 0) {
     const bufferedEnd = videoRef.value.buffered.end(videoRef.value.buffered.length - 1)
@@ -597,13 +600,15 @@ async function saveHistory(keepalive=false){
  try{await historyWriter(id,v.currentTime,v.duration,historyEnded,keepalive);historySaveError.value=false}catch{historySaveError.value=true}
 }
 watch(()=>props.historySessionId,()=>{historyWriter=createHistoryWriter();mainPlayed=false;historyEnded=false;lastHistorySave=0;historySaveError.value=false})
-watch(()=>props.src,()=>{resumeApplied=false;silentReported=false;soundBlocked.value=false;sound.reset()})
+watch(()=>props.src,()=>{resumeApplied=false;silentReported=false;soundBlocked.value=false;sound.reset();picture.reset()})
 /** One silent-codec report per source; the owner decides whether to pause. */
 let silentReported=false
 const sound=soundWatcher(4)
+/** Phones: the picture is judged on real playback only (iOS reports no size before the first decoded frame). */
+const picture=pictureWatcher(2.5)
 function pause(){videoRef.value?.pause()}
 /** Continue in the browser after the incompatibility notice (no second report). */
-function resume(){silentReported=true;sound.finish();const played=videoRef.value?.play() as Promise<void>|undefined;played?.catch?.(()=>{})}
+function resume(){silentReported=true;sound.finish();picture.finish();const played=videoRef.value?.play() as Promise<void>|undefined;played?.catch?.(()=>{})}
 /**
  * Phones only, called synchronously inside the Play tap (before any await): iOS WebKit and Android
  * WebViews allow an audible play() only on elements that saw a user gesture. `load()` under the
@@ -636,7 +641,9 @@ function handleLoadedMetadata() {
     else resilientPlay(v)
     return
   }
-  if (!silentReported && props.src && missingPicture(videoRef.value)) { silentReported = true; emit('codec-issue', 'video') }
+  // Desktop only: a progressive file reports its picture size with the metadata. Phones judge it on playback
+  // (handleTimeUpdate / picture): iOS fires loadedmetadata before the first frame, with videoWidth 0.
+  if (!phone && !silentReported && props.src && missingPicture(videoRef.value)) { silentReported = true; emit('codec-issue', 'video') }
   if(!resumeApplied&&Number.isFinite(duration.value)&&duration.value>0){
    resumeApplied=true
    const position=props.initialPosition||0

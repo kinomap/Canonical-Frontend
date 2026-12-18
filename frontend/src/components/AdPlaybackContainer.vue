@@ -4,6 +4,8 @@ import { adRequest } from '@/api/client'
 import { pendingCues, resolvedCues, type Cue } from '@/utils/adTimeline'
 import { isMobileBrowser } from '@/lib/browserCodecs'
 import { exitFilmFullscreen, type StageVeil } from '@/lib/stageVeil'
+// iOS 15 has no AbortSignal.timeout (Safari 16+): it threw before the first ad request (TZ Block 1).
+import { timeoutSignal } from '@/lib/mobileCompat'
 /**
  * surface: where this playback happens (Ad Studio «Среды показа»); the plan holds only ads enabled there.
  * Smart TV players pass tv_telegram / tv_torrent. Creatives always come straight from a Media Node.
@@ -60,11 +62,11 @@ let prepared:{id:string;at:number;maxAge:number;value:Promise<Ad|null>}|null=nul
 function clearTimer(){if(watchdog)clearTimeout(watchdog);watchdog=null}
 function arm(){clearTimer();watchdog=setTimeout(()=>complete('error'),20000)}
 let telemetry:Promise<void>=Promise.resolve()
-function event(kind:string){const id=ad.value?.delivery_id;if(!id)return Promise.resolve();telemetry=telemetry.then(async()=>{try{await adRequest('/ads/events/'+id,{method:'POST',body:JSON.stringify({event:kind}),signal:AbortSignal.timeout(5000)})}catch{/* Never fake completion or interrupt the movie on telemetry failure. */}});return telemetry}
+function event(kind:string){const id=ad.value?.delivery_id;if(!id)return Promise.resolve();telemetry=telemetry.then(async()=>{try{await adRequest('/ads/events/'+id,{method:'POST',body:JSON.stringify({event:kind}),signal:timeoutSignal(5000)})}catch{/* Never fake completion or interrupt the movie on telemetry failure. */}});return telemetry}
 function prepare(cue:Cue):Promise<Ad|null>{
  if(!prepared||prepared.id!==cue.id||Date.now()-prepared.at>=prepared.maxAge){
   const t=token
-  prepared={id:cue.id,at:Date.now(),maxAge:30000,value:adRequest<{ad:Ad|null}>('/ads/prepare',{method:'POST',body:JSON.stringify({plan_token:t,cue_id:cue.id}),signal:AbortSignal.timeout(6000)}).then(x=>{if(prepared?.id===cue.id)prepared.maxAge=Math.max(1,Math.min(30000,x.ad?.cache_ttl_ms??30000));return x.ad}).catch(()=>null)}
+  prepared={id:cue.id,at:Date.now(),maxAge:30000,value:adRequest<{ad:Ad|null}>('/ads/prepare',{method:'POST',body:JSON.stringify({plan_token:t,cue_id:cue.id}),signal:timeoutSignal(6000)}).then(x=>{if(prepared?.id===cue.id)prepared.maxAge=Math.max(1,Math.min(30000,x.ad?.cache_ttl_ms??30000));return x.ad}).catch(()=>null)}
  }
  return prepared.value
 }
@@ -172,7 +174,7 @@ async function initialize(){
  if(!path){loading.value=false;preroll.value='none';settle(g);return}
  loading.value=requested.value;if(!props.hostStarts)props.main?.pause()
  try{
-  const p=await adRequest<{cue_points:Cue[];plan_token:string|null}>(path,{signal:AbortSignal.timeout(5000)})
+  const p=await adRequest<{cue_points:Cue[];plan_token:string|null}>(path,{signal:timeoutSignal(5000)})
   if(g!==generation||disposed)return
   cues=p.cue_points;token=p.plan_token||''
   if(requested.value)await startInitial(g)
