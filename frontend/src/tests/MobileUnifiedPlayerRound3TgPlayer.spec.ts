@@ -5,8 +5,10 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount } from '@vue/test-utils'
-import { readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
+import movieSource from '@/views/MovieDetailsView.vue?raw'
+import seriesSource from '@/views/SeriesDetailsView.vue?raw'
+import torrentCatalogSource from '@/views/TorrentCatalogView.vue?raw'
+import commentsSource from '@/components/CommentsBlock.vue?raw'
 vi.mock('@/lib/cinemaIntro', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/lib/cinemaIntro')>()), loadIntroConfig: vi.fn(async () => {}) }))
 vi.mock('@/components/AdPlaybackContainer.vue', async () => {
   const { defineComponent, ref } = await import('vue')
@@ -107,7 +109,8 @@ describe('desktop TG VideoPlayer pin (unchanged)', () => {
 })
 
 describe('layout 320/375/390/430 px (Блок А п.3): phone rules that keep every field inside the screen', () => {
-  const src = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
+  const SOURCES: Record<string, string> = { '../views/MovieDetailsView.vue': movieSource, '../views/SeriesDetailsView.vue': seriesSource, '../views/TorrentCatalogView.vue': torrentCatalogSource, '../components/CommentsBlock.vue': commentsSource }
+  const src = (rel: string) => SOURCES[rel]
   it.each([
     ['../views/MovieDetailsView.vue', /\.movie-details-page\.is-mobile\{overflow-x:hidden;overflow-x:clip\}/],
     ['../views/SeriesDetailsView.vue', /\.series-details-page\.is-mobile\{overflow-x:hidden;overflow-x:clip\}/],
