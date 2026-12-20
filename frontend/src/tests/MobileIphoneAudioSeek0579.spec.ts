@@ -27,6 +27,9 @@ vi.mock('@/components/AdPlaybackContainer.vue', async () => {
 import VideoPlayer from '@/components/VideoPlayer.vue'
 
 const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_7_10 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1'
+// 0.5.7.11: the MediaElementAudioSource gain route lives on Android phones only (iOS never builds one, see
+// MobileIosStageAudioBuffer05711.spec.ts): its fade mechanics are pinned on an Android phone from here on.
+const ANDROID = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
 const device = (ua: string) => vi.stubGlobal('navigator', { ...navigator, userAgent: ua, maxTouchPoints: 5 })
 
 type Call = [string, ...unknown[]]
@@ -86,6 +89,7 @@ describe('Defect 1: the stage context runs at the streams\' 48 kHz, no 22050 Hz 
 })
 
 describe('Defect 3: a context still `suspended` after the tap routes the intro at once', () => {
+  beforeEach(() => device(ANDROID))
   it('route exists although state is suspended (resume asked for in the tap); the fade-out is a real gain ramp', async () => {
     setContext(FakeContext)
     unlockStageAudio()
@@ -108,6 +112,7 @@ describe('Defect 3: a context still `suspended` after the tap routes the intro a
 })
 
 describe('fadeTo: anchor, lookahead, one fade per target', () => {
+  beforeEach(() => device(ANDROID))
   function routed() {
     setContext(FakeContext)
     unlockStageAudio()
