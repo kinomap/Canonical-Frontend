@@ -35,7 +35,7 @@ const options = { global: { stubs: { RouterLink: { template: '<a><slot /></a>' }
 const PLAYLIST = '#EXTM3U\n#EXT-X-MAP:URI="a1c/init.mp4"\n#EXTINF:4.800,\na1c/0.m4s\n#EXTINF:4.800,\na1c/1.m4s\n#EXT-X-ENDLIST\n'
 let clock = 0
 
-async function start(ua: string, ticket: Record<string, unknown>, title = 'Tot samii Myunhgauzen-1.1979.1080p.mkv', alternative: string | null = 'ready') {
+async function start(ua: string, ticket: Record<string, unknown>, title = 'Tot samii Myunhgauzen-1.1979.1080p.mkv', alternative: 'ready' | 'candidate' | 'none' | null = 'ready') {
   vi.stubGlobal('navigator', { userAgent: ua, maxTouchPoints: 5 })
   api.playbackTicket.mockResolvedValue({ stream_url: STREAM, expires_at: 'x', ...ticket })
   const w = mount(Player, { ...options, props: { access: true, accessError: false, kind: 'movie', tmdbId: 27937, ready: true, choice: { source_id: 'd4248379' }, audioOrdinal: null, mobilePlaybackPath: path, sourceTitle: title, phoneAlternative: alternative } })
@@ -92,7 +92,7 @@ describe('TorrentPlayer 0.5.7.12 on phones', () => {
     vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})))
     api.playbackTicket.mockImplementation(() => new Promise(() => {}))
     vi.stubGlobal('navigator', { userAgent: IPHONE, maxTouchPoints: 5 })
-    const props = { access: true, accessError: false, kind: 'movie', tmdbId: 1, ready: true, choice: { source_id: 's' }, audioOrdinal: null, mobilePlaybackPath: path, sourceTitle: 'Film.mkv' }
+    const props: any = { access: true, accessError: false, kind: 'movie', tmdbId: 1, ready: true, choice: { source_id: 's' }, audioOrdinal: null, mobilePlaybackPath: path, sourceTitle: 'Film.mkv' }
     const ios = mount(Player, { ...options, props })
     await ios.get('.browser-play').trigger('click')
     expect(ios.get('video.torrent-video').attributes('preload')).toBe('metadata')

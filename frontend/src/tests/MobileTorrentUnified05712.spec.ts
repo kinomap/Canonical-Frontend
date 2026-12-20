@@ -22,8 +22,8 @@ import PlaybackCompatibility from '@/components/PlaybackCompatibility.vue'
 const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_7_10 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1'
 const WINDOWS = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'
 const device = (ua: string) => vi.stubGlobal('navigator', { userAgent: ua, maxTouchPoints: ua === IPHONE ? 5 : 0, platform: ua === IPHONE ? 'iPhone' : 'Win32' })
-const ac3 = [{ index: 1, language: 'ru', title: 'Дубляж', codec: 'ac3', channels: 6 }]
-const aac = [{ index: 1, language: 'ru', title: 'Дубляж', codec: 'aac', channels: 2 }]
+const ac3: any[] = [{ index: 1, language: 'ru', title: 'Дубляж', codec: 'ac3', channels: 6 }]
+const aac: any[] = [{ index: 1, language: 'ru', title: 'Дубляж', codec: 'aac', channels: 2 }]
 const src = (over: Partial<TorrentSource>): TorrentSource => ({
   source_id: 'x', title: 'Тот самый Мюнхгаузен (1979)', quality: '1080p', source_type: 'WEB-DL', languages: ['ru'], seeders: 10,
   size_bytes: 6e9, state: 'ready', progress: 100, start_ms: 900, default: false, episodes: [], file_count: 1,
