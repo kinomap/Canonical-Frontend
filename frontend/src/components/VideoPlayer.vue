@@ -12,7 +12,7 @@ import { StreamRecovery, isFinalRecoveryError, recoverableMediaError, resumeTarg
 import { isSmartTvClient } from '@/lib/tvClient'
 // TZ «unified mobile player» (phones only): the shared intro-exit gate, «Загрузка фрагмента…», stage audio fades.
 import { createPhoneIntroGate, createSeekIndicator, stageLog, type PhoneIntroGate } from '@/lib/mobileStageFlow'
-import { INTRO_FADE_OUT_MS, fadeMedia, routeThroughGain, unlockStageAudio, volumeWritable } from '@/lib/mobileAudioFade'
+import { INTRO_FADE_OUT_MS, fadeMedia, releaseStageAudio, retainStageAudio, routeThroughGain, unlockStageAudio, volumeWritable } from '@/lib/mobileAudioFade'
 import { computed, nextTick, ref, onMounted, onBeforeUnmount, watch } from 'vue'
 
 const props = withDefaults(defineProps<{
@@ -710,6 +710,9 @@ function unlockMedia(){
   if(film&&!film.getAttribute('src')&&!film.currentSrc){try{film.load()}catch{/* jsdom */}}
   adsRef.value?.unlock?.()
 }
+// Phones (0.5.7.9b): this player holds the stage AudioContext while mounted; leaving the page (SPA route change) closes
+// it, so the next viewing starts with a fresh context exactly like a cold page load (owner: SPA start crackled).
+if(mobileUi){onMounted(retainStageAudio);onBeforeUnmount(releaseStageAudio)}
 defineExpose({pause,resume,primeIntro,cancelPrimedIntro,leaseLost,unlockMedia})
 function handleSeeked(){seekIndicator.clear();if(videoRef.value&&!videoRef.value.ended)historyEnded=false;if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy)recovery.noteSeeked(videoRef.value.currentTime);void saveHistory()}
 // 0.4.10: a seek starts its own stall clock: one that never lands reopens the stream at the target.

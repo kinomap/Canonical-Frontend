@@ -11,6 +11,7 @@ import CinemaPrestartOverlay from '@/components/CinemaPrestartOverlay.vue'
 import { loadIntroConfig } from '@/lib/cinemaIntro'
 import { cancelCinemaPrestart, useCinemaPrestart } from '@/composables/useCinemaPrestart'
 import { useAuthStore } from '@/stores/auth'
+import { mobileStageEnabled } from '@/lib/mobileStageLog'
 
 const router = useRouter()
 const route = useRoute()
@@ -18,6 +19,12 @@ const authStore = useAuthStore()
 const cinemaPrestart = useCinemaPrestart()
 // The TV layer (/tv) draws its own full-screen chrome: no site header, skip link or footer.
 const tvLayer = computed(() => route.meta.tvLayer === true)
+/**
+ * Phones (0.5.7.9b, owner: a yellow «Перейти к содержимому» bar stuck at the top in iOS Safari): Safari gives the
+ * first link of the page programmatic / touch focus (after the system video fullscreen, a removed tapped element), and
+ * the design-system rule shows the skip link on any :focus. On phones it now shows for keyboard focus only.
+ */
+const phoneSkip = mobileStageEnabled()
 
 // Modal state — shown when auth:expired fires
 const sessionExpiredVisible = ref(false)
@@ -55,7 +62,7 @@ onUnmounted(() => {
 
 <template>
   <div class="app-wrapper" @pointerover="warmCatalogLink" @focusin="warmCatalogLink" @touchstart.passive="warmCatalogLink">
-    <a v-if="!tvLayer" class="skip-link" href="#main-content">Перейти к содержимому</a>
+    <a v-if="!tvLayer" class="skip-link" :class="{ 'is-phone': phoneSkip }" href="#main-content">Перейти к содержимому</a>
     <AppHeader v-if="!tvLayer" />
     <p v-if="toastMessage" class="global-toast" role="status" aria-live="polite">{{toastMessage}}</p>
     <main id="main-content" tabindex="-1" class="app-main">
@@ -93,6 +100,12 @@ onUnmounted(() => {
 </style>
 
 <style>
+/* Phones: the skip link is transparent (also when the iOS rubber-band scroll reveals the area above the page, where it
+   waits translated off-screen) and shows for keyboard focus only - never for a stray touch / programmatic focus.
+   Desktop keeps the design-system rule (foundation.css) unchanged. */
+.skip-link.is-phone{opacity:0;pointer-events:none}
+.skip-link.is-phone:focus:not(:focus-visible){transform:translateY(-150%)}
+.skip-link.is-phone:focus-visible{opacity:1;pointer-events:auto;transform:none}
 
 /* All desktop account tabs share one shell and one navigation rail. */
 @media(min-width:1024px){.app-wrapper:has(.account-page.account-shell)>.app-header{display:none}}
