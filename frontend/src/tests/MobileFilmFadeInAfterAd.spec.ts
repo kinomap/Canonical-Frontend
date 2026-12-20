@@ -53,7 +53,8 @@ describe('gain route: a fade right after set(0) starts from 0', () => {
     const gain = made!.gains[0]
     expect(gain.value).toBe(1) // the getter still lags: the old code built its curve «from 1 to 1»
     expect(gain.curves.at(-1)).toEqual({ from: 0, to: 1 })
-    // a fade without a preceding set() still starts from the live value
+    // a fade without a preceding set() starts from the level the gain really has (0.5.7.9: modelled, not the getter)
+    made!.currentTime = 1
     void route.fadeTo(0, 10)
     expect(gain.curves.at(-1)!.from).toBe(1)
     expect(gain.curves.at(-1)!.to).toBeCloseTo(0, 6)

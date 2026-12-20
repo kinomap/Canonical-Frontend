@@ -20,7 +20,8 @@ afterEach(() => { resetStageAudioForTests(); delete (globalThis as { AudioContex
 
 describe('1. a seek that landed without «seeked» is closed by timeupdate (phones)', () => {
   it('VideoPlayer and TorrentPlayer clear the indicator and the pending seek when the element is no longer seeking', () => {
-    expect(videoSource).toContain('if (mobileUi && !videoRef.value.seeking && !videoRef.value.paused && videoRef.value.readyState >= 3) {')
+    // 0.5.7.9: phones also close it on pause with HAVE_CURRENT_DATA (MobileIphoneAudioSeek0579.spec.ts)
+    expect(videoSource).toContain('if (mobileUi && !videoRef.value.seeking && videoRef.value.readyState >= 2) {')
     expect(videoSource).toContain('if (recovery.seeking && filmPlayed && resumeAt === null && !recovery.busy) recovery.noteSeeked(videoRef.value.currentTime)')
     expect(torrentSource).toContain('if (mobile && v && !v.seeking && !v.paused && v.readyState >= 3) {')
     expect(torrentSource).toContain('if (recovery.seeking && filmPlayed && resumeAt === null && !recovery.busy) recovery.noteSeeked(v.currentTime)')
@@ -54,11 +55,11 @@ describe('3. the intro keeps the line and a larger audio buffer at the start', (
     expect(videoSource).toContain(':preload="filmPreload"')
     expect(videoSource).toContain("const filmPreload = computed(() => (mobileUi && (introPlaying.value || introShown.value) && !introFading.value ? 'metadata' : 'auto'))")
   })
-  it("the stage AudioContext is created with latencyHint 'playback' (and still without options where refused)", () => {
+  it("the stage AudioContext keeps latencyHint 'playback', now at 48 kHz (0.5.7.9), and still without options where refused", () => {
     const seen: unknown[] = []
     ;(globalThis as { AudioContext?: unknown }).AudioContext = class { state = 'running'; currentTime = 0; destination = {}; constructor(o?: unknown) { seen.push(o) } resume() { return Promise.resolve() } createGain() { return {} } createMediaElementSource() { return {} } }
     expect(unlockStageAudio()).toBe(true)
-    expect(seen[0]).toEqual({ latencyHint: 'playback' })
+    expect(seen[0]).toEqual({ latencyHint: 'playback', sampleRate: 48000 })
     resetStageAudioForTests()
     seen.length = 0
     ;(globalThis as { AudioContext?: unknown }).AudioContext = class { state = 'running'; currentTime = 0; destination = {}; constructor(o?: unknown) { if (o) throw new TypeError('no options'); seen.push('plain') } resume() { return Promise.resolve() } createGain() { return {} } createMediaElementSource() { return {} } }

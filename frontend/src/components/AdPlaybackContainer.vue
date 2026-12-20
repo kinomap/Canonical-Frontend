@@ -294,6 +294,11 @@ defineExpose({busy,active,playing,blocked,adMuted,preroll,tick,end,unlock,restar
 .ad-playback-container{position:absolute;inset:0;z-index:30;background:var(--ui-bg);visibility:hidden;pointer-events:none}.ad-playback-container.visible{visibility:visible;pointer-events:auto}.ad-playback-container video{width:100%;height:100%;object-fit:contain}
 /* Warm-up: rendered (so the GPU decodes its first frames) but practically transparent; never visibility:hidden. */
 .ad-playback-container video.preload{visibility:visible;opacity:.001;pointer-events:none}
+/* Phones (0.5.7.9, TZ «iPhone TG seek»): no warm-up render there (a prepared creative is offered at once, see markWarm).
+   Outside a break the source-less / finished ad <video> is no longer a near-transparent VISIBLE video layer over the
+   film's inline native controls (iOS 15/16 compositing / hit-testing of the scrubber); it stays mounted (the element
+   unlocked in the ▶ tap serves every break) and shows the moment a break makes it active. */
+.ad-playback-container.is-mobile video.preload{visibility:hidden;opacity:0}
 .ad-sound{position:absolute;top:20px;right:20px;border:1px solid var(--ui-control);border-radius:var(--ui-radius);background:var(--ui-raised);color:white;padding:8px 12px;font:14px var(--ui-font);cursor:pointer}
 .ad-label{position:absolute;top:20px;left:20px;border-radius:var(--ui-radius);padding:8px 12px;background:#111c;color:white;font:14px var(--ui-font)}.ad-actions{position:absolute;bottom:24px;right:20px;left:20px;display:flex;justify-content:flex-end;gap:12px;flex-wrap:wrap}.ad-actions a,.ad-actions button,.ad-play{border:1px solid var(--ui-control);border-radius:var(--ui-radius);background:var(--ui-raised);color:white;padding:10px 14px;text-decoration:none;font:14px var(--ui-font);cursor:pointer}.ad-actions button:disabled{opacity:.6;cursor:default}.ad-loading,.ad-play{position:absolute;top:45%;left:50%;transform:translate(-50%,-50%);color:var(--ui-text)}
 /* Phones: the PRO offer under the stage (owner, release mobile-unified-player-20261218: it covered the ad), smaller. */
