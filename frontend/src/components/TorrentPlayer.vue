@@ -51,7 +51,7 @@ import { StreamRecovery, isFinalRecoveryError, recoverableMediaError, resumeTarg
 import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, fadeInFilm, firstFrameWatcher, holdWarm, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, prefersReducedMotion, type IntroGate } from '@/lib/cinemaIntro'
 // TZ «unified mobile player» (phones only): the shared stage orchestrator, the gain manager and the stage log.
 import { createPhoneIntroGate, createSeekIndicator, createStageFlow, hlsFailureFatal, phoneReleaseVerdict, probeHlsStart, stageLog, withVideoCodecs, type PhoneIntroGate, type ReleaseMedia } from '@/lib/mobileStageFlow'
-import { INTRO_FADE_OUT_MS, unlockStageAudio, isFadingIn } from '@/lib/mobileAudioFade'
+import { INTRO_FADE_OUT_MS, unlockStageAudio, isFadingIn, releaseStageAudio, retainStageAudio } from '@/lib/mobileAudioFade'
 const props = withDefaults(defineProps<{
   access: boolean | null
   accessError: boolean
@@ -632,6 +632,8 @@ function stopHlsPrewarm() {
  * then started blocked or without sound). `introAnswered`: that early answer (or its failure) is in.
  */
 let introAnswered = false
+// Phones (0.5.7.9b): the stage AudioContext lives while this player is mounted (fresh context per page, see VideoPlayer).
+if (mobile) { onMounted(retainStageAudio); onBeforeUnmount(releaseStageAudio) }
 if (mobile) onMounted(() => { void loadIntroConfig().then(() => { introAnswered = true }, () => { introAnswered = true }) })
 /** WebKit pauses an autoplayed video that turns audible without a user gesture within a moment. */
 const SOUND_GUARD_MS = 250

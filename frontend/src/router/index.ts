@@ -12,6 +12,8 @@ const NotFoundView = () => import('@/views/NotFoundView.vue')
 import { createCatalogScrollBehavior } from './catalogNavigation'
 import { handleChunkLoadError } from './chunkReload'
 import { updateRouteSeo } from '@/utils/routeSeo'
+import { buildIsStale, checkBuild } from '@/lib/buildFreshness'
+import { mobileStageEnabled } from '@/lib/mobileStageLog'
 
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
@@ -145,5 +147,17 @@ router.onError((err, to) => {
     console.error('Router navigation error:', err)
   }
 })
+
+// Phones only (0.5.7.9b): a tab opened before a deploy moves to the live build on its next in-site navigation (a full
+// load of the target) instead of playing on with the old player bundle. Desktop and the Smart TV portal: not installed.
+if (typeof window !== 'undefined' && mobileStageEnabled()) {
+  router.beforeEach((to, from) => {
+    if (!from.matched.length || to.fullPath === from.fullPath || !buildIsStale()) return
+    window.location.assign(to.fullPath)
+    return false
+  })
+  router.afterEach(() => { void checkBuild() })
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') void checkBuild() })
+}
 
 export default router

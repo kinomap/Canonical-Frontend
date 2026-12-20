@@ -99,7 +99,48 @@ export interface GainRoute {
 let ctx: ContextLike | null = null
 /** resume() was asked for inside a user gesture: a still `suspended` context runs within a few ms. */
 let resumeRequested = false
-const routes = new WeakMap<HTMLMediaElement, GainRoute>()
+let routes = new WeakMap<HTMLMediaElement, GainRoute>()
+/** The graph nodes of the current context (disconnected when the context is dropped). */
+let graph: { disconnect?(): unknown }[] = []
+/**
+ * 0.5.7.9b (owner, iPhone 8 Plus: a cold URL started clean, the same film opened by an in-site (SPA) link crackled):
+ * the context was a module singleton living as long as the tab — created for the first viewing, kept running across
+ * route changes with the previous player's intro / ad sources still wired into it, and possibly `interrupted` by
+ * iOS meanwhile. Now every mounted phone player holds the context (retain / release): when the last one unmounts the
+ * context is closed and its graph disconnected, so the next ▶ tap builds a fresh 48 kHz context exactly like a cold
+ * page load. A context found in any state but running / suspended at the tap is replaced as well.
+ */
+let holders = 0
+
+function dropContext(reason: string): void {
+  const old = ctx
+  ctx = null
+  resumeRequested = false
+  routes = new WeakMap()
+  for (const node of graph.splice(0)) { try { node.disconnect?.() } catch { /* already gone */ } }
+  if (!old) return
+  stageLog('audio:close', { reason, state: old.state })
+  try { void (old as { close?(): Promise<void> }).close?.()?.catch?.(() => {}) } catch { /* closed */ }
+}
+
+/** Phones: a player mounted (it may route its intro / ad into the stage context). */
+export function retainStageAudio(): void {
+  holders++
+}
+
+/** Phones: a player unmounted; the last one closes the stage context (a fresh one is made at the next ▶ tap). */
+export function releaseStageAudio(): void {
+  holders = Math.max(0, holders - 1)
+  if (holders === 0) dropContext('player-unmounted')
+}
+
+/** The entry bundle this page runs (diagnostics: an old tab keeps the bundle of the build it was opened with). */
+export function stageBuild(): string {
+  try {
+    const src = typeof document === 'undefined' ? '' : document.querySelector<HTMLScriptElement>('script[type="module"][src*="/assets/index-"]')?.getAttribute('src') || ''
+    return /index-([\w-]+)\.js/.exec(src)?.[1] ?? 'dev'
+  } catch { return 'unknown' }
+}
 
 type ContextOptions = { latencyHint?: string; sampleRate?: number }
 type ContextClass = new (options?: ContextOptions) => ContextLike
@@ -127,13 +168,15 @@ export function unlockStageAudio(): boolean {
   const Context = contextClass()
   if (!Context) return false
   try {
-    if (!ctx || ctx.state === 'closed') ctx = createContext(Context)
+    // iOS may leave a context `interrupted` (another app / call / Siri took the audio session) or closed.
+    if (ctx && ctx.state !== 'running' && ctx.state !== 'suspended') dropContext('state-' + ctx.state)
+    if (!ctx) ctx = createContext(Context)
     if (ctx.state !== 'running') { resumeRequested = true; void ctx.resume?.()?.catch?.(() => {}) }
     // The iOS unlock: one silent frame at the context's OWN rate (the old 22050 Hz buffer forced a resampler).
     const buffer = ctx.createBuffer?.(1, 1, ctx.sampleRate || STAGE_SAMPLE_RATE)
     const source = ctx.createBufferSource?.()
     if (buffer && source) { source.buffer = buffer; source.connect(ctx.destination); source.start(0) }
-    stageLog('audio:unlock', { state: ctx.state, sampleRate: ctx.sampleRate ?? null, profile })
+    stageLog('audio:unlock', { state: ctx.state, sampleRate: ctx.sampleRate ?? null, profile, build: stageBuild(), holders })
     return true
   } catch {
     return !!ctx
@@ -148,6 +191,9 @@ export function stageAudioState(): string {
 export function resetStageAudioForTests(): void {
   ctx = null
   resumeRequested = false
+  routes = new WeakMap()
+  graph = []
+  holders = 0
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, Math.max(0, ms)))
@@ -169,6 +215,7 @@ export function routeThroughGain(media: HTMLMediaElement | null | undefined, lab
     const node = context.createGain()
     source.connect(node)
     node.connect(context.destination)
+    graph.push(source as { disconnect?(): unknown }, node as { disconnect?(): unknown })
     const start = typeof node.gain.value === 'number' ? node.gain.value : 1
     let level = start
     // Our own model of what the gain does: AudioParam.value lags behind the schedule until the render thread runs (the
