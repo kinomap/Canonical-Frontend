@@ -17,7 +17,7 @@
  */
 import { browserDecodes, containerRisk, unsupportedCodecs } from '@/lib/browserCodecs'
 import { introClock } from '@/lib/cinemaIntro'
-import { parseMediaPlaylist } from '@/lib/hlsPrewarm'
+import { parseMediaPlaylist, segmentIndexAt } from '@/lib/hlsPrewarm'
 import type { MobilePlatform } from '@/lib/mobilePlaybackPath'
 import { stageLog } from '@/lib/mobileStageLog'
 
@@ -177,6 +177,21 @@ export function hlsFailureFatal(status: number, progressivePlayable: boolean): b
 
 export type HlsProbe = { state: 'ready' | 'failed' | 'skipped'; status: number }
 
+/**
+ * 0.5.7.12 (mobile torrents): which honest screen a refused HLS start gets. 'busy' only for a really loaded node
+ * (503 hls_capacity / hls_busy, 429, the ticket's hls_reason capacity / transcode_busy); everything else (504, 502,
+ * a network drop, a stale node heartbeat, HLS off) is 'timeout' — never a false «занято».
+ */
+export function hlsStartIssue(status: number, reason?: string | null): 'busy' | 'timeout' {
+  if (reason === 'capacity' || reason === 'transcode_busy') return 'busy'
+  if (reason) return 'timeout'
+  return status === 503 || status === 429 ? 'busy' : 'timeout'
+}
+/** 0.5.7.12: a start failure the phone cannot get past without a progressive file (iOS / WebKit with MKV / TS / AVI). */
+export function hlsStartFails(status: number): boolean {
+  return status === 429 || status >= 500
+}
+
 async function headers(url: string, signal: AbortSignal, fetcher: typeof fetch): Promise<number> {
   const controller = typeof AbortController === 'function' ? new AbortController() : null
   const stop = () => controller?.abort()
@@ -202,9 +217,19 @@ export async function probeHlsStart(url: string, signal: AbortSignal, fetcher: t
     const response = await fetcher(base.toString(), { credentials: 'omit', cache: 'no-store', signal })
     if (!response.ok) return { state: 'failed', status: response.status || -1 }
     const text = typeof response.text === 'function' ? await response.text().catch(() => '') : ''
-    const init = parseMediaPlaylist(String(text ?? '')).init
-    if (init && !signal.aborted) {
-      const status = await headers(new URL(init, base).toString(), signal, fetcher)
+    const playlist = parseMediaPlaylist(String(text ?? ''))
+    if (playlist.init && !signal.aborted) {
+      const status = await headers(new URL(playlist.init, base).toString(), signal, fetcher)
+      if (status) return { state: 'failed', status }
+    }
+    // 0.5.7.12: the first media segment the player asks for (EXT-X-START or 0) — a node that serves the playlist and
+    // the init but no media (502 hls_segment_missing / hls_transcode_failed, 504) is a failed start, found under the
+    // intro and before any /ads/prepare. Only the status is read: the node keeps the segment for the player.
+    const first = playlist.segments.length
+      ? playlist.segments[playlist.start !== null ? segmentIndexAt(playlist.segments, playlist.start) : 0]
+      : null
+    if (first && !signal.aborted) {
+      const status = await headers(new URL(first.uri, base).toString(), signal, fetcher)
       if (status) return { state: 'failed', status }
     }
     return { state: 'ready', status: 200 }

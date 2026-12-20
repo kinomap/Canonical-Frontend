@@ -115,9 +115,12 @@ describe('TorrentPlayer: the Play tap unlocks the film and the ad before any net
   // TZ «unified mobile player» Блок Б п.3: the film shell <video> stays pre-mounted (unlocked in the tap) — no stream on it.
   expect(w.get('[data-testid="torrent-video-wrap"] video').attributes('src')).toBeUndefined()
   expect(w.find('[data-testid="mobile-prestart"]').exists()).toBe(true)
-  expect(w.find('[role="alert"]').text()).toContain('Не удалось получить ссылку')
+  // 0.5.7.12 (TZ «mobile torrent unified» Блок А п.2): one honest notice inside the 16:9 stage with «Повторить»,
+  // never a raw text over the poster next to an active ▶.
+  expect(w.find('[data-testid="codec-notice"]').text()).toContain('Не удалось получить ссылку')
+  expect(w.find('.stage-status.stream-error').exists()).toBe(false)
   api.playbackTicket.mockImplementation(()=>new Promise(()=>{}))
-  await w.find('.browser-play').trigger('click')
+  await w.find('[data-testid="codec-notice-retry"]').trigger('click')
   expect(w.find('[data-testid="torrent-video-wrap"] video').exists()).toBe(true)
   expect(w.find('.stop-btn').exists()).toBe(false)
  })
@@ -200,9 +203,11 @@ describe('iPhone + MKV: prefer a playable MP4 of the same quality (DESIGN §1.5)
   device(IPHONE)
   expect(phonePlayablePick(mkv,[mkv,mp4720,mp4ac3],{},true)?.source_id).toBe('mkv')
  })
- it('Android (opens MKV) and desktop: never changed',()=>{
+ it('Android: MP4 + AAC first (0.5.7.12, no HLS slot); desktop: never changed',()=>{
   device(ANDROID)
-  expect(phonePlayablePick(mkv,[mkv,mp4],{},true)?.source_id).toBe('mkv')
+  // 0.5.7.12 (TZ «mobile torrent unified» Блок В): a ready MP4 + AAC of the same quality and voice plays without ffmpeg.
+  expect(phonePlayablePick(mkv,[mkv,mp4],{},true)?.source_id).toBe('mp4')
+  expect(phonePlayablePick(mkv,[mkv,mp4ac3],{},true)?.source_id).toBe('mkv')
   device(WINDOWS)
   expect(phonePlayablePick(mkv,[mkv,mp4],{},false)?.source_id).toBe('mkv')
  })

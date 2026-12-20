@@ -92,6 +92,8 @@ export type PlaybackTicket = {
   episode?: number | null
   hls_url?: string | null
   hls_available?: boolean
+  /** 0.5.7.12 phones: why HLS is unavailable (capacity | transcode_busy | stale_heartbeat | disabled). */
+  hls_reason?: 'capacity' | 'transcode_busy' | 'stale_heartbeat' | 'disabled' | string | null
 }
 export type MobilePlaybackTicketOptions = { mobile_hls?: boolean; needs_transcode?: boolean; start_seconds?: number }
 export type DesktopLaunch = { launch_id: string; deep_link: string; expires_at: string }

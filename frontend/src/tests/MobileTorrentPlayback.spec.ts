@@ -149,10 +149,12 @@ describe('Release 2: phones count the node\'s HLS as browser playback (TZ §1.B)
   expect(browserAudioRisk(ac3Only as any)).toBe('Dolby Digital (AC-3)')
   expect(audioOrdinal(ac3First as any,'ru:дубляж')).toBeNull()
  })
- it('iPhone with native HLS: an MKV release plays and the automatic pick no longer yields to MP4',()=>{
+ it('iPhone with native HLS: an MKV release plays; a ready MP4 + AAC of it still starts first (0.5.7.12)',()=>{
   phone(IPHONE);nativeHls()
   expect(releaseBrowserCompatible(mkvAac as any)).toBe(true)
-  expect(phonePlayablePick(mkvAac as any,[mkvAac,mp4Aac] as any,{},true)?.source_id).toBe('s-mkv')
+  expect(phonePlayablePick(mkvAac as any,[mkvAac] as any,{},true)?.source_id).toBe('s-mkv')
+  // 0.5.7.12 (TZ «mobile torrent unified» Блок В): MP4 + AAC needs no ffmpeg / HLS slot on the node.
+  expect(phonePlayablePick(mkvAac as any,[mkvAac,mp4Aac] as any,{},true)?.source_id).toBe('s-mp4')
  })
  it('iPhone without native HLS keeps the Release 1 MKV → MP4 yield',()=>{
   phone(IPHONE)

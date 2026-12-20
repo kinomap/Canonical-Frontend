@@ -16,7 +16,12 @@ export type SilentIssue = CodecKind
  * Phones only (TZ «unified mobile player» Блок Г): 'format' — the release can never show its picture on this
  * device (known before the intro); 'unavailable' — the node / server says the source is gone (404 / 410).
  */
-export type CompatibilityIssue = 'container' | 'codec' | 'pixel' | 'video' | 'audio' | 'hls-video' | 'format' | 'unavailable' | null
+/**
+ * 0.5.7.12 phones (mobile torrents only): 'busy' = the node for phones is really loaded (503 hls_capacity / hls_busy,
+ * hls_reason capacity / transcode_busy); 'timeout' = the release / node did not answer in time (504, 502, a network
+ * drop, hls_reason stale_heartbeat / disabled); 'limit' = 409 CONCURRENT_STREAM_LIMIT.
+ */
+export type CompatibilityIssue = 'container' | 'codec' | 'pixel' | 'video' | 'audio' | 'hls-video' | 'format' | 'unavailable' | 'busy' | 'timeout' | 'limit' | null
 
 type Hint = { re: RegExp; label: string; kind: CodecKind; mime: readonly string[]; audio?: string }
 
