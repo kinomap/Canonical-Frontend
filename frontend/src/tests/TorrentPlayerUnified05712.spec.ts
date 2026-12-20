@@ -3,7 +3,8 @@
  *  - the Мюнхгаузен case (playlist 200, init 200, segment 0 → 502) stops the start at once: one honest screen, the
  *    stream leaves the element, the ad container is never allowed to prepare (0 idle ad_deliveries);
  *  - hls_available=false: busy only for capacity / transcode_busy, timeout otherwise, never «Режим для телефона занят»;
- *  - iPhone: the film element only fetches metadata during the first INTRO_QUIET_MS of a start; Android is unchanged.
+ *  - 0.5.7.13 (owner: no artificial pause): `/ads/prepare` is allowed in the ▶ tap (t = 0) and the fatal start halts the
+ *    prepared ad at once; without an intro the iPhone's film element is never held (no INTRO_QUIET_MS any more).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
@@ -23,11 +24,12 @@ const HLS = 'https://torrent-node-1.scenrix.com/hls/token/main.m3u8'
 const STREAM = 'https://torrent-node-1.scenrix.com/stream/token'
 const path = { mode: 'hls' as const, caps: 'ac3,eac3', needsTranscode: false, audioOrdinal: 1 }
 const prepareSeen: boolean[] = []
+const halted = { count: 0 }
 const ads = defineComponent({
   props: { prepareAllowed: { type: Boolean, default: true } },
   setup(props, { expose }) {
     watchEffect(() => { prepareSeen.push(props.prepareAllowed) })
-    expose({ preroll: ref('none'), active: ref(false), busy: ref(false), playing: ref(false), blocked: ref(false), unlock() {}, restart() {}, halt() {}, tick() {}, async end() {} })
+    expose({ preroll: ref('none'), active: ref(false), busy: ref(false), playing: ref(false), blocked: ref(false), unlock() {}, restart() {}, halt() { halted.count++ }, tick() {}, async end() {} })
     return () => h('div')
   },
 })
@@ -47,6 +49,7 @@ async function start(ua: string, ticket: Record<string, unknown>, title = 'Tot s
 
 beforeEach(() => {
   prepareSeen.length = 0
+  halted.count = 0
   api.playbackTicket.mockReset()
   useNodeIntro({ enabled: false, targets: allTargets(false) })
   vi.spyOn(introClock, 'now').mockImplementation(() => (clock += MIN_INTRO_MS))
@@ -65,7 +68,10 @@ describe('TorrentPlayer 0.5.7.12 on phones', () => {
     expect(notice).toContain('Раздача слишком медленно отвечает')
     expect(notice).not.toContain('занят')
     expect(w.find('[data-testid="codec-notice-retry"]').exists()).toBe(true)
-    expect(prepareSeen.some(Boolean)).toBe(false)          // the pre-roll was never allowed to /ads/prepare
+    // 0.5.7.13: allowed in the tap (t = 0), then the fatal start stops it: halted, no longer allowed.
+    expect(prepareSeen.some(Boolean)).toBe(true)
+    expect(prepareSeen.at(-1)).toBe(false)
+    expect(halted.count).toBeGreaterThan(0)
     w.unmount()
   })
 
@@ -80,7 +86,8 @@ describe('TorrentPlayer 0.5.7.12 on phones', () => {
     expect(text).toContain('Раздача слишком медленно отвечает')
     expect(text).toContain('Другого подходящего качества для телефона сейчас нет')
     expect(stale.text()).not.toContain('Режим для телефона сейчас занят')
-    expect(prepareSeen.some(Boolean)).toBe(false)
+    expect(prepareSeen.at(-1)).toBe(false)
+    expect(halted.count).toBeGreaterThan(0)
     // «Повторить» runs the whole start again (a new ticket)
     await stale.get('[data-testid="codec-notice-retry"]').trigger('click')
     await flushPromises()
@@ -88,15 +95,14 @@ describe('TorrentPlayer 0.5.7.12 on phones', () => {
     stale.unmount()
   })
 
-  it('iPhone: the film only fetches metadata during the first moments of a start; Android unchanged', async () => {
+  it('0.5.7.13 iPhone without an intro: no pause, the film element is never held; Android unchanged', async () => {
     vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})))
     api.playbackTicket.mockImplementation(() => new Promise(() => {}))
     vi.stubGlobal('navigator', { userAgent: IPHONE, maxTouchPoints: 5 })
     const props: any = { access: true, accessError: false, kind: 'movie', tmdbId: 1, ready: true, choice: { source_id: 's' }, audioOrdinal: null, mobilePlaybackPath: path, sourceTitle: 'Film.mkv' }
     const ios = mount(Player, { ...options, props })
     await ios.get('.browser-play').trigger('click')
-    expect(ios.get('video.torrent-video').attributes('preload')).toBe('metadata')
-    await new Promise((done) => setTimeout(done, 1600))
+    await flushPromises()
     expect(ios.get('video.torrent-video').attributes('preload')).toBe('auto')
     ios.unmount()
     vi.stubGlobal('navigator', { userAgent: ANDROID, maxTouchPoints: 5 })

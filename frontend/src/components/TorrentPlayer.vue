@@ -114,15 +114,21 @@ const usingAndroidHls = computed(() => mobileHlsAllowed.value && mobilePlatform.
 /** 0.5.7.12: the phone stage of a torrent (never desktop, never the Smart TV portal). */
 const phoneUi = mobile && !isSmartTvClient()
 /**
- * 0.5.7.12 iPhone (TZ «mobile torrent unified» факт 6): the first moments of the intro belong to the intro alone —
- * the film's stream (src, HLS probe) starts INTRO_QUIET_MS after the tap and its element only fetches metadata
- * meanwhile, as the clean Telegram player does (VideoPlayer filmPreload): no full-speed download and decode next to
- * the intro's first sound on an A11 iPhone.
+ * 0.5.7.13 iPhone (TZ «mobile zero-delay startup» факт 2): the film's <video> never decodes under the intro — the rule of
+ * the clean Telegram player (VideoPlayer filmPreload, no autoplay under the intro). The 0.5.7.12 INTRO_QUIET_MS pause is
+ * gone: nothing of the network waits — the ticket, the HLS probe (plain fetch: playlist, init / first segment headers,
+ * no decoder) and `/ads/prepare` all start at the tap. The decoder is released when the intro leaves: Intro → Ad (the
+ * film is paused and buffers under the ad), Intro → Film (preload auto + play() at once, never waiting for frames).
  */
-const INTRO_QUIET_MS = 1500
-const introQuiet = ref(false)
-let introQuietTimer: ReturnType<typeof setTimeout> | undefined
-const filmPreload = computed(() => (introQuiet.value ? 'metadata' : 'auto'))
+const decoderHeld = ref(false)
+/** This start holds the decoder (iPhone stage with an intro): its no-ad exits start the film themselves. */
+let decoderHoldStart = false
+const filmPreload = computed(() => (decoderHeld.value ? 'metadata' : 'auto'))
+function releaseDecoder() {
+  if (!decoderHeld.value) return
+  decoderHeld.value = false
+  stageLog('film:decoder', { surface: 'torrent', held: false })
+}
 /** 0.5.7.12 phones: the server's / player's own sentence on a busy / timeout / limit notice. */
 const issueMessage = ref('')
 type HlsInstanceLike = {
@@ -370,8 +376,8 @@ const flow = createStageFlow('torrent')
  */
 let phoneGate: PhoneIntroGate | null = null
 /**
- * Phones (Блок Б п.3): `/ads/prepare` (an `ad_deliveries` row) only once the stream answered (first HLS bytes, the film's
- * metadata or frames) — a release refused under the intro (415 / 404 / 422) never leaves an idle delivery behind.
+ * Phones: `/ads/prepare` (an `ad_deliveries` row). 0.5.7.13: allowed in the ▶ tap itself (t = 0, startPlayback) — the
+ * later calls below (probe / metadata / frames / intro exit) are no-ops kept for the desktop-free shared flow log.
  */
 const adPrepareAllowed = ref(!mobile)
 function allowAdPrepare(source: string) {
@@ -627,13 +633,6 @@ async function setTicketSource(ticket: PlaybackTicket, id: number, resume = 0, l
     refuseProgressive(503, ticket.hls_reason ?? null)
     return
   }
-  if (phoneUi && mobilePlatform.value === 'ios' && resume === 0 && launching.value && introOn && !introGone.value) {
-    const quiet = INTRO_QUIET_MS - (introClock.now() - introStart)
-    if (quiet > 0) {
-      await new Promise((done) => setTimeout(done, quiet))
-      if (id !== launchId) return
-    }
-  }
   if (wantsHls && ticket.hls_available && ticket.hls_url) {
     const url = withHlsOptions(ticket.hls_url, props.mobilePlaybackPath?.audioOrdinal, props.mobilePlaybackPath?.caps ?? '', resume)
     resumeAt = resume > 0 ? resume : null
@@ -707,18 +706,20 @@ async function startPlayback(force = false) {
   issueMessage.value = ''
   streamError.value = ''
   streamLoading.value = true
-  if (phoneUi && mobilePlatform.value === 'ios') {
-    clearTimeout(introQuietTimer)
-    introQuiet.value = true
-    introQuietTimer = setTimeout(() => { introQuiet.value = false }, INTRO_QUIET_MS)
-  }
+  decoderHeld.value = false
+  decoderHoldStart = false
   // Phones: the box (film + ad elements) mounts at the tap with a fresh ad plan and is unlocked in it;
   // desktop keeps its order (fresh plan once launching, below).
   // The pre-mounted film shell and the stage AudioContext are unlocked synchronously in the tap; the ad element
   // (mounted by this tap) once more on the same task's microtask.
   // The ad container is pre-mounted (manual) on phones: its new plan starts once the props of this start rendered.
   if (mobile) {
-    resetAds(); adPrepareAllowed.value = false; starting.value = true; unlockStageAudio(); unlockMedia(); flow.begin(); coverStage(id)
+    resetAds(); starting.value = true; unlockStageAudio(); unlockMedia(); flow.begin()
+    // 0.5.7.13 (TZ «zero-delay startup» п.3.1): `/ads/prepare` runs at t = 0 like the KINOSOTA Player (app.py
+    // _prepare_preroll), never after the film's playlist / init / first segment. A rare failed start leaves one idle
+    // delivery (the owner's explicit trade-off); the intro and the ad are stopped at once (stopPlayback → halt()).
+    adPrepareAllowed.value = true; flow.allowPrepare(); stageLog('ad:prepare-allowed', { surface: 'torrent', source: 'tap' })
+    coverStage(id)
     void nextTick(() => { if (id === launchId) adsRef.value?.restart?.() })
   }
   // A known «on» starts the intro at once (the Play click keeps its user gesture); only a cached «off» waits
@@ -732,6 +733,9 @@ async function startPlayback(force = false) {
   }
   starting.value = false
   introOn = introEnabledFor(introConfig.value, 'browser_torrents')
+  // iPhone stage with an intro: the film's decoder waits for the intro to leave (see decoderHeld).
+  decoderHoldStart = phoneUi && mobilePlatform.value === 'ios' && introOn
+  decoderHeld.value = decoderHoldStart
   refusedReady = false
   launching.value = true
   waitingFilm.value = false
@@ -758,6 +762,11 @@ async function startPlayback(force = false) {
   if (cachedOn) void configured.then(() => {
     if (id !== launchId || !launching.value || introGone.value || !introOn || introEnabledFor(introConfig.value, 'browser_torrents')) return
     introOn = false; clearTimeout(introHold); introHold = undefined
+    if (decoderHeld.value) {
+      releaseDecoder(); decoderHoldStart = false
+      const v = video.value
+      if (v && streamUrl.value) playFilm(v, () => autoplayRefused(v))
+    }
     handoff()
   })
   filmLimit = setTimeout(() => {
@@ -814,8 +823,8 @@ function retryStart() {
 }
 function stopPlayback() {
   launchId++
-  clearTimeout(introQuietTimer)
-  introQuiet.value = false
+  decoderHeld.value = false
+  decoderHoldStart = false
   destroyHls()
   usingHls.value = false
   hlsFallbackUsed.value = false
@@ -1133,8 +1142,14 @@ function onMetadata() {
   // real playback (onTime / picture), since iOS native HLS has no size before its first decoded frame.
   if (!mobile && !ignoreSilent && missingPicture(v)) return silent('video')
   if (!launching.value) return
-  // Phones: the film's metadata = its first bytes are in; the pre-roll may now be prepared.
+  // Phones: the film's metadata = its first bytes are in.
   allowAdPrepare('metadata')
+  if (decoderHeld.value) {
+    // 0.5.7.13 iPhone: never play() under the intro (the decode crackled the intro's sound); the intro may leave now.
+    flow.firstBytes('metadata')
+    handoff()
+    return
+  }
   // Silent under the intro until the dissolve brings the sound in; started explicitly next to `autoplay`.
   try { v.volume = 0 } catch { /* read-only volume (iOS) */ }
   // The pre-roll is on screen: the film stays paused under it (the ad container resumes it).
@@ -1175,6 +1190,14 @@ function handoff() {
   } else if (!filmReady() && !(!adsRequested.value && adsRef.value?.preroll === 'ready')) return
   waitingFilm.value = false
   if (adsSettled.value || (!adsRequested.value && adsRef.value?.preroll === 'none')) {
+    // 0.5.7.13 iPhone, Intro → Film without an ad: the bytes are warm (probe / metadata) and a held decoder makes no
+    // frames — the intro starts its fade and the decoder starts at the same moment (preload auto + play()).
+    if (v && decoderHeld.value && !refusedReady) {
+      clearTimeout(adWait)
+      adsSettled.value = true
+      startHeldFilm(v)
+      return
+    }
     // No pre-roll: Intro (>= 5 s, and on for as long as the film needs) → film, as soon as it has frames.
     if (v && filmWarm) {
       clearTimeout(adWait)
@@ -1193,6 +1216,8 @@ function handoff() {
   if (adsRequested.value) return
   // Intro (>= 5 s) → Pre-roll: the film holds (paused, muted) while the ad container takes over.
   if (v) holdFilm(v)
+  // 0.5.7.13 iPhone: the decoder is free from now on (paused: pause() above cleared autoplay; the node warms below).
+  releaseDecoder()
   // Phones on HLS: the node prepares the film's first segment while the ad plays (it buffers under the ad).
   if (mobile && usingHls.value && streamUrl.value) startHlsPrewarm(streamUrl.value)
   flow.mark('intro:leave', { to: 'ad' })
@@ -1205,7 +1230,7 @@ function handoff() {
 /** Phones: may the intro give way now (Intro → Ad / Intro → Film)? A fatal start never waits (it is stopped elsewhere). */
 function phoneIntroOpen(gate: PhoneIntroGate): boolean {
   const preroll = adsSettled.value ? 'none' : (adsRef.value?.preroll ?? 'none')
-  const decision = gate.decide({ bytesReady: flow.bytesReady || refusedReady, framesReady: filmWarm || refusedReady, preroll, clipEnded, fatal: !!flow.fatalReason, needFrames: true })
+  const decision = gate.decide({ bytesReady: flow.bytesReady || refusedReady, framesReady: filmWarm || refusedReady, preroll, clipEnded, fatal: !!flow.fatalReason, needFrames: !decoderHeld.value, adWithoutBytes: true })
   if (decision === 'to-ad' || decision === 'to-film') { allowAdPrepare('intro-exit'); return true }
   return false
 }
@@ -1221,8 +1246,17 @@ function onAdsSettled() {
   // No ad was shown: the intro dissolves into the film (as soon as it has frames).
   if (!filmWarm) {
     if (refusedReady) { launching.value = false; unmuteFilm(v) }
+    // 0.5.7.13 iPhone: the decoder was held under the intro, so there are no frames to wait for — start it now.
+    else if (decoderHoldStart) startHeldFilm(v)
     return
   }
+  playFilm(v, () => autoplayRefused(v))
+  revealFilm(v)
+}
+/** 0.5.7.13 iPhone, Intro → Film: the held decoder starts together with the intro's fade (no artificial wait). */
+function startHeldFilm(v: HTMLVideoElement) {
+  releaseDecoder()
+  flow.mark('film:start', { from: 'intro' })
   playFilm(v, () => autoplayRefused(v))
   revealFilm(v)
 }
@@ -1421,9 +1455,11 @@ function onStageTap() {
   void playInBrowser()
 }
 onBeforeUnmount(() => { veil?.dispose(); clearTimeout(veilGuard); clearTimeout(stageSafety); destroyHls(); clearTimeout(soundGuard); clearTimeout(adWait); clearTimeout(adReveal); clearTimeout(introHold); releaseHold(); clearInterval(stallTimer); recovery.dispose(); finishAttempt(false) })
-onBeforeUnmount(() => { hlsProbeAbort?.abort(); seekIndicator.dispose(); clearTimeout(introQuietTimer) })
+onBeforeUnmount(() => { hlsProbeAbort?.abort(); seekIndicator.dispose() })
 watch(pickedFatal, (on) => { if (on) stageLog('flow:fatal-on-pick', { surface: 'torrent', reason: phoneVerdict.value?.reason }) }, { immediate: true })
-defineExpose({ startPlayback, playInBrowser })
+/** 0.5.7.13: something runs on the stage (intro, ad or film) — the page's stage-nav guard is armed only then. */
+const stageActive = computed(() => !!streamUrl.value || launching.value || starting.value)
+defineExpose({ startPlayback, playInBrowser, stageActive })
 </script>
 <template>
   <section v-if="visible" ref="root" class="torrent-player" :class="{ 'is-mobile': mobile }" data-testid="torrent-player" aria-label="Плеер фильма">
@@ -1447,7 +1483,7 @@ defineExpose({ startPlayback, playInBrowser })
           :muted="filmMuted"
           :src="usingAndroidHls ? undefined : (streamUrl || undefined)"
           :controls="stage === 'film'"
-          autoplay
+          :autoplay="!decoderHeld"
           playsinline
           :preload="filmPreload"
           class="torrent-video"
