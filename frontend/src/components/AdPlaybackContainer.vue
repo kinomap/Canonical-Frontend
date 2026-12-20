@@ -7,7 +7,9 @@ import { exitFilmFullscreen, type StageVeil } from '@/lib/stageVeil'
 // iOS 15 has no AbortSignal.timeout (Safari 16+): it threw before the first ad request (TZ Block 1).
 import { timeoutSignal } from '@/lib/mobileCompat'
 // TZ «unified mobile player» Блок Б п.2 (phones): the ad's sound fades in / out through the stage GainNode.
-import { AD_FADE_IN_MS, AD_FADE_OUT_MS, fadeMedia, resumeFilmFaded, routeThroughGain } from '@/lib/mobileAudioFade'
+// iOS / iPadOS WebKit phones (0.5.7.11): routeThroughGain refuses there (no MediaElementAudioSourceNode): the ad plays
+// its own sound natively, its soft start / end are baked into the file by the Media Node (kinomap-node 2.5.1 afade).
+import { AD_FADE_IN_MS, AD_FADE_OUT_MS, fadeMedia, iosStagePhone, releasePlaybackSession, resumeFilmFaded, routeThroughGain } from '@/lib/mobileAudioFade'
 import { stageLog } from '@/lib/mobileStageLog'
 /**
  * surface: where this playback happens (Ad Studio «Среды показа»); the plan holds only ads enabled there.
@@ -222,7 +224,7 @@ function tick(){
  if(next&&prepared?.id!==next.id)void preload(next)
 }
 async function end(){await running;if(disposed)return;const duration=props.main?.duration||Infinity;await (running=run([...pendingCues(cues,played,duration,duration),...cues.filter(c=>c.kind==='post'&&!played.has(c.id))],generation))}
-function onPlaying(){blocked.value=false;if(!active.value)return;playing.value=true;arm();props.veil?.lift();if(mobile){stageLog('ad:playing',{fadeInMs:AD_FADE_IN_MS});void fadeMedia(media.value,1,AD_FADE_IN_MS,'ad')}if(!started){started=true;void event('impression');emit('started')}}
+function onPlaying(){blocked.value=false;if(!active.value)return;playing.value=true;arm();props.veil?.lift();if(mobile){const ios=iosStagePhone();if(ios)releasePlaybackSession('ad-playing');stageLog('ad:playing',{fadeInMs:AD_FADE_IN_MS,path:ios?'native':'gain',baked:ios});void fadeMedia(media.value,1,AD_FADE_IN_MS,'ad')}if(!started){started=true;void event('impression');emit('started')}}
 /** Phones: the sound starts fading out over the last AD_FADE_OUT_MS of the creative (never cut at 100 %). */
 let tailFade=false
 function progress(){elapsed.value=media.value?.currentTime||0;if(!media.value?.paused)arm()

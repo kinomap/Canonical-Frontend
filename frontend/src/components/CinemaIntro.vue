@@ -16,7 +16,9 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { tr } from '@/i18n'
 import { DISSOLVE_MS, HOLD_LEAD_S, attachIntroAudio, introConfig, introEnabledFor, introSources, loadIntroConfig, prefersReducedMotion, startIntro, type IntroAudio, type IntroConfig, type IntroStart, type IntroTarget } from '@/lib/cinemaIntro'
 // Phones (TZ «unified mobile player» Блок Б п.2): the intro goes into the stage AudioContext unlocked in the ▶ tap.
-import { fadeMedia, routeThroughGain } from '@/lib/mobileAudioFade'
+import { fadeMedia, iosStagePhone, releasePlaybackSession, routeThroughGain } from '@/lib/mobileAudioFade'
+// iOS / iPadOS WebKit phones (0.5.7.11): never a MediaElementAudioSourceNode; the intro's sound is a decoded buffer.
+import { attachIntroBuffer, type IntroBufferAudio } from '@/lib/introBufferAudio'
 import { mobileStageEnabled, stageLog } from '@/lib/mobileStageLog'
 
 /** `target`: the playback surface; the intro plays only where the admin enabled it. */
@@ -34,7 +36,7 @@ const enabled = computed(() => !!config.value.video_url && (props.target ? intro
  * Phones on iOS / iPadOS WebKit (0.5.7.9): the H.264 + AAC 48 kHz mp4 only — never a WebM (VP9 + Opus) candidate first
  * for AVPlayer (the clip it really picked is logged in `intro:start`). Everyone else keeps WebM, then mp4.
  */
-const iosPhone = mobileStageEnabled() && typeof navigator !== 'undefined' && (/iP(hone|ad|od)/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && (navigator.maxTouchPoints || 0) > 1))
+const iosPhone = iosStagePhone()
 const sources = computed(() => (iosPhone ? introSources(config.value).filter((source) => source.type === 'video/mp4') : introSources(config.value)))
 const poster = computed(() => config.value.poster_url)
 const backdrop = computed(() => (poster.value ? { backgroundImage: `url('${poster.value}')` } : undefined))
@@ -43,14 +45,23 @@ const holding = ref(false)
 /** The browser started the intro muted (strict autoplay policy): a visible control brings the sound in. */
 const soundBlocked = ref(false)
 let audio: IntroAudio | null = null
+/** iOS phones, `buffer` mode: the AudioBufferSourceNode player that follows this clip (the clip itself is muted). */
+let buffered: IntroBufferAudio | null = null
 let begun = false
 let ending: Promise<void> | null = null
+
+/** iOS `buffer` path: the clip plays muted (its sound is the buffer); a refused play leaves the poster, never black. */
+async function startMuted(media: HTMLMediaElement): Promise<IntroStart> {
+  media.muted = true
+  try { await media.play(); return 'sound' } catch { return 'blocked' }
+}
 
 async function begin() {
   const media = video.value
   if (!media || still || !enabled.value || begun) return
   begun = true
   frozen.value = introConfig.value
+  if (iosPhone) return beginIos(media)
   const route = mobileStageEnabled() ? routeThroughGain(media, 'intro') : null
   // Phones without a route (profile `native`, no CORS): never a second, private AudioContext (it was born suspended in
   // iOS and returned a fake 900 ms `volume` ramp on a read-only volume) — a writable volume fades (Android), iOS is
@@ -60,6 +71,31 @@ async function begin() {
   stageLog('intro:start', { result, gain: !!route, clip: /\.webm(?:[?#]|$)/i.test(media.currentSrc || '') ? 'webm' : 'mp4' })
   // A strict autoplay policy started the intro muted: the viewer's next gesture brings the sound in.
   if (result === 'muted') { soundBlocked.value = true; armUnmute(media) }
+  emit('started', result)
+}
+
+/**
+ * iOS / iPadOS WebKit phones (0.5.7.11): `buffer` (the decoded intro audio is ready and the stage context was unlocked
+ * in the ▶ tap) plays the clip muted and its sound through AudioBufferSourceNode → GainNode, so it fades out before the
+ * ad / film; anything else is the honest `native` path: the clip's own sound, no fade (iOS volume is read-only).
+ */
+async function beginIos(media: HTMLVideoElement) {
+  const decision = attachIntroBuffer(media, frozen.value)
+  stageLog('intro:audio', decision.path === 'buffer' ? { path: 'buffer' } : { path: 'native', reason: decision.reason })
+  let result: IntroStart
+  if (decision.path === 'buffer') {
+    const player = decision
+    buffered = player
+    audio = { webAudio: true, fadeOut: (ms: number) => player.fadeOut(ms).finally(() => releasePlaybackSession('intro-faded')) }
+    result = await startMuted(media)
+    if (result === 'blocked') { player.dispose(); buffered = null; releasePlaybackSession('intro-blocked') }
+  } else {
+    releasePlaybackSession('intro-native')
+    audio = { webAudio: false, fadeOut: (ms: number) => fadeMedia(media, 0, ms, 'intro') }
+    result = await startIntro(media)
+  }
+  stageLog('intro:start', { result, gain: false, path: buffered ? 'buffer' : 'native', clip: /\.webm(?:[?#]|$)/i.test(media.currentSrc || '') ? 'webm' : 'mp4' })
+  if (result === 'muted' && !buffered) { soundBlocked.value = true; armUnmute(media) }
   emit('started', result)
 }
 
@@ -108,7 +144,7 @@ onMounted(() => {
   void loadIntroConfig()
   if (props.active) void begin()
 })
-onBeforeUnmount(() => { disarmUnmute?.(); void end() })
+onBeforeUnmount(() => { disarmUnmute?.(); void end().finally(() => { buffered?.dispose(); buffered = null; if (iosPhone) releasePlaybackSession('intro-unmounted') }) })
 defineExpose({ end, enabled, holding, soundBlocked })
 </script>
 

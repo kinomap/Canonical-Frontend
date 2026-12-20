@@ -9,11 +9,13 @@ import videoSource from '@/components/VideoPlayer.vue?raw'
 import torrentSource from '@/components/TorrentPlayer.vue?raw'
 import appSource from '@/App.vue?raw'
 import routerSource from '@/router/index.ts?raw'
-import { releaseStageAudio, resetStageAudioForTests, retainStageAudio, routeThroughGain, unlockStageAudio } from '@/lib/mobileAudioFade'
+import { adoptStageNode, releaseStageAudio, resetStageAudioForTests, retainStageAudio, routeThroughGain, unlockStageAudio } from '@/lib/mobileAudioFade'
 import { BUILD_CHECK_MIN_MS, buildIsStale, checkBuild, liveEntry, resetBuildFreshnessForTests, runningEntry } from '@/lib/buildFreshness'
 import { clearStageLog, stageLogEntries } from '@/lib/mobileStageLog'
 
 const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_7_10 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1'
+// 0.5.7.11: element routes (MediaElementAudioSource) exist on Android phones only; iPhones never build one.
+const ANDROID = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
 
 class Ctx {
   static made: Ctx[] = []
@@ -49,6 +51,7 @@ afterEach(() => {
 
 describe('a fresh stage AudioContext per viewing page (SPA = cold load)', () => {
   it('the last player unmounting closes the context and disconnects its graph; the next tap builds a new one', () => {
+    vi.stubGlobal('navigator', { ...navigator, userAgent: ANDROID, maxTouchPoints: 5 })
     retainStageAudio()
     unlockStageAudio()
     routeThroughGain(cors(), 'intro')
@@ -63,6 +66,17 @@ describe('a fresh stage AudioContext per viewing page (SPA = cold load)', () => 
     expect(Ctx.made).toHaveLength(2)
     const intro = cors()
     expect(routeThroughGain(intro, 'intro')).not.toBeNull()
+  })
+  it('iPhone: no element is ever routed into the fresh context; a node adopted by the buffered intro goes with it', () => {
+    retainStageAudio()
+    unlockStageAudio()
+    expect(routeThroughGain(cors(), 'intro')).toBeNull()
+    expect(events('audio:route-refused').at(-1)).toMatchObject({ media: 'intro', reason: 'ios-webkit' })
+    const node = Ctx.made[0].createGain()
+    adoptStageNode(node)
+    releaseStageAudio()
+    expect(Ctx.made[0].closed).toBe(1)
+    expect(Ctx.made[0].disconnected).toBe(1)
   })
   it('while another phone player is still mounted the context stays (its routed elements keep their sound)', () => {
     retainStageAudio(); retainStageAudio()

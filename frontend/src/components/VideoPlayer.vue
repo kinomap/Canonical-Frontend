@@ -13,6 +13,8 @@ import { isSmartTvClient } from '@/lib/tvClient'
 // TZ «unified mobile player» (phones only): the shared intro-exit gate, «Загрузка фрагмента…», stage audio fades.
 import { createPhoneIntroGate, createSeekIndicator, stageLog, type PhoneIntroGate } from '@/lib/mobileStageFlow'
 import { INTRO_FADE_OUT_MS, fadeMedia, releaseStageAudio, retainStageAudio, routeThroughGain, unlockStageAudio, volumeWritable } from '@/lib/mobileAudioFade'
+// iOS phones (0.5.7.11): the intro's audio-only file is fetched + decoded when the page opens, ready at the ▶ tap.
+import { warmIntroAudio } from '@/lib/introBufferAudio'
 import { computed, nextTick, ref, onMounted, onBeforeUnmount, watch } from 'vue'
 
 const props = withDefaults(defineProps<{
@@ -937,7 +939,7 @@ function onHistoryVisibility(){if(document.visibilityState==='hidden')void saveH
 
 onMounted(() => {
   // Fresh admin intro targets before «Смотреть»: the player mounts with the details page, long before the stream URL.
-  void loadIntroConfig()
+  void loadIntroConfig().then((config) => { if (mobileUi) void warmIntroAudio(config) }, () => {})
   trafficTimer=setInterval(()=>{if(trafficTick%2===0&&filmPlayed&&!adsRef.value?.busy&&recovery.check()){reconnecting.value=true;logRecovery('stream dropped',{reason:'stall',position:Math.round(recovery.position)})}if((isPlaying.value||historySaveError.value)&&!adsRef.value?.busy&&Date.now()-lastHistorySave>=5000)void saveHistory();sampleTraffic();if(++trafficTick%15===0)void sendTraffic()},1000)
   window.addEventListener('pagehide',onTrafficPageHide)
   document.addEventListener('visibilitychange',onHistoryVisibility)

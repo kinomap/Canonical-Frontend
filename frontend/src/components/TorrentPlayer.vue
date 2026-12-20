@@ -52,6 +52,8 @@ import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, fadeInF
 // TZ «unified mobile player» (phones only): the shared stage orchestrator, the gain manager and the stage log.
 import { createPhoneIntroGate, createSeekIndicator, createStageFlow, hlsFailureFatal, phoneReleaseVerdict, probeHlsStart, stageLog, withVideoCodecs, type PhoneIntroGate, type ReleaseMedia } from '@/lib/mobileStageFlow'
 import { INTRO_FADE_OUT_MS, unlockStageAudio, isFadingIn, releaseStageAudio, retainStageAudio } from '@/lib/mobileAudioFade'
+// iOS phones (0.5.7.11): the intro's audio-only file is fetched + decoded when the page opens, ready at the ▶ tap.
+import { warmIntroAudio } from '@/lib/introBufferAudio'
 const props = withDefaults(defineProps<{
   access: boolean | null
   accessError: boolean
@@ -634,7 +636,7 @@ function stopHlsPrewarm() {
 let introAnswered = false
 // Phones (0.5.7.9b): the stage AudioContext lives while this player is mounted (fresh context per page, see VideoPlayer).
 if (mobile) { onMounted(retainStageAudio); onBeforeUnmount(releaseStageAudio) }
-if (mobile) onMounted(() => { void loadIntroConfig().then(() => { introAnswered = true }, () => { introAnswered = true }) })
+if (mobile) onMounted(() => { void loadIntroConfig().then((config) => { introAnswered = true; void warmIntroAudio(config) }, () => { introAnswered = true }) })
 /** WebKit pauses an autoplayed video that turns audible without a user gesture within a moment. */
 const SOUND_GUARD_MS = 250
 let soundGuard: ReturnType<typeof setTimeout> | undefined

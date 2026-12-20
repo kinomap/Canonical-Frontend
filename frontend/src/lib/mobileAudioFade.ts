@@ -31,9 +31,22 @@
  *   second fade to the same target (the ad's tail fade, then its `ended`) joins the running one instead of restarting;
  * - a profile switch for the owner's A/B on the real phone (`?stageAudio=native|gain|reset`, kept in localStorage):
  *   `native` never builds a MediaElementAudioSource (honest `path: 'none'` fades on iOS), `gain` is the default.
+ *
+ * Release 0.5.7.11 (owner on the physical iPhone 8 Plus: `?stageAudio=native` clean, the default Web Audio route still
+ * crackling after 0.5.7.9 and 0.5.7.10): on iOS / iPadOS WebKit phones (`iosStagePhone()`) a MediaElementAudioSourceNode
+ * is NEVER built any more — not for the intro, not for the ad, not for the film, whatever the profile says
+ * (`routeThroughGain` refuses, logged `audio:route-refused`). Their stage audio mode (`stageAudioMode()`) is:
+ *   - `buffer` (default, also `?stageAudio=reset` / a stored `gain`): the intro's sound is a decoded AudioBuffer
+ *     (introBufferAudio.ts: AudioBufferSourceNode → GainNode, the clip `muted`) and fades out; the ad plays its own
+ *     sound natively with the fades baked into the file by the Media Node (kinomap-node 2.5.1 `afade`);
+ *   - `native` (`?stageAudio=native`): no Web Audio at all, every layer plays its own sound (A/B reference).
+ * In `buffer` mode the ▶ tap also starts a silent, looping, unmuted HTML <audio> (generated in the page, no network)
+ * until the intro's sound is over: iOS then keeps the page in its media-playback audio session, so the buffered intro
+ * is not silenced by the ring / silent switch (Web Audio alone is «ambient» there) and the session does not switch
+ * category at the intro → ad joint. Android phones keep the `gain` route of 0.5.7.10 unchanged.
  */
 import { corsClean, fadeInCurve, fadeOutCurve, rampVolume } from '@/lib/cinemaIntro'
-import { stageLog } from '@/lib/mobileStageLog'
+import { mobileStageEnabled, stageLog } from '@/lib/mobileStageLog'
 
 /** Intro audio fade-out before it is paused / unmounted (600–900 ms, the visual fade runs with it). */
 export const INTRO_FADE_OUT_MS = 750
@@ -65,6 +78,28 @@ export function stageAudioProfile(): StageAudioProfile {
   } catch {
     return 'gain'
   }
+}
+
+/**
+ * iPhone / iPod / iPad (also iPadOS posing as a Mac) inside the phone stage (`isMobileBrowser() && !isSmartTvClient()`):
+ * every browser there is WebKit, and its MediaElementAudioSourceNode crackles (0.5.7.11).
+ */
+export function iosStagePhone(): boolean {
+  try {
+    if (!mobileStageEnabled() || typeof navigator === 'undefined') return false
+    const ua = navigator.userAgent || ''
+    return /iP(hone|ad|od)/.test(ua) || (/Macintosh/.test(ua) && (navigator.maxTouchPoints || 0) > 1)
+  } catch {
+    return false
+  }
+}
+
+export type StageAudioMode = 'gain' | 'buffer' | 'native'
+/** What the stage really does on this device: iOS phones never `gain` (see the 0.5.7.11 note above). */
+export function stageAudioMode(): StageAudioMode {
+  const profile = stageAudioProfile()
+  if (profile === 'native') return 'native'
+  return iosStagePhone() ? 'buffer' : 'gain'
 }
 
 type GainParam = {
@@ -112,11 +147,61 @@ let graph: { disconnect?(): unknown }[] = []
  */
 let holders = 0
 
+/** iOS `buffer` mode: the silent unmuted HTML <audio> that keeps the media-playback audio session (see above). */
+let sessionHold: HTMLAudioElement | null = null
+let silentUrl: string | null = null
+let holdTimer: ReturnType<typeof setTimeout> | undefined
+/** The hold never outlives the intro's sound (a 15 s clip): no intro, no buffer → it ends by itself. */
+export const SESSION_HOLD_MAX_MS = 30_000
+function silentWavUrl(): string | null {
+  if (silentUrl) return silentUrl
+  try {
+    const rate = STAGE_SAMPLE_RATE, frames = rate / 2, bytes = frames * 2
+    const view = new DataView(new ArrayBuffer(44 + bytes))
+    const text = (at: number, s: string) => { for (let i = 0; i < s.length; i++) view.setUint8(at + i, s.charCodeAt(i)) }
+    text(0, 'RIFF'); view.setUint32(4, 36 + bytes, true); text(8, 'WAVE'); text(12, 'fmt ')
+    view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true); view.setUint32(24, rate, true)
+    view.setUint32(28, rate * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true); text(36, 'data'); view.setUint32(40, bytes, true)
+    silentUrl = URL.createObjectURL(new Blob([view.buffer], { type: 'audio/wav' }))
+    return silentUrl
+  } catch { return null }
+}
+/** Inside the ▶ tap only (iOS `buffer` mode). Never throws; a refused play() simply leaves no hold. */
+function holdPlaybackSession(): void {
+  if (sessionHold || typeof Audio === 'undefined') return
+  const url = silentWavUrl()
+  if (!url) return
+  try {
+    const el = new Audio()
+    el.loop = true
+    el.preload = 'auto'
+    el.setAttribute('playsinline', '')
+    el.setAttribute('x-webkit-airplay', 'deny')
+    el.src = url
+    sessionHold = el
+    clearTimeout(holdTimer)
+    holdTimer = setTimeout(() => releasePlaybackSession('timeout'), SESSION_HOLD_MAX_MS)
+    const played = el.play() as Promise<void> | undefined
+    played?.catch?.(() => { if (sessionHold === el) sessionHold = null; stageLog('audio:session', { hold: false, reason: 'refused' }) })
+    stageLog('audio:session', { hold: true })
+  } catch { sessionHold = null }
+}
+/** The intro's buffered sound is over (or never started): the hold ends, the ad / film own the session from now on. */
+export function releasePlaybackSession(reason = 'intro-done'): void {
+  const el = sessionHold
+  sessionHold = null
+  clearTimeout(holdTimer)
+  if (!el) return
+  try { el.pause(); el.removeAttribute('src'); el.load() } catch { /* jsdom */ }
+  stageLog('audio:session', { hold: false, reason })
+}
+
 function dropContext(reason: string): void {
   const old = ctx
   ctx = null
   resumeRequested = false
   routes = new WeakMap()
+  releasePlaybackSession(reason)
   for (const node of graph.splice(0)) { try { node.disconnect?.() } catch { /* already gone */ } }
   if (!old) return
   stageLog('audio:close', { reason, state: old.state })
@@ -164,7 +249,8 @@ function createContext(Context: ContextClass): ContextLike {
  */
 export function unlockStageAudio(): boolean {
   const profile = stageAudioProfile()
-  if (profile === 'native') { stageLog('audio:unlock', { profile, state: 'none' }); return false }
+  const mode = stageAudioMode()
+  if (profile === 'native') { stageLog('audio:unlock', { profile, mode, state: 'none' }); return false }
   const Context = contextClass()
   if (!Context) return false
   try {
@@ -176,7 +262,8 @@ export function unlockStageAudio(): boolean {
     const buffer = ctx.createBuffer?.(1, 1, ctx.sampleRate || STAGE_SAMPLE_RATE)
     const source = ctx.createBufferSource?.()
     if (buffer && source) { source.buffer = buffer; source.connect(ctx.destination); source.start(0) }
-    stageLog('audio:unlock', { state: ctx.state, sampleRate: ctx.sampleRate ?? null, profile, build: stageBuild(), holders })
+    if (mode === 'buffer') holdPlaybackSession()
+    stageLog('audio:unlock', { state: ctx.state, sampleRate: ctx.sampleRate ?? null, profile, mode, build: stageBuild(), holders })
     return true
   } catch {
     return !!ctx
@@ -187,6 +274,17 @@ export function stageAudioState(): string {
   return ctx?.state ?? 'none'
 }
 
+/** iOS `buffer` mode (introBufferAudio.ts): the stage context unlocked in the ▶ tap, or null. */
+export function stageAudioContext(): unknown {
+  if (!ctx || ctx.state === 'closed' || (ctx.state !== 'running' && !resumeRequested)) return null
+  return ctx
+}
+
+/** A node built on the stage context outside this module: disconnected with the context. */
+export function adoptStageNode(node: unknown): void {
+  if (node && typeof node === 'object') graph.push(node as { disconnect?(): unknown })
+}
+
 /** Tests: forget the context and the routes. */
 export function resetStageAudioForTests(): void {
   ctx = null
@@ -194,6 +292,7 @@ export function resetStageAudioForTests(): void {
   routes = new WeakMap()
   graph = []
   holders = 0
+  sessionHold = null
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, Math.max(0, ms)))
@@ -208,6 +307,8 @@ export function routeThroughGain(media: HTMLMediaElement | null | undefined, lab
   const existing = routes.get(media)
   if (existing) return existing
   if (stageAudioProfile() === 'native') return null
+  // 0.5.7.11: iOS / iPadOS WebKit phones never get a MediaElementAudioSourceNode (the owner's crackle, intro and ad).
+  if (iosStagePhone()) { stageLog('audio:route-refused', { media: label, reason: 'ios-webkit', path: 'native' }); return null }
   if (!ctx || ctx.state === 'closed' || (ctx.state !== 'running' && !resumeRequested) || !corsClean(media)) return null
   const context = ctx
   try {
@@ -331,7 +432,8 @@ export function fadeMedia(media: HTMLMediaElement | null | undefined, target: nu
     void done.then(() => { if (volumeFades.get(media) === mine) volumeFades.delete(media) }, () => {})
     return done
   }
-  stageLog('audio:fade', { media: label, to: target, ms, path: 'none', ctxState: stageAudioState(), profile: stageAudioProfile() })
+  // iOS phones (0.5.7.11): the layer plays its own sound natively (`audio: 'native'`), nothing fades a read-only volume.
+  stageLog('audio:fade', { media: label, to: target, ms, path: 'none', audio: iosStagePhone() ? 'native' : 'none', ctxState: stageAudioState(), profile: stageAudioProfile() })
   return sleep(ms)
 }
 
