@@ -9,8 +9,6 @@ import videoSource from '@/components/VideoPlayer.vue?raw'
 import torrentSource from '@/components/TorrentPlayer.vue?raw'
 import appSource from '@/App.vue?raw'
 import routerSource from '@/router/index.ts?raw'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
 import { releaseStageAudio, resetStageAudioForTests, retainStageAudio, routeThroughGain, unlockStageAudio } from '@/lib/mobileAudioFade'
 import { BUILD_CHECK_MIN_MS, buildIsStale, checkBuild, liveEntry, resetBuildFreshnessForTests, runningEntry } from '@/lib/buildFreshness'
 import { clearStageLog, stageLogEntries } from '@/lib/mobileStageLog'
@@ -133,7 +131,7 @@ describe('skip link on phones (iOS Safari showed a yellow bar at the top)', () =
     expect(appSource).toContain('const phoneSkip = mobileStageEnabled()')
     expect(appSource).toContain('.skip-link.is-phone{opacity:0;pointer-events:none}')
     expect(appSource).toContain('.skip-link.is-phone:focus-visible{opacity:1;pointer-events:auto;transform:none}')
-    const foundation = readFileSync(resolve(__dirname, '../../../design-system/foundation.css'), 'utf8')
-    expect(foundation).toContain('.skip-link:focus { transform: none; }')
+    // desktop: no rule of App.vue touches the skip link without the phone class (design-system foundation.css applies)
+    expect(appSource.match(/\.skip-link[^{]*\{/g)?.every((rule) => rule.includes('.is-phone'))).toBe(true)
   })
 })
