@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { t } from '@/i18n'
-import { ref, onMounted, computed } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { ref, onMounted, onBeforeUnmount, computed, watch } from 'vue'
+import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
+// 0.5.7.13 phones: a scrub on the stage never navigates away from the episode (see lib/stageNavGuard.ts).
+import { createStageNavGuard } from '@/lib/stageNavGuard'
 import { apiClient, ApiError } from '@/api/client'
 import type { SeriesDetail, SeriesSeason, SeriesEpisode } from '@/types/movie'
 import { useAuthStore } from '@/stores/auth'
@@ -39,6 +41,12 @@ const introStarting = ref(false)
  * edge-to-edge 16:9 top stage of TorrentCatalogView; VideoPlayer, its prestart and the honest notice live in it.
  */
 const mobileStage = mobile && !isSmartTvClient()
+const stageEl = ref<HTMLElement | null>(null)
+const navGuard = createStageNavGuard(() => mobileStage && shouldPlay.value && !!streamUrl.value)
+watch(stageEl, (el) => navGuard.attach(el))
+onBeforeUnmount(() => navGuard.detach())
+// Registered before any other leave guard of the page: a cancelled back keeps the episode and its session.
+onBeforeRouteLeave(() => { if (navGuard.shouldBlock()) return false })
 const VERDICT_ISSUES: Record<FatalReason, CompatibilityIssue> = { container: 'container', 'video-codec': 'codec', 'bit-depth': 'pixel', unavailable: 'unavailable' }
 /** Phones: the episode the viewer picked is known unplayable here — the notice in the stage (no intro, no session). */
 const stageIssue = ref<CompatibilityIssue>(null)
@@ -323,7 +331,7 @@ onMounted(() => {
       <!-- Player Section at Top -->
       <div class="player-wrapper">
         <!-- Phones: ONE edge-to-edge 16:9 stage — the player, its prestart (backdrop + ▶) and the honest notice. -->
-        <div v-if="mobileStage" class="mobile-stage tg-stage" :class="{ 'has-notice': !!stageIssue }" data-testid="mobile-stage">
+        <div v-if="mobileStage" ref="stageEl" class="mobile-stage tg-stage" :class="{ 'has-notice': !!stageIssue }" data-testid="mobile-stage">
           <VideoPlayer ref="videoPlayer" :traffic-id="trafficId" :target-id="isAuthenticated?selectedEpisode?.id:undefined" target-type="episode"
             :requested="shouldPlay"
             :src="shouldPlay ? (streamUrl || '') : ''"

@@ -78,7 +78,7 @@ describe('Блок Б п.3: no idle ad_deliveries, the ad element unlocked in th
     await flushPromises()
     expect(calls('/ads/prepare')).toBe(1)
   })
-  it('TorrentPlayer phone: the ad <video> is pre-mounted before ▶, unlocked synchronously in the tap, and nothing is prepared before the stream answered', async () => {
+  it('TorrentPlayer phone: the ad <video> is pre-mounted before ▶, unlocked synchronously in the tap; 0.5.7.13: /ads/prepare at t = 0 without the ticket', async () => {
     device(IPHONE); useNodeIntro()
     api.playbackTicket.mockImplementation(() => new Promise(() => {}))
     const w = mountPlayer({})
@@ -91,7 +91,7 @@ describe('Блок Б п.3: no idle ad_deliveries, the ad element unlocked in th
     expect(load.mock.contexts).toContain(ad)
     await flushPromises()
     expect(calls('/ads/plan/')).toBe(1)
-    expect(calls('/ads/prepare')).toBe(0) // the ticket never answered: no idle delivery
+    expect(calls('/ads/prepare')).toBe(1) // 0.5.7.13: prepared in the tap's own flow, the ticket has not answered yet
     expect(w.get('[data-testid="ad-media"]').element).toBe(ad)
   })
 })

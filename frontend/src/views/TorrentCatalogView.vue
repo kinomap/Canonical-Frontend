@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch, onBeforeUnmount } from 'vue'
-import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
+import { useRoute, useRouter, onBeforeRouteLeave, type LocationQueryRaw } from 'vue-router'
+// 0.5.7.13 phones: a scrub on the torrent stage never navigates away from the title (see lib/stageNavGuard.ts).
+import { createStageNavGuard } from '@/lib/stageNavGuard'
 import { timeoutSignal } from '@/lib/mobileCompat'
 import { torrentsApi, torrentPath, type TorrentItem, type TorrentPage, type TorrentKind, type TorrentPerson } from '@/api/torrents'
 import { SlidersHorizontal, RotateCcw, ChevronDown, ArrowLeft, ArrowRight, Play } from 'lucide-vue-next'
@@ -29,6 +31,10 @@ let accessGeneration=0
 const playbackAccess=ref<boolean|null>(null),accessError=ref(false)
 const watchState=useTorrentWatch(detail,playbackAccess,{accessError,retryAccess:()=>retryAccess()})
 const player=ref<InstanceType<typeof TorrentPlayer>|null>(null)
+const navGuard=createStageNavGuard(()=>!!player.value?.stageActive)
+watch(()=>(player.value as unknown as {$el?:EventTarget}|null)?.$el,(el)=>navGuard.attach(el))
+onBeforeUnmount(()=>navGuard.detach())
+onBeforeRouteLeave(()=>{if(navGuard.shouldBlock())return false})
 /**
  * Phones / tablets (TZ «mobile player redesign» Block А): ONE 16:9 player at the very top (backdrop on the
  * prestart frame), then title / facts / the watch panel, then the description — no 2:3 poster at the top, no

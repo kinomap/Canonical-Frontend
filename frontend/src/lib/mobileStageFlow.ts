@@ -208,7 +208,8 @@ async function headers(url: string, signal: AbortSignal, fetcher: typeof fetch):
 /**
  * A light probe of the node's HLS start (playlist + the status of its init segment, the body is dropped),
  * run while the intro plays: 'ready' = the first bytes are there; 'failed' + status = the node refused
- * (415 / 404 / 410 / 422 / 503…). Never throws; nothing but the node is contacted.
+ * (415 / 404 / 410 / 422 / 503…). Never throws; nothing but the node is contacted. 0.5.7.13: it starts at the ticket
+ * (no pause) and only detects a fatal start / warms the node — `/ads/prepare` never waits for it (plain fetch, no decoder).
  */
 export async function probeHlsStart(url: string, signal: AbortSignal, fetcher: typeof fetch | null = typeof fetch === 'function' ? fetch.bind(globalThis) : null): Promise<HlsProbe> {
   if (!fetcher || !url || signal.aborted) return { state: 'skipped', status: 0 }
@@ -253,6 +254,11 @@ export type IntroExitInput = {
   /** The stream was not ready at the 5 s mark: the clip plays to its natural end first. */
   fullClip: boolean
   fatal: boolean
+  /**
+   * 0.5.7.13 torrent phones (TZ «zero-delay startup» п.3.1): a pre-roll ready at the 5 s mark starts then, without the
+   * film's first bytes (the film keeps warming under the 10 s ad). Absent / false: the 0.5.7.12 rule (Telegram).
+   */
+  adWithoutBytes?: boolean
 }
 /**
  * cinema.py `evaluate_intro_handoff` for the phone stage: fatal → abort at once; never before 5 s; a stream
@@ -262,6 +268,7 @@ export type IntroExitInput = {
 export function introExitDecision(s: IntroExitInput): IntroExit {
   if (s.fatal) return 'abort'
   if (s.elapsedMs < MOBILE_MIN_INTRO_MS) return 'wait'
+  if (s.adWithoutBytes && s.preroll === 'ready') return 'to-ad'
   const ready = s.bytesReady || s.framesReady
   if (!ready) return 'wait'
   if (s.fullClip && !s.clipEnded) return 'wait'
@@ -281,6 +288,8 @@ export type PhoneIntroInput = {
    * film is held paused under the intro and never decodes there): the first bytes are enough.
    */
   needFrames: boolean
+  /** See IntroExitInput.adWithoutBytes (TorrentPlayer only). */
+  adWithoutBytes?: boolean
 }
 /**
  * The ONE intro-exit decision point of both phone players (TorrentPlayer and the phone VideoPlayer): it latches
@@ -305,6 +314,7 @@ export function createPhoneIntroGate(startedAt: number = introClock.now(), now: 
         clipEnded: s.clipEnded,
         fullClip: fullClip === true,
         fatal: s.fatal,
+        adWithoutBytes: s.adWithoutBytes,
       })
       if (decision !== last) { last = decision; stageLog('intro:decision', { decision, ms: elapsedMs, bytes: s.bytesReady, frames: s.framesReady, preroll: s.preroll, fullClip: fullClip === true }) }
       return decision

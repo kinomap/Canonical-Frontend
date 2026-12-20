@@ -3,6 +3,8 @@ import { t } from '@/i18n'
 import { ref, onMounted, onBeforeUnmount, computed, watch, nextTick } from 'vue'
 import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
 import { listingHistoryBack, returnToListing } from '@/router/catalogNavigation'
+// 0.5.7.13 phones: a scrub on the stage never navigates away from the film (see lib/stageNavGuard.ts).
+import { createStageNavGuard } from '@/lib/stageNavGuard'
 import { apiClient, ApiError } from '@/api/client'
 import {getResume} from '@/api/watchHistory'
 import type { AudioTrack, MovieDetail } from '@/types/movie'
@@ -413,7 +415,14 @@ onBeforeUnmount(() => {
   releasePlaybackSession({ keepalive: true })
 })
 
+const stageEl = ref<HTMLElement | null>(null)
+const navGuard = createStageNavGuard(() => mobileStage && shouldPlay.value && !!streamUrl.value)
+watch(stageEl, (el) => navGuard.attach(el))
+onBeforeUnmount(() => navGuard.detach())
+
 onBeforeRouteLeave(() => {
+  // 0.5.7.13: a back fired by the scrub gesture is cancelled once (the film and its session stay).
+  if (navGuard.shouldBlock()) return false
   releasePlaybackSession()
 })
 
@@ -486,7 +495,7 @@ onMounted(() => {
       </section>
       <!-- Player Area -->
       <!-- Phones: ONE edge-to-edge 16:9 stage — the player, its prestart (backdrop + ▶) and the honest notice. -->
-      <div v-if="mobileStage" class="mobile-stage tg-stage" :class="{ 'has-notice': compatibilityWarning }" data-testid="mobile-stage">
+      <div v-if="mobileStage" ref="stageEl" class="mobile-stage tg-stage" :class="{ 'has-notice': compatibilityWarning }" data-testid="mobile-stage">
         <VideoPlayer ref="videoPlayer" :key="playerKey" :history-session-id="historySessionId" :initial-position="resumePosition" :traffic-id="trafficId" :target-id="isAuthenticated?movie?.id:undefined" target-type="movie" :requested="shouldPlay" :src="streamUrl||''" :poster="movie.backdrop || movie.poster || undefined" :title="movie.title" :refresh-stream="refreshStream" @ended="handlePlaybackEnded" @media-error="handleMediaError" @codec-issue="onCodecIssue">
           <template #overlay>
             <PlaybackCompatibility v-if="codecIssue" overlay can-browse :issue="codecIssue" :busy="handoff.busy" :status="handoff.status" :error="handoff.error" :pro="handoff.pro" @desktop="openInPlayer" @browser="continueInBrowser" @close="dismissCompatibility" />
