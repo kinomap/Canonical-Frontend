@@ -371,7 +371,9 @@ function finishIntro(force: boolean | Event = false) {
  */
 function leaveIntroFaded(aborted: boolean) {
   const decision = introDecision
-  stageLog('intro:fade-out', { surface: 'telegram', to: props.targetId ? 'ad' : 'film', ms: INTRO_FADE_OUT_MS, aborted })
+  // 0.5.7.9: the ONE `intro:fade-out` marker is CinemaIntro's own (same INTRO_FADE_OUT_MS, see :fade-ms below);
+  // this one names the hand-over only (the live log used to show two fade-outs, 750 and 900 ms).
+  stageLog('intro:handoff', { surface: 'telegram', to: props.targetId ? 'ad' : 'film', ms: INTRO_FADE_OUT_MS, aborted })
   const done = () => {
     if (!introFading.value) return
     introFading.value = false
@@ -542,6 +544,8 @@ async function runRecovery(attempt: RecoveryAttempt): Promise<RecoveryResult> {
   const v = videoRef.value
   if (!v || props.src !== source) return true
   resumeAt = resumeTarget(attempt)  // 0.4.10: a stuck seek reopens exactly at its target
+  // Phones: the reason of every reopen is recorded (webkit-tg-seek-real-fix2 left 6 `ft: 0` samples with no trace).
+  stageLog('film:recovery', { attempt: attempt.attempt, reason: attempt.reason, position: Math.round(attempt.position), resumeAt: Math.round(resumeAt), fresh: attempt.refresh })
   const settled = new Promise<boolean>((resolve) => { settleAttempt = resolve })
   const limit = setTimeout(() => finishAttempt(false), RECOVERY_LOAD_LIMIT_MS)
   await nextTick()
@@ -654,9 +658,9 @@ function handleTimeUpdate() {
   adsRef.value?.tick()
   currentTime.value = videoRef.value.currentTime
   // Phones (owner: «TG films do not seek»): WebKit can end a seek / rebuffer without «seeked» / «playing» (seen after
-  // an ad break): the indicator then covered the playing film and the recovery reopened the stream 20 s later at the
-  // old target (a jump back). The element itself says the seek landed: not seeking, not paused, data at hand.
-  if (mobileUi && !videoRef.value.seeking && !videoRef.value.paused && videoRef.value.readyState >= 3) {
+  // an ad break). The element itself says the seek landed: not seeking and the frame at the target is there
+  // (HAVE_CURRENT_DATA) — also on PAUSE (0.5.7.9: a viewer scrubbing a paused film kept «Загрузка фрагмента…» up).
+  if (mobileUi && !videoRef.value.seeking && videoRef.value.readyState >= 2) {
     seekIndicator.clear()
     if (recovery.seeking && filmPlayed && resumeAt === null && !recovery.busy) recovery.noteSeeked(videoRef.value.currentTime)
   }
@@ -709,7 +713,10 @@ function unlockMedia(){
 defineExpose({pause,resume,primeIntro,cancelPrimedIntro,leaseLost,unlockMedia})
 function handleSeeked(){seekIndicator.clear();if(videoRef.value&&!videoRef.value.ended)historyEnded=false;if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy)recovery.noteSeeked(videoRef.value.currentTime);void saveHistory()}
 // 0.4.10: a seek starts its own stall clock: one that never lands reopens the stream at the target.
-function handleSeeking(){if(mobileUi&&filmPlayed)seekIndicator.wait();adsRef.value?.tick();if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy)recovery.noteSeeking(videoRef.value.currentTime)}
+// Phones (0.5.7.9, same as TorrentPlayer on HLS): NO 20 s seek clock — a finger on the native scrubber fires many
+// seeks and a slow / paused landing is not a broken stream; the reopen (`v.load()` from byte 0) pulled the viewer back.
+// The target only becomes the resume point; the regular watchdog (45 s of a PLAYING film without progress) remains.
+function handleSeeking(){if(mobileUi&&filmPlayed&&!videoRef.value?.paused)seekIndicator.wait();adsRef.value?.tick();if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy){if(mobileUi)recovery.notePosition(videoRef.value.currentTime);else recovery.noteSeeking(videoRef.value.currentTime)}}
 function handleLoadedMetadata() {
   if (!videoRef.value) return
   duration.value = videoRef.value.duration
@@ -737,8 +744,8 @@ function handleLoadedMetadata() {
 
 function handleWaiting() {
   isBuffering.value = true
-  // Phones (Блок В п.3): «Загрузка фрагмента…» after ~600 ms of a film that stopped to load.
-  if (mobileUi && filmPlayed) seekIndicator.wait()
+  // Phones (Блок В п.3): «Загрузка фрагмента…» after ~600 ms of a PLAYING film that stopped to load (never on pause).
+  if (mobileUi && filmPlayed && !videoRef.value?.paused) seekIndicator.wait()
 }
 /**
  * Phones: the film stage proper (no prestart, intro or ad on it): only here the native controls are shown — history,
@@ -753,6 +760,13 @@ watch(filmStage, (on) => { if (!on) seekIndicator.clear() })
 const adPrepareAllowed = computed(() => !mobileUi || (props.requested === true && !!props.src))
 /** Desktop: a click on the picture toggles play. Phones: the native controls own the taps (no double toggle). */
 function onVideoClick() { if (!mobileUi) togglePlay() }
+/**
+ * Desktop: the HUD shows on pointer moves / clicks over the player. Phones (0.5.7.9): none of these desktop handlers on
+ * the stage — the native inline controls own every touch (no re-render of the container class while the viewer scrubs).
+ */
+const containerHandlers = mobileUi ? {} : { mousemove: showControls, mouseleave: handleMouseLeave, click: showControls }
+/** The intro's sound fade: phones share INTRO_FADE_OUT_MS with TorrentPlayer (one value, one marker); desktop keeps DISSOLVE_MS. */
+const introFadeMs = mobileUi ? INTRO_FADE_OUT_MS : DISSOLVE_MS
 
 function handlePlaying() {
   if(adsRef.value?.busy){videoRef.value?.pause();return}
@@ -776,6 +790,8 @@ function handlePause() {
   void saveHistory()
   isPlaying.value = false
   recovery.setExpectPlaying(false)
+  // Phones: a paused film is not «loading a part» (the native controls show its frame / scrubber state).
+  if (mobileUi) seekIndicator.clear()
 }
 
 async function handleEnded() {
@@ -925,10 +941,14 @@ onMounted(() => {
   document.addEventListener('fullscreenchange', () => {
     isFullscreen.value = !!document.fullscreenElement
   })
-  document.addEventListener('mousemove', onDocumentMouseMove)
-  document.addEventListener('touchmove', onDocumentMouseMove)
-  document.addEventListener('mouseup', onDocumentMouseUp)
-  document.addEventListener('touchend', onDocumentMouseUp)
+  // Phones (0.5.7.9): the desktop HUD's drag handlers are not registered — there is no HTML scrubber on the phone stage,
+  // the native controls own every touch (no page-wide touchmove / touchend listener next to the iOS scrubber).
+  if (!mobileUi) {
+    document.addEventListener('mousemove', onDocumentMouseMove)
+    document.addEventListener('touchmove', onDocumentMouseMove)
+    document.addEventListener('mouseup', onDocumentMouseUp)
+    document.addEventListener('touchend', onDocumentMouseUp)
+  }
   document.addEventListener('keydown', handleKeydown)
 })
 
@@ -946,10 +966,8 @@ onBeforeUnmount(() => {
 <template>
   <div 
     class="video-player-container" 
-    :class="{ 'fullscreen': isFullscreen, 'hide-cursor': !isControlsVisible && isPlaying, 'is-mobile-stage': mobileUi }"
-    @mousemove="showControls"
-    @mouseleave="handleMouseLeave"
-    @click="showControls"
+    :class="{ 'fullscreen': isFullscreen, 'hide-cursor': !mobileUi && !isControlsVisible && isPlaying, 'is-mobile-stage': mobileUi }"
+    v-on="containerHandlers"
   >
     <p v-if="historySaveError" class="history-save-notice" role="status">{{tr('Не удалось сохранить позицию. Повторим автоматически.','Could not save your position. Retrying automatically.')}}</p>
     <div class="video-wrap">
@@ -977,7 +995,7 @@ onBeforeUnmount(() => {
       
       <AdPlaybackContainer ref="adsRef" :main="videoRef" :target-id="targetId" :target-type="targetType" :source="src" :requested="requested && Boolean(src) && !introPlaying && !introFading" :prepare-allowed="adPrepareAllowed" :covered="(introPlaying || introShown) && !introLeaving" surface="telegram_browser" :veil="veil" @settled="awaitingAd = false; guardFilmStart()" />
       <div v-if="introShown" class="vp-intro" :class="{ 'is-leaving': introLeaving && !veil }" :style="{ transitionDuration: DISSOLVE_MS + 'ms' }" data-testid="telegram-intro" @click.stop>
-        <CinemaIntro ref="introRef" :key="introKey" :active="introPlaying" :fade-ms="DISSOLVE_MS" target="browser_telegram" @started="introStarted" @finished="introClipDone" />
+        <CinemaIntro ref="introRef" :key="introKey" :active="introPlaying" :fade-ms="introFadeMs" target="browser_telegram" @started="introStarted" @finished="introClipDone" />
         <div v-if="waitingFilm" class="vp-intro-wait" role="status" data-testid="intro-film-wait"><span class="spinner"></span>{{ tr('Загружаем фильм…', 'Loading the film…') }}</div>
       </div>
       <img v-if="stageHold && poster" :src="poster" alt="" class="vp-stage-hold" data-testid="stage-hold" />

@@ -16,7 +16,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { tr } from '@/i18n'
 import { DISSOLVE_MS, HOLD_LEAD_S, attachIntroAudio, introConfig, introEnabledFor, introSources, loadIntroConfig, prefersReducedMotion, startIntro, type IntroAudio, type IntroConfig, type IntroStart, type IntroTarget } from '@/lib/cinemaIntro'
 // Phones (TZ «unified mobile player» Блок Б п.2): the intro goes into the stage AudioContext unlocked in the ▶ tap.
-import { routeThroughGain } from '@/lib/mobileAudioFade'
+import { fadeMedia, routeThroughGain } from '@/lib/mobileAudioFade'
 import { mobileStageEnabled, stageLog } from '@/lib/mobileStageLog'
 
 /** `target`: the playback surface; the intro plays only where the admin enabled it. */
@@ -30,7 +30,12 @@ const still = prefersReducedMotion()
 const frozen = ref<IntroConfig | null>(null)
 const config = computed(() => frozen.value ?? introConfig.value)
 const enabled = computed(() => !!config.value.video_url && (props.target ? introEnabledFor(config.value, props.target) : config.value.enabled))
-const sources = computed(() => introSources(config.value))
+/**
+ * Phones on iOS / iPadOS WebKit (0.5.7.9): the H.264 + AAC 48 kHz mp4 only — never a WebM (VP9 + Opus) candidate first
+ * for AVPlayer (the clip it really picked is logged in `intro:start`). Everyone else keeps WebM, then mp4.
+ */
+const iosPhone = mobileStageEnabled() && typeof navigator !== 'undefined' && (/iP(hone|ad|od)/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && (navigator.maxTouchPoints || 0) > 1))
+const sources = computed(() => (iosPhone ? introSources(config.value).filter((source) => source.type === 'video/mp4') : introSources(config.value)))
 const poster = computed(() => config.value.poster_url)
 const backdrop = computed(() => (poster.value ? { backgroundImage: `url('${poster.value}')` } : undefined))
 const holdStill = computed(() => (config.value.is_custom ? config.value.still_url : null))
@@ -47,9 +52,12 @@ async function begin() {
   begun = true
   frozen.value = introConfig.value
   const route = mobileStageEnabled() ? routeThroughGain(media, 'intro') : null
-  audio = route ? { webAudio: true, fadeOut: (ms: number) => route.fadeTo(0, ms) } : attachIntroAudio(media)
+  // Phones without a route (profile `native`, no CORS): never a second, private AudioContext (it was born suspended in
+  // iOS and returned a fake 900 ms `volume` ramp on a read-only volume) — a writable volume fades (Android), iOS is
+  // logged honestly as `path: 'none'`. Desktop keeps attachIntroAudio.
+  audio = route ? { webAudio: true, fadeOut: (ms: number) => route.fadeTo(0, ms) } : mobileStageEnabled() ? { webAudio: false, fadeOut: (ms: number) => fadeMedia(media, 0, ms, 'intro') } : attachIntroAudio(media)
   const result = await startIntro(media)
-  stageLog('intro:start', { result, gain: !!route })
+  stageLog('intro:start', { result, gain: !!route, clip: /\.webm(?:[?#]|$)/i.test(media.currentSrc || '') ? 'webm' : 'mp4' })
   // A strict autoplay policy started the intro muted: the viewer's next gesture brings the sound in.
   if (result === 'muted') { soundBlocked.value = true; armUnmute(media) }
   emit('started', result)
