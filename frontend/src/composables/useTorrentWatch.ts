@@ -45,7 +45,11 @@ export const LANGUAGE_NAMES: Record<LanguagePill, string> = {
 }
 
 export type ProgressView = { status: PrepStatus; stage: PrepStage; progress: number; startMs: number | null; label?: string; quality?: string | null }
-export type QualityOption = { value: string; label: string; available: boolean; active: boolean }
+export type QualityOption = {
+  value: string; label: string; available: boolean; active: boolean
+  /** 0.5.7.12 phones: a click plays at once (a prepared release) or starts a preparation first (a candidate). */
+  ready?: boolean
+}
 export type SeasonOption = { value: number; label: string; episodes: number; available: boolean }
 export type EpisodeOption = { value: number; available: boolean; sizeMb: number | null; sourceId: string | null }
 /**
@@ -380,9 +384,22 @@ export function phoneWeight(s: TorrentSource, p: Prefs = {}): number {
   if (bytes > PHONE_HEAVY_BYTES || REMUX.test(s.source_type || '') || REMUX.test(s.title || '')) return 1
   return 0
 }
+/**
+ * 0.5.7.12 (TZ «mobile torrent unified» Блок В): an MP4 / M4V whose sound is AAC plays on a phone without the node's
+ * ffmpeg (no HLS session slot, no AAC transcode slot) — among equal releases it is the lightest start.
+ */
+export function phoneLightRelease(s: Pick<TorrentSource, 'audio_tracks'> & Partial<Pick<TorrentSource, 'file_name'>>): boolean {
+  if (!/\.(?:mp4|m4v)\s*$/i.test(String(s.file_name || ''))) return false
+  const tracks = s.audio_tracks ?? []
+  return tracks.length > 0 && String(tracks[0]?.codec || '').toLowerCase() === 'aac'
+}
+/** 0.5.7.12 phones: a release the phone can never show (AVI / TS / WMV… file, VC-1 / MPEG-2 / XviD named). */
+export function phoneDeadEnd(s: TorrentSource): boolean {
+  return phoneNoIndex(s) || videoRisk(s)
+}
 /** What a phone pays for a release, compared element by element (lower wins). */
 export function phoneCost(s: TorrentSource, p: Prefs = {}): number[] {
-  return [phoneNoIndex(s) ? 1 : 0, videoRisk(s) ? 1 : 0, phoneWeight(s, p)]
+  return [phoneNoIndex(s) ? 1 : 0, videoRisk(s) ? 1 : 0, phoneWeight(s, p), phoneLightRelease(s) ? 0 : 1]
 }
 /** The phone opens this release with picture (the same rule as phoneDecodablePick). */
 function phoneOpens(s: TorrentSource): boolean {
@@ -407,7 +424,8 @@ export function phoneBestSource(list: TorrentSource[], prefs: Prefs = {}): Torre
 const PHONE_QUALITY_ORDER = ['1080p', '720p']
 function lighterPhoneRelease(pick: TorrentSource, list: TorrentSource[], prefs: Prefs): TorrentSource | null {
   const cost = phoneCost(pick, prefs)
-  if (cost.every((c) => c === 0)) return null
+  // The light-release mark alone (MP4 + AAC) only ever swaps within the same quality and voice (below).
+  if (cost.slice(0, 3).every((c) => c === 0) && !list.some((s) => s.source_id !== pick.source_id && phoneLightRelease(s))) return null
   const voice = prefs.language && prefs.language !== 'und' ? prefs.language : pick.languages.includes('ru') ? 'ru' : null
   const lighter = list.filter((s) => s.source_id !== pick.source_id && s.state === 'ready'
     && (!prefs.episode || hasEpisode(s, prefs.episode)) && (!voice || s.languages.includes(voice))
@@ -420,7 +438,37 @@ function lighterPhoneRelease(pick: TorrentSource, list: TorrentSource[], prefs: 
     const hit = phoneBestSource(lighter.filter((s) => s.quality === quality && phoneWeight(s, prefs) === 0), { language: prefs.language, episodeBytes: prefs.episodeBytes })
     if (hit) return hit
   }
-  return cost[0] ? phoneBestSource(lighter, { language: prefs.language, episodeBytes: prefs.episodeBytes }) : null
+  if (!cost[0]) return null
+  const any = phoneBestSource(lighter, { language: prefs.language, episodeBytes: prefs.episodeBytes })
+  if (any) return any
+  // 0.5.7.12 (Блок А п.3): the pick can never open on this phone (UFC 324: a lone 1080p .ts) — any ready release the phone
+  // plays wins, in another voice too, before the honest notice; the PC / TV choice is not touched.
+  const anyVoice = list.filter((s) => s.source_id !== pick.source_id && s.state === 'ready'
+    && (!prefs.episode || hasEpisode(s, prefs.episode)) && phoneOpens(s))
+  return phoneBestSource(anyVoice, { language: prefs.language, episodeBytes: prefs.episodeBytes })
+}
+
+/** 0.5.7.12 phones: tries of one quality pick before the honest «Не удалось подготовить 480p». */
+export const PHONE_QUALITY_ATTEMPTS = 4
+/**
+ * 0.5.7.12 phones (Блок Б): the releases one quality pick tries, in order — never one that already failed for this
+ * click; a file the phone can never open (.avi / .ts…) only when nothing else of the quality is left; ready first,
+ * then the wanted voice / episode, MP4 + AAC, the most seeders.
+ */
+export function phoneQualityCandidates(list: TorrentSource[], quality: string, tried: ReadonlySet<string>, prefs: Prefs = {}): TorrentSource[] {
+  const left = list.filter((s) => s.quality === quality && s.state !== 'failed' && !!s.source_id && !tried.has(s.source_id))
+  const openable = left.filter((s) => !phoneDeadEnd(s))
+  const pool = openable.length ? openable : left
+  const key = (s: TorrentSource) => [
+    s.state === 'ready' ? 0 : s.state === 'loading' || s.state === 'queued' ? 1 : 2,
+    prefs.episode && !hasEpisode(s, prefs.episode) ? 1 : 0,
+    prefs.language && !speaks(s, prefs.language) ? 1 : 0,
+    phoneLightRelease(s) ? 0 : 1,
+    phoneWeight(s, prefs),
+    -s.seeders,
+    s.rank ?? Number.MAX_SAFE_INTEGER,
+  ]
+  return [...pool].sort((a, b) => compareRank(key(a), key(b)))
 }
 
 /** Prefer working, matching, already prepared, then best-seeded sources. */
@@ -527,6 +575,21 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
   const view = ref<TorrentSourcesView | null>(null)
   const loadError = ref(false)
   const selectedId = ref<string | null | undefined>(undefined)
+  /** 0.5.7.12: the phone stage (never desktop, never the Smart TV portal) — the rules below apply only there. */
+  const phone = mobile && !isSmartTvClient()
+  /**
+   * 0.5.7.12 phones (Блок Б): the quality the viewer picked. It is kept when its release fails and leaves the list (the
+   * next live release of the same quality is tried, never a silent jump back to the 1080p default), and after a
+   * rebuild (a ready release of it wins over the server's new pick).
+   */
+  const selectedQuality = ref<string | null>(null)
+  /** Releases of the current quality pick that failed (one click = one set). */
+  const triedSources = new Set<string>()
+  let qualityAttempts = 0
+  /** «Пробуем другую раздачу 480p… (2/4)» while an automatic retry of the pick runs; '' otherwise. */
+  let attemptNote = ''
+  /** A quality / release clicked while a preparation request was still running: prepared right after it. */
+  let queuedPrepare: TorrentSource | null = null
   const language = ref<LanguagePill | null>(null)
   const season = ref<number | null>(null)
   const episode = ref<number | null>(null)
@@ -558,6 +621,14 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     if (selectedId.value !== undefined) {
       const hit = list.find((s) => s.source_id === selectedId.value)
       if (hit) return hit
+    }
+    // 0.5.7.12 phones: the picked quality stays (its release failed and left the list / a rebuild reset the pick).
+    if (phone && selectedQuality.value) {
+      const ep = season.value !== null && episode.value !== null ? { season: season.value, episode: episode.value } : null
+      const next = phoneQualityCandidates(list, selectedQuality.value, triedSources, { language: language.value, episode: ep })
+      // After a rebuild (no explicit pick): a ready release of the kept quality; after a failed pick: the next try.
+      const pick = selectedId.value === undefined ? next.find((s) => s.state === 'ready') : next[0]
+      if (pick) return pick
     }
     // The server recommends the best-ranked ready source; the manifest default otherwise.
     const recommended = view.value?.selected_source_id
@@ -789,8 +860,42 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
   const qualityOptions = computed<QualityOption[]>(() => (view.value?.qualities ?? []).map((q) => {
     const current = selected.value?.quality === q.value ? selected.value : null
     const best = current ?? pickBest(offered.value.filter((s) => s.quality === q.value), { language: language.value, episode: currentEpisode.value })
-    return { value: q.value, label: best?.source_type ? `${q.value} ${best.source_type}` : q.value, available: !!best, active: !!current }
+    const option: QualityOption = { value: q.value, label: best?.source_type ? `${q.value} ${best.source_type}` : q.value, available: !!best, active: !!current }
+    // 0.5.7.12 phones: a prepared release of this quality the phone can play — the pill says «готово».
+    if (phone && best) option.ready = offered.value.some((s) => s.quality === q.value && s.state === 'ready' && !phoneDeadEnd(s))
+    return option
   }))
+  /**
+   * 0.5.7.12 phones: what the list offers instead of the selected release (the stage notice never promises an
+   * alternative that is not there): 'ready' a prepared release the phone plays, 'candidate' only ones that still
+   * need a preparation, 'none' nothing. null off the phone.
+   */
+  const phoneAlternative = computed<'ready' | 'candidate' | 'none' | null>(() => {
+    if (!phone) return null
+    const current = selected.value?.source_id ?? null
+    const others = offered.value.filter((s) => s.source_id !== current && !phoneDeadEnd(s))
+    if (others.some((s) => s.state === 'ready')) return 'ready'
+    return others.length ? 'candidate' : 'none'
+  })
+  /**
+   * 0.5.7.12 phones (Блок В п.3): the selected release looks at risk — a prepared, healthy release of another quality
+   * (or another release of this one) the phone plays: switching to it costs nothing, a rebuild is the last resort.
+   */
+  const readyAlternative = computed<TorrentSource | null>(() => {
+    if (!phone) return null
+    const cur = selected.value
+    if (!cur || (cur.health !== 'degraded' && cur.health !== 'dead')) return null
+    const e = currentEpisode.value
+    const healthy = offered.value.filter((s) => s.source_id !== cur.source_id && s.state === 'ready' && !phoneDeadEnd(s)
+      && s.health !== 'degraded' && s.health !== 'dead' && (!e || hasEpisode(s, e)))
+    return pickBest(healthy, { quality: cur.quality, language: language.value, episode: e })
+  })
+  function switchToReady() {
+    const alt = readyAlternative.value
+    if (!alt) return
+    if (alt.quality) selectedQuality.value = alt.quality
+    choose(alt)
+  }
 
   const progress = computed<ProgressView | null>(() => {
     const v = view.value
@@ -994,7 +1099,59 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     syncVoice(source)
     if (source.source_id && (source.state === 'candidate' || source.state === 'failed')) void prepare(source)
   }
+  /**
+   * 0.5.7.12 phones (Блок Б п.1): the picked release failed (state 'failed' or gone from the list) — the next live release
+   * of the SAME quality is tried (at most PHONE_QUALITY_ATTEMPTS per click), then the honest message; never 1080p.
+   */
+  function advanceQuality() {
+    const q = selectedQuality.value
+    if (!q) return
+    const ep = currentEpisode.value
+    const next = phoneQualityCandidates(sources.value, q, triedSources, { language: language.value, episode: ep })[0]
+    if (!next || qualityAttempts >= PHONE_QUALITY_ATTEMPTS) {
+      attemptNote = ''
+      message.value = ''
+      error.value = `Не удалось подготовить ${q} — выберите другое качество`
+      return
+    }
+    qualityAttempts++
+    attemptNote = `Пробуем другую раздачу ${q}… (${qualityAttempts}/${PHONE_QUALITY_ATTEMPTS})`
+    choose(next)
+    message.value = attemptNote
+  }
+  watch(view, (v) => {
+    if (!phone || !v || !selectedQuality.value) return
+    const id = selectedId.value
+    if (!id) return
+    const row = v.sources.find((s) => s.source_id === id)
+    if (row && row.state !== 'failed') {
+      if (row.state === 'ready' && attemptNote) { attemptNote = ''; if (!busy.value) message.value = '' }
+      return
+    }
+    if (triedSources.has(id)) return
+    triedSources.add(id)
+    advanceQuality()
+  })
   function pickQuality(q: string) {
+    if (phone) {
+      // A new click on a quality pill: a fresh set of tries for it.
+      selectedQuality.value = q
+      triedSources.clear()
+      qualityAttempts = 1
+      attemptNote = ''
+      if (selected.value?.quality === q && selected.value.state !== 'failed') return
+      const ep = currentEpisode.value
+      const ranked = phoneQualityCandidates(offered.value, q, triedSources, { language: language.value, episode: ep })
+      const first = ranked[0] ?? null
+      if (first) {
+        if (ep && !hasEpisode(first, ep) && first.episodes.length > 0) {
+          season.value = first.episodes[0].season
+          episode.value = first.episodes[0].episode
+        }
+        choose(first)
+        return
+      }
+    }
     if (selected.value?.quality === q) return
     const options = offered.value.filter((s) => s.quality === q)
     let chosen = pickBest(options, { language: language.value, episode: currentEpisode.value })
@@ -1088,12 +1245,17 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
   }
 
   async function prepare(source: TorrentSource | null = selected.value) {
-    if (!source?.source_id || busy.value) return
+    if (!source?.source_id) return
+    if (busy.value) {
+      // 0.5.7.12 phones (Блок Б п.2): a pick during a running preparation request is never lost — it runs right after.
+      if (phone && busy.value === 'prepare') queuedPrepare = source
+      return
+    }
     busy.value = 'prepare'
     error.value = ''
     try {
       await torrentPlaybackApi.prepareSource(source.source_id)
-      message.value = 'Раздача поставлена в очередь на проверку'
+      message.value = (phone && attemptNote) || 'Раздача поставлена в очередь на проверку'
     } catch (e) {
       if (e instanceof ApiError && e.status === 403) proRequired.value = true
       error.value = e instanceof ApiError && (e.status === 429 || e.status === 404 || e.status === 403) ? e.message : 'Не удалось поставить раздачу в очередь. Повторите попытку.'
@@ -1101,6 +1263,9 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
       busy.value = ''
     }
     await refresh()
+    const queued = queuedPrepare
+    queuedPrepare = null
+    if (phone && queued && queued.source_id !== source.source_id && selectedId.value === queued.source_id) await prepare(queued)
   }
 
   /** «Запустить подготовку заново»: preparation stopped moving — prepare the release again, or search again. */
@@ -1298,6 +1463,11 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     view.value = null
     loadError.value = false
     selectedId.value = undefined
+    selectedQuality.value = null
+    triedSources.clear()
+    qualityAttempts = 0
+    attemptNote = ''
+    queuedPrepare = null
     language.value = null
     season.value = null
     episode.value = null
@@ -1331,6 +1501,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     view, loadError, selected, sources, stage, audioLanguage, activeLanguage, language, season, episode,
     qualityOptions, languageOptions, voiceOptions, seasonOptions, episodeOptions, showEpisodes, currentEpisode, progress, action, choice, browserPlan, browserChoice, mobilePlaybackPath,
     busy, message, error, installPrompt, playerSilent, selectedVoice, audioButtonLabel, proRequired, rebuildPending, toast, clearToast, mobile,
+    phone, selectedQuality, phoneAlternative, readyAlternative, switchToReady,
     refresh, pickQuality, pickLanguage, pickVoice, pickSeason, pickEpisode, prepare, discover, restart, rebuild, addToLibrary, launch, retryLaunch, closeInstall, cancelLaunch,
   })
 }

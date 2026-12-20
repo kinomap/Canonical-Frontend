@@ -27,8 +27,20 @@ const props = withDefaults(defineProps<{
   error?: string
   /** false: KINOSOTA Player needs PRO for this account; null: unknown. */
   pro?: boolean | null
-}>(), { poster: undefined, codecs: '', voice: '', playing: '', issue: null, overlay: false, canBrowse: false, busy: false, status: '', error: '', pro: null })
-const emit = defineEmits<{ desktop: []; browser: []; close: [] }>()
+  /**
+   * 0.5.7.12 phones (mobile torrents): what the list below offers instead of this release — 'ready' another prepared
+   * quality / voice the phone plays, 'candidate' only releases that still need a preparation, 'none' nothing; null
+   * (every other caller, the Telegram player included): the notice keeps its previous text.
+   */
+  alternative?: 'ready' | 'candidate' | 'none' | null
+  /** 0.5.7.12 phones: «Повторить» on a busy / timeout / limit notice. */
+  retry?: boolean
+  /** 0.5.7.12 phones: the server's own sentence for a limit / start failure (shown instead of the generic lead). */
+  message?: string
+}>(), { poster: undefined, codecs: '', voice: '', playing: '', issue: null, overlay: false, canBrowse: false, busy: false, status: '', error: '', pro: null, alternative: null, retry: false, message: '' })
+const emit = defineEmits<{ desktop: []; browser: []; close: []; retry: [] }>()
+/** 0.5.7.12 phones: a start that failed (load / timeout / account limit), not a format the phone cannot show. */
+const startIssue = computed(() => mobile && (props.issue === 'busy' || props.issue === 'timeout' || props.issue === 'limit'))
 
 /** Only the sound is named (AC-3, DTS…, no video codec): the browser shows the picture without sound. */
 const audioOnly = computed(() => !!props.codecs && /AC-3|DTS|TrueHD|PCM|FLAC|Layer II/.test(props.codecs) && !/HEVC|AV1|VC-1|MPEG-2|XviD|формат файла/.test(props.codecs))
@@ -36,6 +48,9 @@ const lead = computed(() => {
   // Phones (TZ «unified mobile player» Блок Г): one honest message, known before any intro.
   if (mobile && props.issue === 'format') return `Формат этой раздачи${props.codecs ? ` (${props.codecs})` : ''} не поддерживается на этом устройстве.`
   if (mobile && props.issue === 'unavailable') return 'Эта раздача сейчас недоступна.'
+  if (mobile && props.issue === 'busy') return 'Сервер для телефона сейчас перегружен — попробуйте через минуту.'
+  if (mobile && props.issue === 'timeout') return props.message || 'Раздача слишком медленно отвечает — повторите попытку или выберите другое качество.'
+  if (mobile && props.issue === 'limit') return props.message || 'Превышен лимит одновременных просмотров на аккаунте. Остановите просмотр на другом устройстве.'
   if (audioOnly.value) return mobile
     ? `Аудиокодеки этого фильма не поддерживаются браузером телефона: ${props.codecs}. В браузере он пойдёт без звука — выберите другую раздачу или смотрите без звука.`
     : `Аудиокодеки этого фильма не поддерживаются вашим браузером: ${props.codecs}. В браузере он пойдёт без звука — продолжите в KINOSOTA Player или смотрите без звука.`
@@ -52,7 +67,21 @@ const lead = computed(() => {
 })
 /** Only the voice is the problem: the browser plays the file, but another track. */
 const voiceOnly = computed(() => !!props.voice && !props.codecs && !props.issue)
-const heading = computed(() => voiceOnly.value ? 'Выбранная озвучка недоступна в браузере' : mobile ? 'Этот формат не воспроизводится в браузере телефона' : 'Фильм несовместим с вашим браузером')
+const heading = computed(() => {
+  if (voiceOnly.value) return 'Выбранная озвучка недоступна в браузере'
+  if (startIssue.value) return props.issue === 'limit' ? 'Слишком много одновременных просмотров' : props.issue === 'busy' ? 'Сервер для телефона занят' : 'Фильм не запустился'
+  return mobile ? 'Этот формат не воспроизводится в браузере телефона' : 'Фильм несовместим с вашим браузером'
+})
+/**
+ * Phones: the honest hint under the notice. With `alternative` known (mobile torrents) it never promises a release
+ * that is not there; without it (the Telegram player, older callers) the previous sentence stays.
+ */
+const mobileHint = computed(() => {
+  if (props.alternative === 'none') return 'Другого подходящего качества для телефона сейчас нет. Этот фильм можно посмотреть на Smart TV или на компьютере.'
+  if (props.alternative === 'candidate') return 'Выберите ниже другое качество или озвучку — её подготовка займёт несколько минут. Этот фильм также можно посмотреть на Smart TV или на компьютере.'
+  if (props.alternative === 'ready') return 'Выберите ниже другое качество или озвучку — просмотр запустится сразу. Этот фильм также можно посмотреть на Smart TV или на компьютере.'
+  return 'Выберите ниже другое качество или озвучку — просмотр запустится сразу. Этот фильм также можно посмотреть на Smart TV или на компьютере.'
+})
 const voiceText = computed(() => {
   if (!props.voice) return ''
   const instead = props.playing ? `В браузере звучит: «${props.playing}». ` : ''
@@ -64,6 +93,8 @@ const voiceText = computed(() => {
 const iosMatroska = computed(() => mobile && /MKV/.test(props.codecs) && props.issue !== 'format')
 /** Phones: the picture can never be shown here — no «Смотреть в браузере»; it stays only for a sound problem or a voice notice. */
 const phoneFatal = computed(() => mobile && ((!!props.issue && props.issue !== 'audio') || (!!props.codecs && !audioOnly.value)))
+/** «Повторить»: a start that may work a moment later (busy / timeout / limit), never a format refusal. */
+const retryShown = computed(() => startIssue.value && props.retry)
 const browseLabel = computed(() => {
   if (audioOnly.value) return 'Смотреть в браузере без звука'
   if (props.issue === 'audio') return 'Смотреть в браузере без звука'
@@ -81,11 +112,12 @@ const browseLabel = computed(() => {
    <p v-if="voiceText" class="compatibility-lead" data-testid="codec-notice-voice">{{ voiceText }}</p>
    <p v-if="iosMatroska" data-testid="codec-notice-ios-mkv">Этот формат на iPhone скоро заработает прямо в браузере.</p>
    <!-- TZ «mobile player redesign» Block Б: one honest notice — another quality below, or Smart TV / a computer (no desktop CTA on a phone). -->
-   <p v-if="mobile" data-testid="codec-notice-mobile">Выберите ниже другое качество или озвучку — просмотр запустится сразу. Этот фильм также можно посмотреть на Smart TV или на компьютере.</p>
+   <p v-if="mobile && !(startIssue && alternative === null)" data-testid="codec-notice-mobile">{{ mobileHint }}</p>
    <p v-else>В KINOSOTA Player таких ограничений нет: продолжите просмотр в нём — плеер откроется автоматически, запускать его отдельно на компьютере не нужно.</p>
    <div class="compatibility-actions">
     <router-link v-if="!mobile && pro === false" class="primary" to="/profile?tab=billing">Оформить PRO</router-link>
     <button v-else-if="!mobile" type="button" class="primary" data-testid="codec-notice-desktop" :disabled="busy" :aria-busy="busy" @click="emit('desktop')">{{ busy ? 'Открываем KINOSOTA Player…' : '▶ Продолжить в KINOSOTA Player' }}</button>
+    <button v-if="retryShown" type="button" class="primary" data-testid="codec-notice-retry" @click="emit('retry')">Повторить</button>
     <button v-if="canBrowse && issue !== 'hls-video' && !phoneFatal" type="button" :class="mobile ? 'primary' : 'secondary'" data-testid="codec-notice-browser" @click="emit('browser')">{{ browseLabel }}</button>
    </div>
    <p v-if="!mobile && pro === false" class="compatibility-note">KINOSOTA Player — приложение для Windows, macOS и Linux, доступно с подпиской PRO.</p>

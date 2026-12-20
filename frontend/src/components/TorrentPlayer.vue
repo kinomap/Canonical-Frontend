@@ -50,7 +50,7 @@ import { VEIL_SAFETY_MS, createStageVeil, type StageVeil } from '@/lib/stageVeil
 import { StreamRecovery, isFinalRecoveryError, recoverableMediaError, resumeTarget, type RecoveryAttempt, type RecoveryResult } from '@/lib/streamRecovery'
 import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, fadeInFilm, firstFrameWatcher, holdWarm, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, prefersReducedMotion, type IntroGate } from '@/lib/cinemaIntro'
 // TZ «unified mobile player» (phones only): the shared stage orchestrator, the gain manager and the stage log.
-import { createPhoneIntroGate, createSeekIndicator, createStageFlow, hlsFailureFatal, phoneReleaseVerdict, probeHlsStart, stageLog, withVideoCodecs, type PhoneIntroGate, type ReleaseMedia } from '@/lib/mobileStageFlow'
+import { createPhoneIntroGate, createSeekIndicator, createStageFlow, hlsFailureFatal, hlsStartFails, hlsStartIssue, phoneReleaseVerdict, probeHlsStart, stageLog, withVideoCodecs, type PhoneIntroGate, type ReleaseMedia } from '@/lib/mobileStageFlow'
 import { INTRO_FADE_OUT_MS, unlockStageAudio, isFadingIn, releaseStageAudio, retainStageAudio } from '@/lib/mobileAudioFade'
 // iOS phones (0.5.7.11): the intro's audio-only file is fetched + decoded when the page opens, ready at the ▶ tap.
 import { warmIntroAudio } from '@/lib/introBufferAudio'
@@ -92,7 +92,12 @@ const props = withDefaults(defineProps<{
   launchError?: string
   /** Phones: server facts of the selected file (`file_name`, `video_codec`, `video_bit_depth`…; absent = unknown). */
   sourceMedia?: ReleaseMedia | null
-}>(), { poster: undefined, tmdbId: undefined, torrentStatus: undefined, ready: undefined, choice: undefined, mobilePlaybackPath: null, sourceTitle: undefined, audioRisk: undefined, voiceNotice: null, browserNote: '', launchBusy: false, launchMessage: '', launchError: '', sourceMedia: null })
+  /**
+   * 0.5.7.12 phones (useTorrentWatch.phoneAlternative): what the list offers instead of the shown release — the
+   * notice then never promises «выберите ниже другое качество» when there is none. null: unknown (old text).
+   */
+  phoneAlternative?: 'ready' | 'candidate' | 'none' | null
+}>(), { poster: undefined, tmdbId: undefined, torrentStatus: undefined, ready: undefined, choice: undefined, mobilePlaybackPath: null, sourceTitle: undefined, audioRisk: undefined, voiceNotice: null, browserNote: '', launchBusy: false, launchMessage: '', launchError: '', sourceMedia: null, phoneAlternative: null })
 /** «silent»: the browser played the stream without sound — the page drops that release's browser badge. */
 const emit = defineEmits<{retry: []; desktop: []; silent: [kind: 'audio']; prestart: [] }>()
 
@@ -106,6 +111,20 @@ const hlsNotice = ref('')
 const mobileHlsAllowed = computed(() => mobile && !isSmartTvClient() && !!props.mobilePlaybackPath)
 const mobilePlatform = computed(() => mobileHlsAllowed.value ? detectMobilePlatform() : 'desktop')
 const usingAndroidHls = computed(() => mobileHlsAllowed.value && mobilePlatform.value === 'android' && usingHls.value)
+/** 0.5.7.12: the phone stage of a torrent (never desktop, never the Smart TV portal). */
+const phoneUi = mobile && !isSmartTvClient()
+/**
+ * 0.5.7.12 iPhone (TZ «mobile torrent unified» факт 6): the first moments of the intro belong to the intro alone —
+ * the film's stream (src, HLS probe) starts INTRO_QUIET_MS after the tap and its element only fetches metadata
+ * meanwhile, as the clean Telegram player does (VideoPlayer filmPreload): no full-speed download and decode next to
+ * the intro's first sound on an A11 iPhone.
+ */
+const INTRO_QUIET_MS = 1500
+const introQuiet = ref(false)
+let introQuietTimer: ReturnType<typeof setTimeout> | undefined
+const filmPreload = computed(() => (introQuiet.value ? 'metadata' : 'auto'))
+/** 0.5.7.12 phones: the server's / player's own sentence on a busy / timeout / limit notice. */
+const issueMessage = ref('')
 type HlsInstanceLike = {
   loadSource: (url: string) => void
   attachMedia: (element: HTMLVideoElement) => void
@@ -545,11 +564,14 @@ function iosProgressiveOk(): boolean {
   return /\.(?:mp4|m4v|mov)\s*$/i.test(String(props.sourceMedia?.file_name || props.sourceTitle || ''))
 }
 /** iOS (Блок Г п.2.3): after 422 / 503 / 504 (or no HLS slot) a progressive MKV / TS / AVI never goes into <video>. */
-function refuseProgressive(status: number) {
+function refuseProgressive(status: number, reason?: string | null) {
   stopPlayback()
   if (status === 422) issue.value = { kind: 'format', stopped: true }
+  // 0.5.7.12 phones: one honest screen inside the stage — a really loaded node (busy) vs a slow / failed start
+  // (timeout), never the old «Режим для телефона сейчас занят» text over the poster.
+  else if (phoneUi) issue.value = { kind: hlsStartIssue(status, reason), stopped: true }
   else streamError.value = 'Режим для телефона сейчас занят. Повторите попытку через минуту или выберите другую раздачу.'
-  stageLog('flow:no-progressive-fallback', { surface: 'torrent', status })
+  stageLog('flow:no-progressive-fallback', { surface: 'torrent', status, reason: reason ?? null })
 }
 /** Phones: the light HLS start probe under the intro (first bytes, or a fatal 415 / 404 / 410 / 422 at once). */
 let hlsProbeAbort: AbortController | null = null
@@ -562,7 +584,15 @@ function startHlsProbe(url: string, id: number) {
     if (id !== launchId || controller.signal.aborted) return
     if (result.state === 'ready') { flow.firstBytes('hls'); allowAdPrepare('hls-probe'); handoff(); return }
     if (result.state !== 'failed' || !result.status) return
-    if (!hlsFailureFatal(result.status, mobilePlatform.value !== 'ios' || iosProgressiveOk())) return
+    const progressiveOk = mobilePlatform.value !== 'ios' || iosProgressiveOk()
+    if (!hlsFailureFatal(result.status, progressiveOk)) {
+      // 0.5.7.12: iOS with an MKV / TS / AVI has no progressive way out — a 502 / 503 / 504 of the playlist, the init or
+      // the first segment ends the intro now (no ad, no /ads/prepare) and shows the honest screen.
+      if (!phoneUi || progressiveOk || !hlsStartFails(result.status)) return
+      flow.fatal(`hls-${result.status}`)
+      refuseProgressive(result.status)
+      return
+    }
     // A fatal answer while the intro plays aborts it at once (MIN_INTRO_MS does not apply).
     flow.fatal(`hls-${result.status}`)
     if (result.status === 422) { refuseProgressive(422); return }
@@ -591,6 +621,19 @@ async function fallbackHlsToProgressive(id = launchId, status = 0): Promise<bool
 async function setTicketSource(ticket: PlaybackTicket, id: number, resume = 0, loadAndroid = true): Promise<void> {
   currentTicket.value = ticket
   const wantsHls = mobileHlsAllowed.value && !hlsFallbackUsed.value && props.mobilePlaybackPath?.mode === 'hls'
+  // The backend gave no HLS and this iPhone cannot open the file progressively: the honest screen at once (the intro
+  // stops right here, no ad is prepared), with the server's reason (busy vs timeout).
+  if (wantsHls && !(ticket.hls_available && ticket.hls_url) && mobilePlatform.value === 'ios' && !iosProgressiveOk()) {
+    refuseProgressive(503, ticket.hls_reason ?? null)
+    return
+  }
+  if (phoneUi && mobilePlatform.value === 'ios' && resume === 0 && launching.value && introOn && !introGone.value) {
+    const quiet = INTRO_QUIET_MS - (introClock.now() - introStart)
+    if (quiet > 0) {
+      await new Promise((done) => setTimeout(done, quiet))
+      if (id !== launchId) return
+    }
+  }
   if (wantsHls && ticket.hls_available && ticket.hls_url) {
     const url = withHlsOptions(ticket.hls_url, props.mobilePlaybackPath?.audioOrdinal, props.mobilePlaybackPath?.caps ?? '', resume)
     resumeAt = resume > 0 ? resume : null
@@ -607,7 +650,7 @@ async function setTicketSource(ticket: PlaybackTicket, id: number, resume = 0, l
   }
 
   // The backend gave no HLS (hls_available: false — no free slot / node without HLS): progressive + banner.
-  if (wantsHls && mobilePlatform.value === 'ios' && !iosProgressiveOk()) { refuseProgressive(503); return }
+  if (wantsHls && mobilePlatform.value === 'ios' && !iosProgressiveOk()) { refuseProgressive(503, ticket.hls_reason ?? null); return }
   if (wantsHls) { hlsFallbackUsed.value = true; hlsNotice.value = hlsFallbackText(503) }
   destroyHls()
   usingHls.value = false
@@ -661,8 +704,14 @@ async function startPlayback(force = false) {
   hlsLanding = null
   currentTicket.value = null
   issue.value = null
+  issueMessage.value = ''
   streamError.value = ''
   streamLoading.value = true
+  if (phoneUi && mobilePlatform.value === 'ios') {
+    clearTimeout(introQuietTimer)
+    introQuiet.value = true
+    introQuietTimer = setTimeout(() => { introQuiet.value = false }, INTRO_QUIET_MS)
+  }
   // Phones: the box (film + ad elements) mounts at the tap with a fresh ad plan and is unlocked in it;
   // desktop keeps its order (fresh plan once launching, below).
   // The pre-mounted film shell and the stage AudioContext are unlocked synchronously in the tap; the ad element
@@ -714,6 +763,7 @@ async function startPlayback(force = false) {
   filmLimit = setTimeout(() => {
     if (id !== launchId || !launching.value || filmWarm || introGone.value) return
     stopPlayback()
+    if (phoneUi) { showStartIssue('timeout', 'Фильм слишком долго не начинается — повторите попытку или выберите другое качество.'); return }
     streamError.value = 'Не удалось начать воспроизведение. Повторите попытку.'
   }, FILM_WAIT_LIMIT_MS)
   try {
@@ -739,17 +789,33 @@ async function startPlayback(force = false) {
     }
     if (e instanceof ApiError && e.status === 409 && e.detail?.code === 'CONCURRENT_STREAM_LIMIT') {
       // Other devices of the account already use every stream: say so instead of a generic failure.
+      if (phoneUi) { stopPlayback(); showStartIssue('limit', e.detail.message || ''); return }
       streamError.value = e.detail.message || 'Превышен лимит одновременных просмотров на аккаунте. Остановите просмотр на другом устройстве.'
       return
     }
+    if (phoneUi) { stopPlayback(); showStartIssue('timeout', 'Не удалось получить ссылку для воспроизведения — повторите попытку.'); return }
     streamError.value = 'Не удалось получить ссылку для воспроизведения. Повторите попытку.'
   } finally {
     if (id === launchId) streamLoading.value = false
   }
 }
 
+/** 0.5.7.12 phones: a start that failed (busy / timeout / limit) — the one honest notice of the stage, with «Повторить». */
+function showStartIssue(kind: 'busy' | 'timeout' | 'limit', message = '') {
+  issueMessage.value = message
+  issue.value = { kind, stopped: true }
+}
+const retryable = computed(() => phoneUi && !!issue.value && (issue.value.kind === 'busy' || issue.value.kind === 'timeout' || issue.value.kind === 'limit'))
+/** «Повторить» on that notice: the tap is a user gesture, the whole chain (intro, ticket, probe) runs again. */
+function retryStart() {
+  issue.value = null
+  issueMessage.value = ''
+  void startPlayback()
+}
 function stopPlayback() {
   launchId++
+  clearTimeout(introQuietTimer)
+  introQuiet.value = false
   destroyHls()
   usingHls.value = false
   hlsFallbackUsed.value = false
@@ -911,6 +977,7 @@ function giveUpRecovery(attempt: RecoveryAttempt) {
   logRecovery('stream recovery gave up', { attempts: attempt.attempt, reason: attempt.reason, position: Math.round(attempt.position) })
   // Explicit, never silent: the viewer sees why the film stopped and can start it again.
   stopPlayback()
+  if (phoneUi) { showStartIssue('timeout', 'Воспроизведение прервалось — проверьте соединение и повторите попытку.'); return }
   streamError.value = 'Воспроизведение прервалось. Проверьте соединение и повторите попытку.'
 }
 const recovery = new StreamRecovery(runRecovery)
@@ -968,6 +1035,8 @@ function onSeeked() {
 }
 
 function onVideoError() {
+  // 0.5.7.12 phones: the element of a start that is already stopped (an honest notice is on) reports nothing new.
+  if (phoneUi && (issue.value || !streamUrl.value)) return
   if (usingHls.value) {
     // hls.js (Android) reports its own failures through Hls.Events.ERROR (onHlsFatal).
     if (usingAndroidHls.value) return
@@ -986,6 +1055,7 @@ function onVideoError() {
   stopPlayback()
   // 3 = decode, 4 = format / codecs not supported; anything else is the connection.
   if (code === 3 || code === 4) issue.value = { kind: risks.value.length || code === 3 ? 'codec' : 'container', stopped: true }
+  else if (phoneUi) showStartIssue('timeout', 'Воспроизведение прервалось — проверьте соединение и повторите попытку.')
   else streamError.value = 'Воспроизведение прервалось. Проверьте соединение и повторите попытку.'
 }
 function silent(kind: 'video' | 'audio') {
@@ -1351,7 +1421,7 @@ function onStageTap() {
   void playInBrowser()
 }
 onBeforeUnmount(() => { veil?.dispose(); clearTimeout(veilGuard); clearTimeout(stageSafety); destroyHls(); clearTimeout(soundGuard); clearTimeout(adWait); clearTimeout(adReveal); clearTimeout(introHold); releaseHold(); clearInterval(stallTimer); recovery.dispose(); finishAttempt(false) })
-onBeforeUnmount(() => { hlsProbeAbort?.abort(); seekIndicator.dispose() })
+onBeforeUnmount(() => { hlsProbeAbort?.abort(); seekIndicator.dispose(); clearTimeout(introQuietTimer) })
 watch(pickedFatal, (on) => { if (on) stageLog('flow:fatal-on-pick', { surface: 'torrent', reason: phoneVerdict.value?.reason }) }, { immediate: true })
 defineExpose({ startPlayback, playInBrowser })
 </script>
@@ -1379,7 +1449,7 @@ defineExpose({ startPlayback, playInBrowser })
           :controls="stage === 'film'"
           autoplay
           playsinline
-          preload="auto"
+          :preload="filmPreload"
           class="torrent-video"
           aria-label="Видеоплеер"
           @ended="onEnded"
@@ -1409,7 +1479,7 @@ defineExpose({ startPlayback, playInBrowser })
           </template>
         </div>
         <div v-if="veil" :ref="veil.bind" class="stage-veil" :class="{ on: veil.shown.value }" :style="{ transitionDuration: veil.ms + 'ms' }" aria-hidden="true" data-testid="stage-veil" />
-        <PlaybackCompatibility v-if="shownIssue" overlay :can-browse="!shownIssue.stopped" :codecs="shownIssue.kind === 'format' ? (phoneVerdict?.label || '') : ''" :issue="shownIssue.kind" :busy="launchBusy" :status="launchMessage" :error="launchError" :data-picked="pickedFatal ? 'true' : undefined" @desktop="emit('desktop')" @browser="browseAnyway" @close="closeNotice" />
+        <PlaybackCompatibility v-if="shownIssue" overlay :can-browse="!shownIssue.stopped" :codecs="shownIssue.kind === 'format' ? (phoneVerdict?.label || '') : ''" :issue="shownIssue.kind" :busy="launchBusy" :status="launchMessage" :error="launchError" :alternative="phoneUi ? phoneAlternative : null" :retry="retryable" :message="issueMessage" :data-picked="pickedFatal ? 'true' : undefined" @desktop="emit('desktop')" @browser="browseAnyway" @close="closeNotice" @retry="retryStart" />
       </div>
       <div v-else-if="streamUrl || launching || starting" class="torrent-video-wrap" :class="{ 'has-notice': issue }" :aria-busy="launching || starting" data-testid="torrent-video-wrap">
         <!-- Phones: the element exists source-less from the tap on (unlockMedia); desktop only with a stream. -->

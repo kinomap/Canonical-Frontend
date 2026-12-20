@@ -124,6 +124,18 @@ const canRebuild = computed(() => !!props.state.view?.allowed && props.state.sou
 const health = computed(() => props.state.selected?.health ?? props.state.view?.health ?? null)
 const atRisk = computed(() => canRebuild.value && (health.value === 'degraded' || health.value === 'dead'))
 const riskTitle = computed(() => props.state.selected?.warning || props.state.view?.warning || '')
+/**
+ * 0.5.7.12 phones (Блок В п.3): a prepared healthy release of another quality is the free fix — offered first; the 🔄
+ * rebuild (a new tracker search and preparation) stays the last resort. Desktop keeps its sentence.
+ */
+const readyFix = computed(() => (props.state.phone ? props.state.readyAlternative : null))
+const readyFixLabel = computed(() => readyFix.value ? [readyFix.value.quality, readyFix.value.source_type].filter(Boolean).join(' ') || 'другую раздачу' : '')
+/** 0.5.7.12 phones: the pill says whether a click plays at once or prepares a release first. */
+function pillTitle(q: { label: string; available: boolean; ready?: boolean }): string {
+  if (!q.available) return 'Нет раздачи в этом качестве'
+  if (!props.state.phone || q.ready === undefined) return `Качество ${q.label}`
+  return q.ready ? `Качество ${q.label}: готово, запустится сразу` : `Качество ${q.label}: потребуется подготовка (несколько минут)`
+}
 async function primary() {
   const state = props.state
   switch (state.action) {
@@ -192,14 +204,15 @@ defineExpose({ primary: primaryFromPlayer })
         <button v-if="canRebuild" type="button" class="watch-rebuild" data-testid="rebuild-button" title="Пересобрать источник (подобрать рабочую раздачу)" aria-label="Пересобрать источник (подобрать рабочую раздачу)" :disabled="!!state.busy || state.rebuildPending" :aria-busy="rebuilding" @click="state.rebuild()"><RefreshCw :size="20" :class="{ spinning: rebuilding }" aria-hidden="true" /><span class="watch-rebuild-tooltip" role="tooltip">Пересобрать источник (подобрать рабочую раздачу)</span></button>
       </div>
       <TorrentProgress v-if="actionProgress" class="watch-action-progress" data-testid="watch-action-progress" :status="actionProgress.status" :stage="actionProgress.stage" :progress="actionProgress.progress" :start-ms="actionProgress.startMs" :label="actionProgress.label" />
-      <div v-if="atRisk && !rebuilding" class="source-warning-badge" :class="health === 'dead' ? 'text-red' : 'text-amber'" data-testid="source-warning" role="status" :title="riskTitle"><AlertTriangle :size="16" aria-hidden="true" /><span>Раздача может не запуститься. Нажмите 🔄 рядом со «Смотреть», чтобы пересобрать</span></div>
+      <div v-if="atRisk && !rebuilding && readyFix" class="source-warning-badge text-amber" data-testid="source-warning" role="status" :title="riskTitle"><AlertTriangle :size="16" aria-hidden="true" /><span>Раздача может работать нестабильно. Готовое {{ readyFixLabel }} запустится сразу</span><button type="button" class="source-warning-switch" data-testid="source-warning-switch" @click="state.switchToReady()">Переключиться</button></div>
+      <div v-else-if="atRisk && !rebuilding" class="source-warning-badge" :class="health === 'dead' ? 'text-red' : 'text-amber'" data-testid="source-warning" role="status" :title="riskTitle"><AlertTriangle :size="16" aria-hidden="true" /><span>Раздача может не запуститься. Нажмите 🔄 рядом со «Смотреть», чтобы пересобрать</span></div>
       <p v-if="statusShown" class="watch-status" data-testid="watch-status"><span class="watch-check" aria-hidden="true">✓</span> Выбрано: <span class="watch-facts"><template v-for="(fact, i) in statusFacts" :key="i">{{ i ? ' · ' : '' }}<span :class="fact.cls || undefined" :data-testid="fact.cls ? 'watch-seeders' : undefined">{{ fact.text }}</span></template></span></p>
       <p v-if="hint" class="watch-hint" data-testid="watch-hint"><RefreshCw v-if="hintSpinning" class="watch-hint-spinner spinning" data-testid="watch-hint-spinner" :size="14" aria-hidden="true" />{{ hint }}</p>
       <div v-if="state.view?.allowed && state.sources.length" class="watch-options" data-testid="watch-options">
         <div class="watch-section">
           <span id="watch-quality-label" class="watch-label">Качество</span>
           <div class="watch-chips" role="group" aria-labelledby="watch-quality-label">
-            <button v-for="q in state.qualityOptions" :key="q.value" type="button" class="watch-pill" :class="{ active: q.active, missing: !q.available }" :disabled="!q.available" :aria-pressed="q.active" :title="q.available ? `Качество ${q.label}` : 'Нет раздачи в этом качестве'" @click="state.pickQuality(q.value)"><s v-if="!q.available">{{ q.value }}</s><template v-else>{{ q.label }}</template></button>
+            <button v-for="q in state.qualityOptions" :key="q.value" type="button" class="watch-pill" :class="{ active: q.active, missing: !q.available, 'is-ready': state.phone && q.available && q.ready === true, 'is-candidate': state.phone && q.available && q.ready === false }" :disabled="!q.available" :aria-pressed="q.active" :title="pillTitle(q)" :data-ready="state.phone && q.available && q.ready !== undefined ? String(q.ready) : undefined" @click="state.pickQuality(q.value)"><s v-if="!q.available">{{ q.value }}</s><template v-else>{{ q.label }}<span v-if="state.phone && q.ready === false" class="pill-prep" aria-hidden="true">⏳</span><span v-else-if="state.phone && q.ready === true" class="pill-ready" aria-hidden="true">✓</span></template></button>
           </div>
         </div>
         <div v-if="state.languageOptions.length" class="watch-section">
@@ -312,6 +325,11 @@ defineExpose({ primary: primaryFromPlayer })
 .watch-pill:hover:not(.active):not(:disabled){background:rgba(255,255,255,.1);border-color:rgba(255,255,255,.22);color:#f5f5f5}
 .watch-pill.active{background:rgba(245,245,245,.12);border-color:rgba(245,245,245,.35);color:#f5f5f5}
 .watch-pill.missing{background:rgba(255,255,255,.02);border-color:rgba(255,255,255,.06);color:rgba(255,255,255,.3);cursor:not-allowed}
+/* 0.5.7.12 phones: ✓ a prepared quality (plays at once), ⏳ one that needs a preparation first. */
+.watch-pill .pill-ready{color:#7ee0a1;font-size:12px}
+.watch-pill .pill-prep{font-size:11px;opacity:.8}
+.watch-pill.is-candidate:not(.active){border-style:dashed}
+.source-warning-switch{flex:none;margin-left:auto;padding:4px 10px;border:1px solid currentColor;border-radius:6px;background:transparent;color:inherit;font:inherit;font-weight:700;cursor:pointer}
 .watch-pill.missing s{text-decoration-thickness:1px}
 .watch-pill:focus-visible,.watch-refresh:focus-visible{outline:2px solid #ffd24d;outline-offset:2px}
 .watch-flag{flex:none;width:18px;height:12px;border-radius:2px;box-shadow:0 0 0 1px rgba(255,255,255,.18)}

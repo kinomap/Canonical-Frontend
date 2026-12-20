@@ -195,7 +195,8 @@ describe('TorrentPlayer mobile HLS', () => {
   })
 
   it('a native iOS HLS video error falls back to the progressive ticket URL with the banner', async () => {
-    const probe = vi.fn(async () => ({ ok: false, status: 503 }))
+    // 0.5.7.12: the start probe (with an AbortSignal) passes; only the status asked after the video error is 503.
+    const probe = vi.fn(async (_url: string, init?: { signal?: AbortSignal }) => (init?.signal ? { ok: true, status: 200, text: async () => '' } : { ok: false, status: 503 }))
     vi.stubGlobal('fetch', probe)
     const w = await player(IPHONE)
     // TZ Блок Г п.2.3: iOS falls back to the progressive file only when it is an MP4 (never MKV / TS / AVI).
@@ -222,7 +223,10 @@ describe('TorrentPlayer mobile HLS', () => {
     await flushPromises()
     expect(w.get('video.torrent-video').attributes('src')).toBeUndefined()
     expect(w.find('[data-testid="hls-fallback-banner"]').exists()).toBe(false)
-    expect(w.text()).toContain('Режим для телефона сейчас занят')
+    // 0.5.7.12: one honest screen in the stage — 503 is a really loaded node (busy), with «Повторить».
+    expect(w.text()).toContain('Сервер для телефона сейчас перегружен')
+    expect(w.text()).not.toContain('Режим для телефона сейчас занят')
+    expect(w.find('[data-testid="codec-notice-retry"]').exists()).toBe(true)
     w.unmount()
   })
 
