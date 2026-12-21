@@ -29,7 +29,8 @@ describe('Shared poster rhythm',()=>{
  const css=read('styles/pageFrame.css')
  it('has one responsive column count and gap for rails and catalogs',()=>{
   for(const value of ['--poster-columns: 2','--poster-columns: 3','--poster-columns: 4','--poster-columns: 5','--poster-gap: 16px','--poster-gap: 20px'])expect(css).toContain(value)
-  expect(read('components/MovieRail.vue')).toContain('flex: 0 0 var(--poster-width)')
+  expect(read('components/CatalogRail.vue')).toContain('flex: 0 0 var(--poster-width)')
+  expect(read('components/MovieRail.vue')).toContain('<CatalogRail')
  })
  for(const name of ['CatalogView','SeriesCatalogView','GenresView'])it(name+' uses shared columns and gap',()=>{
   const source=read('views/'+name+'.vue')

@@ -16,6 +16,8 @@ export const RAIL_MARGIN = '100% 0px'
  * the 2 visible phone cards loaded and the rest stayed black during a swipe.
  */
 export const TRACK_MARGIN = '0px 150% 0px 150%'
+/** The same window as TRACK_MARGIN in track widths, for the geometric sweep below. */
+export const TRACK_SWEEP_WIDTHS = 1.5
 
 const viewportGates = new Map<string, Gate>()
 function viewportGate(rootMargin: string): Gate {
@@ -52,37 +54,76 @@ const SCROLL_ROOT: InjectionKey<Gate> = Symbol('near-viewport-scroll-root')
 /**
  * Makes `root` (a horizontal scroll container) the visibility root for every useNearViewport()
  * below it. Elements registered before the root element exists wait for it.
+ *
+ * 0.5.7.14: the IntersectionObserver is only the fast path. A geometric sweep (the track's own rect widened by
+ * TRACK_SWEEP_WIDTHS on both sides) runs when the track appears, on every track scroll / resize (rAF-throttled,
+ * passive) and after new cards register, so a poster never waits on how an engine (iOS WebKit) resolves a
+ * percentage rootMargin on an explicit scroll root, or on an observer callback that never comes.
  */
 export function provideScrollRoot(root: Ref<HTMLElement | null>, rootMargin = TRACK_MARGIN) {
   const waiting = new Map<Element, Show>()
   let observer: IntersectionObserver | undefined
   let observed: HTMLElement | null = null
+  let frame = 0
+  const reveal = (target: Element) => {
+    const done = waiting.get(target)
+    if (!done) return
+    waiting.delete(target)
+    observer?.unobserve(target)
+    done()
+  }
+  const sweep = () => {
+    frame = 0
+    const element = observed ?? root.value
+    if (!element || !waiting.size) return
+    const box = element.getBoundingClientRect()
+    const reach = Math.max(box.width, 1) * TRACK_SWEEP_WIDTHS
+    for (const target of [...waiting.keys()]) {
+      const rect = target.getBoundingClientRect()
+      if (rect.right >= box.left - reach && rect.left <= box.right + reach) reveal(target)
+    }
+  }
+  const schedule = () => {
+    if (frame) return
+    frame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(sweep) : (setTimeout(sweep, 16) as unknown as number)
+  }
+  const unlisten = (element: HTMLElement | null) => {
+    element?.removeEventListener('scroll', schedule)
+    if (typeof window !== 'undefined') window.removeEventListener('resize', schedule)
+  }
   const start = (element: HTMLElement) => {
     observed = element
-    observer = new IntersectionObserver(entries => {
-      for (const entry of entries) if (entry.isIntersecting) {
-        const done = waiting.get(entry.target)
-        waiting.delete(entry.target)
-        observer?.unobserve(entry.target)
-        done?.()
-      }
-    }, { root: element, rootMargin })
-    for (const target of waiting.keys()) observer.observe(target)
+    element.addEventListener('scroll', schedule, { passive: true })
+    if (typeof window !== 'undefined') window.addEventListener('resize', schedule, { passive: true })
+    if (typeof IntersectionObserver !== 'undefined') {
+      observer = new IntersectionObserver(entries => {
+        for (const entry of entries) if (entry.isIntersecting) reveal(entry.target)
+      }, { root: element, rootMargin })
+      for (const target of waiting.keys()) observer.observe(target)
+    }
+    schedule()
   }
   watch(root, (element) => {
     if (element === observed && observer) return
+    unlisten(observed)
     observer?.disconnect()
     observer = undefined
     observed = null
-    if (element && typeof IntersectionObserver !== 'undefined') start(element)
+    if (element) start(element)
   }, { flush: 'post' })
-  onUnmounted(() => { observer?.disconnect(); observer = undefined; observed = null; waiting.clear() })
+  onUnmounted(() => {
+    unlisten(observed)
+    if (frame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame)
+    frame = 0
+    observer?.disconnect(); observer = undefined; observed = null; waiting.clear()
+  })
   provide(SCROLL_ROOT, {
     observe(element, show) {
       if (typeof IntersectionObserver === 'undefined') { show(); return () => {} }
       waiting.set(element, show)
-      if (!observer && root.value) start(root.value)
+      if (!observed && root.value) start(root.value)
       else observer?.observe(element)
+      if (observed) schedule()
       return () => { waiting.delete(element); observer?.unobserve(element) }
     },
   })

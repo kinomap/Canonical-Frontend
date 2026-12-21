@@ -2,12 +2,9 @@
 import UserAvatar from './UserAvatar.vue'
 import { t } from '@/i18n'
 import { computed, ref, watch, onMounted, onUnmounted, nextTick } from 'vue'
-import {
-  Home, Bell, ArrowRight, Layers,
-  Swords, Compass, Sparkles, Smile, Footprints, Video,
-  Theater, Users, Wand2, Landmark, Ghost, Music,
-  Search, Heart, Rocket, Zap, Shield, Sun, Tv
-} from 'lucide-vue-next'
+import { Home, Bell, ArrowRight, Layers, Tv } from 'lucide-vue-next'
+import { TORRENT_MOVIE_GENRES, TORRENT_TV_GENRES } from '@/utils/torrentGenres'
+import MobileMenuDrawer from '@/components/MobileMenuDrawer.vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import SearchBar from '@/components/SearchBar.vue'
@@ -18,54 +15,6 @@ const router = useRouter()
 const route = useRoute()
 const torrentMode = computed(() => route.path === '/torrents' || route.path.startsWith('/torrents/'))
 const authStore = useAuthStore()
-
-interface TorrentGenreItem {
-  id: number
-  name: string
-  slug: string
-  icon: any
-}
-
-const TORRENT_MOVIE_GENRES: TorrentGenreItem[] = [
-  { id: 28, name: 'Боевик', slug: 'boevik', icon: Swords },
-  { id: 12, name: 'Приключения', slug: 'prikljuchenija', icon: Compass },
-  { id: 16, name: 'Мультфильм', slug: 'multfilm', icon: Sparkles },
-  { id: 35, name: 'Комедия', slug: 'komedija', icon: Smile },
-  { id: 80, name: 'Криминал', slug: 'kriminal', icon: Footprints },
-  { id: 99, name: 'Документальный', slug: 'dokumentalnyj', icon: Video },
-  { id: 18, name: 'Драма', slug: 'drama', icon: Theater },
-  { id: 10751, name: 'Семейный', slug: 'semejnyj', icon: Users },
-  { id: 14, name: 'Фэнтези', slug: 'fentezi', icon: Wand2 },
-  { id: 36, name: 'История', slug: 'istorija', icon: Landmark },
-  { id: 27, name: 'Ужасы', slug: 'uzhasy', icon: Ghost },
-  { id: 10402, name: 'Музыка', slug: 'muzyka', icon: Music },
-  { id: 9648, name: 'Детектив', slug: 'detektiv', icon: Search },
-  { id: 10749, name: 'Мелодрама', slug: 'melodrama', icon: Heart },
-  { id: 878, name: 'Фантастика', slug: 'fantastika', icon: Rocket },
-  { id: 10770, name: 'Телефильм', slug: 'televizionnyj-fil-m', icon: Tv },
-  { id: 53, name: 'Триллер', slug: 'triller', icon: Zap },
-  { id: 10752, name: 'Военный', slug: 'voennyj', icon: Shield },
-  { id: 37, name: 'Вестерн', slug: 'vestern', icon: Sun },
-]
-
-const TORRENT_TV_GENRES: TorrentGenreItem[] = [
-  { id: 10759, name: 'Боевик и приключения', slug: 'boevik', icon: Swords },
-  { id: 16, name: 'Мультфильм', slug: 'multfilm', icon: Sparkles },
-  { id: 35, name: 'Комедия', slug: 'komedija', icon: Smile },
-  { id: 80, name: 'Криминал', slug: 'kriminal', icon: Footprints },
-  { id: 99, name: 'Документальный', slug: 'dokumentalnyj', icon: Video },
-  { id: 18, name: 'Драма', slug: 'drama', icon: Theater },
-  { id: 10751, name: 'Семейный', slug: 'semejnyj', icon: Users },
-  { id: 10762, name: 'Детский', slug: 'semejnyj', icon: Sparkles },
-  { id: 9648, name: 'Детектив', slug: 'detektiv', icon: Search },
-  { id: 10763, name: 'Новости', slug: 'dokumentalnyj', icon: Video },
-  { id: 10764, name: 'Реалити-шоу', slug: 'televizionnyj-fil-m', icon: Tv },
-  { id: 10765, name: 'НФ и Фэнтези', slug: 'fantastika', icon: Rocket },
-  { id: 10766, name: 'Мыльная опера', slug: 'melodrama', icon: Heart },
-  { id: 10767, name: 'Ток-шоу', slug: 'komedija', icon: Smile },
-  { id: 10768, name: 'Война и политика', slug: 'voennyj', icon: Shield },
-  { id: 37, name: 'Вестерн', slug: 'vestern', icon: Sun },
-]
 
 const selectedGenreTab = ref<'movie' | 'tv'>('movie')
 watch(() => route.query.kind, (val) => {
@@ -90,9 +39,9 @@ const searchQuery = ref(String(route.query.q||''))
 watch(()=>route.query.q,value=>{searchQuery.value=String(value||'')})
 const mobileMenuOpen = ref(false)
 const desktopSearch = ref<InstanceType<typeof SearchBar> | null>(null)
-const mobileSearch = ref<InstanceType<typeof SearchBar> | null>(null)
+const mobileDrawer = ref<InstanceType<typeof MobileMenuDrawer> | null>(null)
 async function focusSearch() {
- if (window.matchMedia(torrentMode.value?'(max-width: 1279px)':'(max-width: 1023px)').matches) { mobileMenuOpen.value=true; await nextTick(); mobileSearch.value?.focus() }
+ if (window.matchMedia(torrentMode.value?'(max-width: 1279px)':'(max-width: 1023px)').matches) { mobileMenuOpen.value=true; await nextTick(); mobileDrawer.value?.focusSearch() }
  else desktopSearch.value?.focus()
 }
 function shortcut(event: KeyboardEvent) { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase()==='k' && !event.altKey) {event.preventDefault();focusSearch()} }
@@ -252,112 +201,18 @@ watch(route, () => {
           :aria-label="t('Toggle Navigation Menu')"
           @click="toggleMobileMenu"
         >
-          <svg v-if="!mobileMenuOpen" xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <!-- 0.5.7.14: the drawer has its own × (burger-menu-ref.jpg keeps ≡ on the dimmed page) -->
+          <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <line x1="4" x2="20" y1="12" y2="12"/>
             <line x1="4" x2="20" y1="6" y2="6"/>
             <line x1="4" x2="20" y1="18" y2="18"/>
-          </svg>
-          <svg v-else xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="18" y1="6" x2="6" y2="18"/>
-            <line x1="6" y1="6" x2="18" y2="18"/>
           </svg>
         </button>
       </div>
     </div>
 
-    <!-- Mobile Drawer Menu -->
-    <div v-if="mobileMenuOpen" class="mobile-menu-drawer">
-      <div class="mobile-search-wrapper">
-        <SearchBar :torrent="torrentMode" ref="mobileSearch"
-          v-model="searchQuery"
-          placeholder="Поиск фильмов, сериалов..."
-          @search="handleSearch"
-        />
-      </div>
-
-      <nav v-if="!torrentMode" class="mobile-nav" aria-label="Мобильная навигация">
-        <router-link to="/" class="mobile-nav-link" @click="closeMobileMenu">{{ t("Home") }}</router-link>
-        <router-link to="/movies" class="mobile-nav-link" @click="closeMobileMenu">{{ t("Movies") }}</router-link>
-        <router-link to="/series" class="mobile-nav-link" @click="closeMobileMenu">{{ t("Series") }}</router-link>
-        <router-link to="/genres" class="mobile-nav-link" @click="closeMobileMenu">{{ t("Genres") }}</router-link>
-
-        <router-link to="/torrents" class="mobile-nav-link torrent-nav-entry" @click="closeMobileMenu">Торренты</router-link>
-        <button type="button" class="mobile-nav-link tv-nav-entry" data-testid="header-tv-mobile" aria-haspopup="dialog" @click="openTvModal"><Tv :size="18" aria-hidden="true" />ТВ</button>
-
-        <div class="mobile-auth-divider"></div>
-
-        <template v-if="authStore.isAuthenticated.value">
-          <router-link to="/profile" class="mobile-nav-link" @click="closeMobileMenu">{{ t("Profile (") }}{{ authStore.user.value?.username }})</router-link>
-          <button class="mobile-logout-btn" @click="authStore.logout(); closeMobileMenu()">{{ t("Sign Out") }}</button>
-        </template>
-        <template v-else>
-          <router-link to="/login" class="mobile-nav-link" @click="closeMobileMenu">{{ t("Sign In") }}</router-link>
-          <router-link to="/register" class="mobile-nav-link register" @click="closeMobileMenu">{{ t("Create Account") }}</router-link>
-        </template>
-      </nav>
-      <nav v-else class="mobile-nav" aria-label="Мобильная торрент навигация">
-        <router-link to="/torrents" class="mobile-nav-link" @click="closeMobileMenu">Главная</router-link>
-        <router-link to="/torrents?kind=movie" class="mobile-nav-link" @click="closeMobileMenu">Фильмы</router-link>
-        <router-link to="/torrents?kind=tv" class="mobile-nav-link" @click="closeMobileMenu">Сериалы</router-link>
-        <details class="mobile-genres">
-          <summary class="mobile-nav-link">Жанры ▾</summary>
-          <div class="mobile-genres-panel">
-            <div class="mobile-mega-tabs">
-              <button
-                type="button"
-                class="mobile-mega-tab"
-                :class="{ active: selectedGenreTab === 'movie' }"
-                @click.prevent="selectedGenreTab = 'movie'"
-              >
-                Фильмы
-              </button>
-              <button
-                type="button"
-                class="mobile-mega-tab"
-                :class="{ active: selectedGenreTab === 'tv' }"
-                @click.prevent="selectedGenreTab = 'tv'"
-              >
-                Сериалы
-              </button>
-            </div>
-            <router-link
-              :to="selectedGenreTab === 'movie' ? '/torrents?kind=movie' : '/torrents?kind=tv'"
-              class="mobile-all-link"
-              @click="closeMobileMenu"
-            >
-              <span>Все {{ selectedGenreTab === 'movie' ? 'фильмы' : 'сериалы' }}</span>
-              <ArrowRight :size="14" />
-            </router-link>
-            <div class="mobile-genre-grid">
-              <router-link
-                v-for="g in (selectedGenreTab === 'movie' ? TORRENT_MOVIE_GENRES : TORRENT_TV_GENRES)"
-                :key="g.id"
-                :to="`/torrents?kind=${selectedGenreTab}&genre=${g.id}`"
-                class="mobile-genre-card"
-                :class="{ active: String(route.query.genre) === String(g.id) && (route.query.kind || 'movie') === selectedGenreTab }"
-                @click="closeMobileMenu"
-              >
-                <div
-                  class="genre-banner-bg"
-                  :style="{ backgroundImage: `url('/genres/v2/${g.slug}.jpg')` }"
-                ></div>
-                <div class="genre-banner-overlay"></div>
-                <div class="genre-banner-content">
-                  <component :is="g.icon" :size="13" class="genre-banner-icon" />
-                  <span class="genre-banner-name">{{ g.name }}</span>
-                </div>
-              </router-link>
-            </div>
-          </div>
-        </details>
-        <router-link to="/torrents/library" class="mobile-nav-link" @click="closeMobileMenu">Кинотека</router-link>
-        <router-link to="/" class="mobile-nav-link main-catalog-link" @click="closeMobileMenu">Основной каталог</router-link>
-        <template v-if="!authStore.isAuthenticated.value">
-          <router-link to="/login" class="mobile-nav-link" @click="closeMobileMenu">Войти</router-link>
-          <router-link to="/register" class="mobile-nav-link" @click="closeMobileMenu">Регистрация</router-link>
-        </template>
-      </nav>
-    </div>
+    <!-- Mobile drawer (0.5.7.14, burger-menu-ref.jpg): one menu for both catalogues, the active one is the yellow segment. -->
+    <MobileMenuDrawer v-if="mobileMenuOpen" ref="mobileDrawer" v-model:query="searchQuery" :torrent-mode="torrentMode" @close="closeMobileMenu" @search="handleSearch" @tv="openTvModal" />
     <TvConnectModal :show="tvModalOpen" @close="closeTvModal" />
   </header>
 </template>
@@ -604,78 +459,7 @@ watch(route, () => {
   }
 }
 
-.mobile-menu-drawer {
-  background: var(--ui-bg);
-  border-bottom: 1px solid var(--ui-border);
-  padding: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.mobile-search-wrapper {
-  margin-bottom: 8px;
-}
-
-.mobile-nav {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.mobile-nav-link {
-  color: var(--ui-secondary);
-  text-decoration: none;
-  font-size: 1rem;
-  font-weight: 600;
-  padding: 8px 12px;
-  border-radius: var(--ui-radius);
-}
-
-.mobile-nav-link:hover {
-  background: rgba(255, 255, 255, 0.08) !important;
-  color: #ffffff !important;
-}
-
-.mobile-nav-link.torrent-nav-entry {
-  color: #2dd4bf !important;
-}
-
-.mobile-nav-link.torrent-nav-entry:hover {
-  color: #5eead4 !important;
-  background: rgba(45, 212, 191, 0.08) !important;
-}
-
-.mobile-nav-link.main-catalog-link {
-  color: #F5B800 !important;
-}
-
-.mobile-nav-link.main-catalog-link:hover {
-  color: #ffd447 !important;
-  background: rgba(245, 184, 0, 0.08) !important;
-}
-
-.mobile-nav-link.register {
-  color: var(--ui-link);
-}
-
-.mobile-auth-divider {
-  height: 1px;
-  background: var(--ui-raised);
-  margin: 4px 0;
-}
-
-.mobile-logout-btn {
-  background: transparent;
-  border: none;
-  color: var(--ui-danger);
-  font-size: 1rem;
-  font-weight: 600;
-  text-align: left;
-  padding: 8px 12px;
-  cursor: pointer;
-}
-
+/* 0.5.7.14: the drawer styles live in MobileMenuDrawer.vue (a scoped rule here would also hit its root). */
 @media (min-width: 1024px) and (max-width: 1100px) {
   .desktop-nav { gap:12px; }
   .header-left { gap:24px; }
@@ -691,7 +475,7 @@ watch(route, () => {
 <style scoped>
 .torrent-header{--ui-link:#9ce8d7;--ui-accent:#f4d45e}.torrent-brand-badge{display:flex;align-items:center;flex:none;padding:8px 6px;border:1px solid #527d7355;border-radius:6px}.torrent-brand-badge img{display:block;width:50px;height:auto}.torrent-header .brand-link{flex:0 0 auto}.torrent-header .header-left{flex:0 1 auto;gap:12px!important}.torrent-header .desktop-nav{gap:4px!important;white-space:nowrap}.torrent-header .nav-link{display:inline-flex;align-items:center;font-size:14px;padding:10px 12px!important}.torrent-header .header-right{flex:1 1 360px;gap:16px}.torrent-header .header-search{min-width:200px!important}.torrent-header .main-catalog-link{display:inline-flex;font-size:14px}.torrent-header .nav-link.active{color:#f4d45e!important}
 @media(min-width:1280px) and (max-width:1439px){.torrent-header .header-container{gap:12px!important}.torrent-header .header-left{gap:8px!important}.torrent-header .nav-link{font-size:12px;padding:10px 8px!important}.torrent-header .header-right{gap:12px}.torrent-header .register-btn{display:none}}
-@media(max-width:1279px){.torrent-header .desktop-nav,.torrent-header .header-search,.torrent-header .auth-controls,.torrent-header .notification-menu{display:none!important}.torrent-header .mobile-hamburger-btn{display:flex!important}.torrent-header .header-container{justify-content:space-between!important}.torrent-header .header-left{flex:1 1 auto}.torrent-header .header-right{flex:0 0 auto}.torrent-header .mobile-menu-drawer{display:block!important}}
+@media(max-width:1279px){.torrent-header .desktop-nav,.torrent-header .header-search,.torrent-header .auth-controls,.torrent-header .notification-menu{display:none!important}.torrent-header .mobile-hamburger-btn{display:flex!important}.torrent-header .header-container{justify-content:space-between!important}.torrent-header .header-left{flex:1 1 auto}.torrent-header .header-right{flex:0 0 auto}}
 @media(max-width:767px){.torrent-header .header-left{gap:8px!important}.torrent-brand-badge{padding:6px 4px}.torrent-brand-badge img{width:44px}.torrent-header :deep(.cinema-brand){font-size:18px}}
 
 /* Torrent Genres Mega Dropdown (Option 1: Cinematic Banners) */
@@ -879,70 +663,5 @@ watch(route, () => {
 }
 
 /* Mobile Genres Panel */
-.mobile-genres-panel {
-  padding: 10px 0;
-}
 
-.mobile-mega-tabs {
-  display: flex;
-  gap: 6px;
-  background: rgba(255, 255, 255, 0.05);
-  padding: 4px;
-  border-radius: 10px;
-  margin-bottom: 8px;
-}
-
-.mobile-mega-tab {
-  flex: 1;
-  background: transparent;
-  border: none;
-  color: #a1a1aa;
-  font-weight: 600;
-  font-size: 13px;
-  padding: 8px;
-  border-radius: 8px;
-  cursor: pointer;
-}
-
-.mobile-mega-tab.active {
-  background: #f5b800;
-  color: #0b0d12;
-}
-
-.mobile-all-link {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  color: #f5b800;
-  font-size: 13px;
-  font-weight: 600;
-  text-decoration: none;
-  padding: 8px 12px;
-  border-radius: 8px;
-  background: rgba(245, 184, 0, 0.08);
-  border: 1px solid rgba(245, 184, 0, 0.2);
-  margin-bottom: 8px;
-}
-
-.mobile-genre-grid {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 8px;
-}
-
-.mobile-genre-card {
-  position: relative;
-  height: 44px;
-  border-radius: 8px;
-  overflow: hidden;
-  display: flex;
-  align-items: center;
-  text-decoration: none;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  box-sizing: border-box;
-}
-
-.mobile-genre-card.active {
-  border-color: #f5b800;
-}
 </style>
