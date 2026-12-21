@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { NEW_RELEASES_URL } from '@/router/catalogSections'
 import { t } from '@/i18n'
-import { ref, onMounted, onUnmounted, computed } from 'vue'
+import { ref, onMounted, onUnmounted, computed, watch } from 'vue'
 import { apiClient } from '@/api/client'
-import type { HomeCollections } from '@/types/movie'
+import type { HomeCollections, MovieDetail, MovieSummary } from '@/types/movie'
 import { mergeHomeGenreCollections } from '@/utils/homeGenres'
+import { heroSlot, msUntilNextSlot, pickForSlot } from '@/utils/heroRotation'
+import { cleanTitle, contentPath } from '@/utils/contentPath'
 import MovieRail from '@/components/MovieRail.vue'
-import ShowcaseHero from '@/components/ShowcaseHero.vue'
+import CatalogHero from '@/components/CatalogHero.vue'
+import CatalogRailSkeleton from '@/components/CatalogRailSkeleton.vue'
 import QuickCategories from '@/components/QuickCategories.vue'
 
 // ── State ─────────────────────────────────────────────────────────────────────
@@ -34,6 +37,32 @@ const hasAnyMovies = computed(() => {
     !!c.hero
   )
 })
+
+// ── 4-hour hero (0.5.7.14: the same CatalogHero as the torrent home, with a Telegram title) ──────────
+// One title of this home per 4-hour UTC slot, the same for every viewer; its backdrop / overview come from the
+// existing /movies/{id} card (no backend change). A failed card keeps the poster-art hero, never a blank frame.
+const heroPool = computed<MovieSummary[]>(() => {
+  const c = collections.value
+  if (!c) return []
+  const all = [...(c.newest ?? []), ...(c.popular ?? []), ...(c.top_rated ?? []), ...(c.by_genre ?? []).flatMap(g => g.movies)]
+  return all.filter(m => m && m.poster && m.type !== 'series' && (!m.status || m.status === 'available'))
+})
+const heroPick = ref<MovieSummary | null>(null)
+const heroDetail = ref<MovieDetail | null>(null)
+const heroTitle = computed(() => (heroPick.value ? cleanTitle(heroDetail.value?.title || heroPick.value.title) : ''))
+let heroTimer: ReturnType<typeof setTimeout> | undefined
+function refreshHero() {
+  clearTimeout(heroTimer)
+  if (disposed) return
+  const pick = pickForSlot(heroPool.value, heroSlot())
+  if (pick?.id !== heroPick.value?.id) {
+    heroPick.value = pick
+    heroDetail.value = null
+    if (pick) apiClient.getMovie(pick.id).then(detail => { if (!disposed && heroPick.value?.id === pick.id) heroDetail.value = detail }).catch(() => {})
+  }
+  heroTimer = setTimeout(refreshHero, msUntilNextSlot())
+}
+watch(heroPool, refreshHero)
 
 // ── Load movies ───────────────────────────────────────────────────────────────
 async function loadHome(silent = false) {
@@ -121,6 +150,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   disposed = true
+  clearTimeout(heroTimer)
   stopRefresh()
   document.removeEventListener('visibilitychange', handleVisibilityChange)
 })
@@ -128,21 +158,23 @@ onUnmounted(() => {
 
 <template>
   <div class="home-scene">
-    <ShowcaseHero />
+    <CatalogHero
+      v-if="heroPick"
+      :hero-id="heroPick.id"
+      :title="heroTitle"
+      :to="contentPath('movie', heroPick.id, heroTitle)"
+      :year="heroPick.year"
+      :rating="heroPick.rating"
+      :overview="heroDetail?.overview"
+      :backdrop="heroDetail?.backdrop"
+      :poster="heroPick.poster"
+    />
+    <div v-else-if="loading" class="catalog-hero-pending" aria-hidden="true"></div>
     <div class="catalog-page">
     <QuickCategories />
 
     <!-- Loading skeleton -->
-    <div v-if="loading" class="home-loading">
-      <div v-for="j in 3" :key="j" class="skeleton-rail">
-        <div class="rail-skeleton-title"></div>
-        <div class="rail-skeleton-cards">
-          <div v-for="i in 5" :key="i" class="skeleton-card">
-            <div class="skeleton-poster"></div>
-          </div>
-        </div>
-      </div>
-    </div>
+    <CatalogRailSkeleton v-if="loading" />
 
     <!-- Error state -->
     <div v-else-if="error" class="state-panel error-panel">
@@ -165,11 +197,18 @@ onUnmounted(() => {
 
     <!-- Rails -->
     <div v-else-if="collections" class="home-content">
+      <!-- 0.5.7.14: the order of BOTH catalogue homes: Новинки → Популярное → the genre rails. -->
       <MovieRail
         :title="t('Новинки')"
         :movies="collections.newest"
         :view-all-link="NEW_RELEASES_URL"
         eager
+      />
+      <MovieRail
+        v-if="collections.popular?.length"
+        :title="t('Популярное')"
+        :movies="collections.popular"
+        view-all-link="/movies?sort=popular"
       />
 
       <template v-if="genreCollections.length">
@@ -212,50 +251,9 @@ onUnmounted(() => {
 
 .title-icon { color: var(--ui-link); flex-shrink: 0; }
 
-/* ── Skeleton Loading ──────────────────────────────────────────────────────── */
-.home-loading {
-  display: flex;
-  flex-direction: column;
-  gap: 36px;
-}
-
-.rail-skeleton-title {
-  height: 24px;
-  width: 180px;
-  border-radius: var(--ui-radius);
-  background: var(--ui-raised);
-  margin-bottom: 16px;
-  animation: shimmer 1.6s infinite;
-}
-
-.rail-skeleton-cards {
-  display: flex;
-  gap: var(--poster-gap);
-  overflow: hidden;
-}
-
-.skeleton-card {
-  flex: 0 0 var(--poster-width);
-  max-width: var(--poster-width);
-  aspect-ratio: 2 / 3;
-  border-radius: var(--ui-radius);
-  background: var(--ui-raised);
-  border: 1px solid var(--ui-border);
-  overflow: hidden;
-}
-
-.skeleton-poster {
-  width: 100%;
-  height: 100%;
-  background: linear-gradient(90deg, #1f2028 25%, #26293a 50%, #1f2028 75%);
-  background-size: 200% 100%;
-  animation: shimmer 1.6s infinite;
-}
-
-@keyframes shimmer {
-  0%   { background-position: 200% 0; }
-  100% { background-position: -200% 0; }
-}
+/* Hero slot while the home loads: the CatalogHero height, so the rails do not jump when it arrives. */
+.catalog-hero-pending { min-height: 420px; margin-bottom: 32px; background: #0a1012; }
+@media (max-width: 767px) { .catalog-hero-pending { min-height: 480px; } }
 
 /* ── State panels ──────────────────────────────────────────────────────────── */
 .state-panel {

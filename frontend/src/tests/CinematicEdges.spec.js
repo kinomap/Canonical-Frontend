@@ -15,7 +15,7 @@ describe('Cinematic interior composition',()=>{
   const footer=readFileSync('src/components/CinemaFooter.vue','utf8');expect(footer).toContain('footer-interior-2000.webp');expect(footer).not.toContain('footer-stage-projector');expect(footer).not.toContain('/cinema/v3/footer-scene');expect(footer).toContain('aria-hidden="true"');expect(footer).not.toContain('/cinema/v1/footer-mascot')
  })
  it('keeps Hero full-bleed and semantic controls separate from artwork',()=>{
-  const home=readFileSync('src/views/MainCatalogView.vue','utf8');expect(home).toContain('<div class="home-scene">');expect(home.indexOf('<ShowcaseHero />')).toBeLessThan(home.indexOf('<div class="catalog-page">'))
+  const home=readFileSync('src/views/MainCatalogView.vue','utf8');expect(home).toContain('<div class="home-scene">');expect(home.indexOf('<CatalogHero')).toBeLessThan(home.indexOf('<div class="catalog-page">'))
   expect(css).toContain('margin:0;width:100%');expect(css).toContain('.footer-inner{position:relative;z-index:1');expect(css).toContain('mask-image:none')
  })
  it('uses one continuous desktop scene and versioned corrected Hero art',()=>{

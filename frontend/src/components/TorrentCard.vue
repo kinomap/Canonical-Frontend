@@ -5,17 +5,21 @@ import { Play, Star } from 'lucide-vue-next'
 import type { TorrentItem } from '@/api/torrents'
 import { torrentPath } from '@/api/torrents'
 import LibraryButton from './LibraryButton.vue'
+import { useInScrollRoot } from '@/composables/useNearViewport'
 // Poster card (catalogue rails and Kinoteka): rating, bookmark and a hover play cue only;
 // preparation status / progress lives on the title page, not on the cards.
 const props=defineProps<{item:TorrentItem}>()
 const imageFailed=ref(false)
 watch(()=>props.item.poster,()=>{imageFailed.value=false})
 const route=useRoute()
+// 0.5.7.14: inside a home swipe rail (CatalogRail mounts only near the viewport) the poster loads at once; native
+// lazy loading measures the viewport, not the sideways track, and left swiped-in cards empty on iOS.
+const inRail=useInScrollRoot()
 </script>
 <template>
  <article class="torrent-card">
   <router-link :to="{path:torrentPath(item),query:route.path==='/torrents/library'?{}:route.query}" class="torrent-card-link" :aria-label="`Описание: ${item.title}`">
-   <div class="torrent-poster"><img v-if="item.poster&&!imageFailed" :src="item.poster" :alt="`Постер «${item.title}»`" width="342" height="513" loading="lazy" decoding="async" @error="imageFailed=true" /><span v-else class="poster-missing">Постер пока недоступен</span><span v-if="item.rating" class="torrent-card-rating"><Star :size="12" fill="currentColor" :stroke-width="0" aria-hidden="true" />{{item.rating.toFixed(1)}}</span><span class="torrent-card-play" aria-hidden="true"><Play :size="22" fill="currentColor" :stroke-width="0" /></span></div>
+   <div class="torrent-poster"><img v-if="item.poster&&!imageFailed" :src="item.poster" :alt="`Постер «${item.title}»`" width="342" height="513" :loading="inRail?'eager':'lazy'" decoding="async" @error="imageFailed=true" /><span v-else class="poster-missing">Постер пока недоступен</span><span v-if="item.rating" class="torrent-card-rating"><Star :size="12" fill="currentColor" :stroke-width="0" aria-hidden="true" />{{item.rating.toFixed(1)}}</span><span class="torrent-card-play" aria-hidden="true"><Play :size="22" fill="currentColor" :stroke-width="0" /></span></div>
    <h3>{{ item.title }}</h3><p>{{ item.year || 'Год не указан' }} · {{ item.kind==='tv'?'Сериал':'Фильм' }}</p>
   </router-link>
   <LibraryButton :item="item" class="card-library" />

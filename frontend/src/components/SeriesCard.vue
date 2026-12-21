@@ -21,7 +21,10 @@ const inRail = useInScrollRoot()
 const nearTrack = useNearViewport(article, props.eager || !inRail)
 const loadEagerly = props.eager || inRail
 
-const handlePosterError = () => {
+// 0.5.7.14: WebKit fires `error` on an <img> without src; only a real URL that failed counts (see MovieCard).
+const handlePosterError = (event: Event) => {
+  const img = event.target as HTMLImageElement | null
+  if (!img?.getAttribute('src')) return
   posterError.value = true
 }
 
@@ -53,10 +56,10 @@ const displayYear = computed(() => {
   >
     <div class="poster-wrapper">
       <img
-        v-if="series.poster_url && !posterError"
-        :src="nearTrack ? posterUrl(series.poster_url) : undefined"
+        v-if="series.poster_url && !posterError && nearTrack"
+        :src="posterUrl(series.poster_url)"
         :alt="`Постер сериала «${displayTitle}»`"
-        :srcset="nearTrack ? posterSrcset(series.poster_url) : undefined"
+        :srcset="posterSrcset(series.poster_url)"
         sizes="(max-width:599px) 45vw, (max-width:767px) 30vw, (max-width:1023px) 23vw, (max-width:1439px) 18vw, 240px"
         width="240" height="360" decoding="async"
         class="poster-img"
@@ -64,6 +67,7 @@ const displayYear = computed(() => {
         :fetchpriority="eager ? 'high' : 'auto'"
         @error="handlePosterError"
       />
+      <div v-else-if="series.poster_url && !posterError" class="poster-pending" aria-hidden="true"></div>
       <div v-else class="poster-fallback branded-fallback">
         <div class="fallback-content">
           <div class="brand-text">KINOSOTA</div>
@@ -234,4 +238,6 @@ const displayYear = computed(() => {
   text-overflow: ellipsis;
   text-align: left;
 }
+/* Poster not requested yet (rail card further than 1.5 track widths): a calm tile, never the error fallback. */
+.poster-pending { position: absolute; inset: 0; background: linear-gradient(160deg, #191b22, #22252f); }
 </style>

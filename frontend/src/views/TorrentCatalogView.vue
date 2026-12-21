@@ -11,6 +11,12 @@ import TorrentCard from '@/components/TorrentCard.vue'
 import TorrentPlayer from '@/components/TorrentPlayer.vue'
 import TorrentWatchPanel from '@/components/TorrentWatchPanel.vue'
 import TorrentPosterStatus from '@/components/TorrentPosterStatus.vue'
+import CatalogHero from '@/components/CatalogHero.vue'
+import CatalogRail from '@/components/CatalogRail.vue'
+import CatalogRailSkeleton from '@/components/CatalogRailSkeleton.vue'
+import LazyTorrentRail from '@/components/LazyTorrentRail.vue'
+import QuickCategories from '@/components/QuickCategories.vue'
+import { TORRENT_HOME_GENRES, TORRENT_MOVIE_GENRES, TORRENT_TV_GENRES, torrentGenreName } from '@/utils/torrentGenres'
 import { browserTrack, markBrowserSilent, releaseName, useTorrentWatch } from '@/composables/useTorrentWatch'
 import { isMobileBrowser } from '@/lib/browserCodecs'
 import { useAuthStore } from '@/stores/auth'
@@ -24,7 +30,11 @@ const year=computed(()=>/^\d{4}$/.test(String(route.query.year||''))?String(rout
 const rating=computed(()=>/^(?:[0-9](?:\.[0-9])?|10)$/.test(String(route.query.rating||''))?String(route.query.rating):'')
 const ratingOptions=computed(()=>[...new Set([10,9,8,7,6,5,4,3,2,1,0,...(rating.value?[Number(rating.value)]:[])])].sort((a,b)=>b-a))
 const queryText=computed(()=>String(route.query.q||'').trim().slice(0,120))
-const home=computed(()=>!route.params.id&&!['kind','genre','year','rating','page','q'].some(k=>route.query[k]))
+const home=computed(()=>!route.params.id&&!['kind','genre','year','rating','page','q','view'].some(k=>route.query[k]))
+/** 0.5.7.14: «Все жанры» of the torrent mode (quick chips, burger menu): the TMDB genre index, no request. */
+const genresView=computed(()=>!route.params.id&&route.query.view==='genres')
+const genreGroups=[{kind:'movie' as const,title:'Фильмы',items:TORRENT_MOVIE_GENRES},{kind:'tv' as const,title:'Сериалы',items:TORRENT_TV_GENRES}]
+const torrentKey=(item:TorrentItem)=>`${item.kind}-${item.tmdb_id}`
 const loading=ref(true),error=ref(''),data=ref<TorrentPage|null>(null),detail=ref<TorrentItem|null>(null)
 const auth=useAuthStore()
 let accessGeneration=0
@@ -117,18 +127,18 @@ async function loadAccess(version:number,signal:AbortSignal){
  catch{if(version===generation&&check===accessGeneration&&!signal.aborted)accessError.value=true}
 }
 const rails=ref<{title:string;items:TorrentItem[];query:Record<string,string>}[]>([])
-const hero=ref<TorrentItem|null>(null)
+const hero=ref<TorrentItem|null>(null),heroPending=ref(false)
 let heroTimer:ReturnType<typeof setTimeout>|undefined
 async function refreshHero(version:number,signal:AbortSignal){
- try{const result=await torrentsApi.list({kind:'movie',collection:'spotlight'},signal);if(version!==generation)return;hero.value=result.items[0]||null;
+ try{const result=await torrentsApi.list({kind:'movie',collection:'spotlight'},signal);if(version!==generation)return;hero.value=result.items[0]||null;heroPending.value=false;
  const delay=Date.parse(result.refresh_at||'')-Date.now();if(Number.isFinite(delay))heroTimer=setTimeout(()=>refreshHero(version,signal),Math.max(1000,Math.min(delay,4*3600*1000)));
- }catch{if(version===generation&&!signal.aborted)heroTimer=setTimeout(()=>refreshHero(version,signal),60000)}
+ }catch{if(version===generation&&!signal.aborted){heroPending.value=false;heroTimer=setTimeout(()=>refreshHero(version,signal),60000)}}
 }
-const title=computed(()=>queryText.value?`Поиск: «${queryText.value}» · ${kind.value==='tv'?'сериалы':'фильмы'}`:year.value?`${year.value===String(NEW_RELEASE_YEAR)?'Новинки':'Год'} ${year.value} · ${kind.value==='tv'?'сериалы':'фильмы'}`:kind.value==='tv'?'Сериалы TMDB':'Фильмы TMDB')
+const title=computed(()=>!queryText.value&&genre.value&&torrentGenreName(kind.value,genre.value)?`${torrentGenreName(kind.value,genre.value)} · ${kind.value==='tv'?'сериалы':'фильмы'}${year.value?` · ${year.value}`:''}`:queryText.value?`Поиск: «${queryText.value}» · ${kind.value==='tv'?'сериалы':'фильмы'}`:year.value?`${year.value===String(NEW_RELEASE_YEAR)?'Новинки':'Год'} ${year.value} · ${kind.value==='tv'?'сериалы':'фильмы'}`:kind.value==='tv'?'Сериалы TMDB':'Фильмы TMDB')
 let generation=0,controller:AbortController|undefined
 async function load(){
  const version=++generation;controller?.abort();controller=new AbortController();const signal=controller.signal
- clearTimeout(heroTimer);hero.value=null
+ clearTimeout(heroTimer);hero.value=null;heroPending.value=false
  loading.value=true;error.value='';data.value=null;detail.value=null;rails.value=[];playbackAccess.value=null;accessError.value=false
  try{
   if(route.params.id){
@@ -137,11 +147,14 @@ async function load(){
    const result=await torrentsApi.detail(detailKind as TorrentKind,String(route.params.id),signal)
    if(version===generation){detail.value=result;void loadAccess(version,signal)}
   }else if(home.value){
-   const results=await Promise.all([torrentsApi.list({kind:'movie'},signal),torrentsApi.list({kind:'movie',year:String(NEW_RELEASE_YEAR)},signal),torrentsApi.list({kind:'tv'},signal)])
+   // Hero loading is independent: unavailable artwork never blocks the catalogue (the 4-hour spotlight).
+   heroPending.value=true;void refreshHero(version,signal)
+   // 0.5.7.14: the order of BOTH catalogue homes: Новинки → Популярное → the genre rails (LazyTorrentRail, on scroll).
+   const results=await Promise.all([torrentsApi.list({kind:'movie',year:String(NEW_RELEASE_YEAR)},signal),torrentsApi.list({kind:'movie'},signal)])
    if(version!==generation)return
-   // Hero loading is independent: unavailable artwork never blocks the catalogue.
-   void refreshHero(version,signal)
-   rails.value=[{title:'Популярное',items:results[0].items,query:{kind:'movie'}},{title:`Новинки ${NEW_RELEASE_YEAR}`,items:results[1].items,query:{kind:'movie',year:String(NEW_RELEASE_YEAR)}},{title:'Сериалы',items:results[2].items,query:{kind:'tv'}}]
+   rails.value=[{title:'Новинки',items:results[0].items,query:{kind:'movie',year:String(NEW_RELEASE_YEAR)}},{title:'Популярное',items:results[1].items,query:{kind:'movie'}}]
+  }else if(genresView.value){
+   // static TMDB genre lists
   }else{
    const result=await torrentsApi.list({kind:kind.value,page:page.value,genre:queryText.value?'':genre.value,year:year.value,...(!queryText.value&&rating.value?{rating:rating.value}:{}),...(queryText.value?{q:queryText.value}:{})},signal)
    if(version!==generation)return
@@ -161,7 +174,7 @@ onBeforeUnmount(()=>{++generation;controller?.abort();clearTimeout(heroTimer)})
 </script>
 <template>
  <div class="torrent-page" :class="{'torrent-home':home,'torrent-title':!!detail}" :data-torrent-ready="!loading">
-  <div v-if="!route.params.id&&!home" class="torrent-tools">
+  <div v-if="!route.params.id&&!home&&!genresView" class="torrent-tools">
    <details class="torrent-filters">
     <summary><SlidersHorizontal :size="18" aria-hidden="true" /><span>Фильтры</span><span v-if="year||(!queryText&&rating)" class="filter-count">{{ Number(!!year)+Number(!queryText&&!!rating) }}</span><ChevronDown :size="16" class="filter-chevron" aria-hidden="true" /></summary>
     <div class="filter-panel">
@@ -176,8 +189,8 @@ onBeforeUnmount(()=>{++generation;controller?.abort();clearTimeout(heroTimer)})
    <span v-if="year||(!queryText&&rating)" class="filter-applied" aria-live="polite">{{[year,rating&&!queryText?`Рейтинг от ${rating}`:''].filter(Boolean).join(' · ')}}</span>
   </div>
   <p v-if="queryText" class="search-context">Поиск по названию — {{kind==='tv'?'сериалы':'фильмы'}}. Можно уточнить год; рейтинг в этом режиме не применяется.<button @click="search('')">Очистить поиск</button></p>
-  <div v-if="loading" class="torrent-loading" role="status" aria-label="Загрузка каталога TMDB"><span class="sr-only">Загрузка каталога TMDB</span><div v-for="n in 6" :key="n" class="torrent-skeleton" /></div>
-  <section v-else-if="error" class="torrent-state" role="alert"><h1>Каталог временно недоступен</h1><p>{{error}}</p><button @click="load">Повторить попытку</button></section>
+  <div v-if="loading&&!home" class="torrent-loading" role="status" aria-label="Загрузка каталога TMDB"><span class="sr-only">Загрузка каталога TMDB</span><div v-for="n in 6" :key="n" class="torrent-skeleton" /></div>
+  <section v-else-if="error&&!home" class="torrent-state" role="alert"><h1>Каталог временно недоступен</h1><p>{{error}}</p><button @click="load">Повторить попытку</button></section>
   <template v-else-if="detail">
    <div v-if="detail.backdrop" class="title-backdrop" aria-hidden="true"><img :src="detail.backdrop" alt="" width="1280" height="720" fetchpriority="high" /></div>
    <div class="title-inner" data-testid="title-hero">
@@ -210,9 +223,40 @@ onBeforeUnmount(()=>{++generation;controller?.abort();clearTimeout(heroTimer)})
   </template>
   <template v-else-if="home">
    <h1 class="sr-only">Торренты · фильмы и сериалы TMDB</h1>
-   <section v-if="hero" class="torrent-hero" :data-hero-id="hero.tmdb_id"><img v-if="hero.backdrop" :key="hero.backdrop" :src="hero.backdrop" alt="" fetchpriority="high" width="1280" height="720" /><div class="hero-shade" /><div class="hero-copy"><span class="mode-label">СЕГОДНЯ В ФОКУСЕ · ФИЛЬМ</span><img class="hero-tmdb" src="/tmdb-logo.svg" alt="TMDB" width="70" height="10" /><h2>{{hero.title}}</h2><div class="hero-meta"><span>{{hero.year}}</span><span v-if="hero.rating">★ {{hero.rating.toFixed(1)}}</span><span>Фильм</span></div><p>{{hero.overview||'Откройте историю, к которой хочется вернуться.'}}</p><div class="hero-actions"><router-link :to="{path:torrentPath(hero),query:route.query}"><Play :size="18" fill="currentColor" /> Смотреть <ArrowRight :size="18" /></router-link><LibraryButton :item="hero" /></div></div><span class="hero-schedule">Новая история каждые 4 часа</span></section>
-   <section v-for="rail in rails" :key="rail.title" class="torrent-rail"><div class="rail-heading"><h2>{{rail.title}}</h2><router-link :to="{path:'/torrents',query:rail.query}">Смотреть все →</router-link></div><div class="rail-items torrent-grid"><TorrentCard v-for="entry in rail.items.slice(0,6)" :key="`${entry.kind}-${entry.tmdb_id}`" :item="entry"  /></div></section>
+   <!-- 0.5.7.14: the Telegram home's scene, hero, chips, rails and states — one interface for both catalogues. -->
+   <div class="home-scene">
+    <CatalogHero v-if="hero" :hero-id="hero.tmdb_id" :title="hero.title" :to="{path:torrentPath(hero),query:route.query}" :year="hero.year" :rating="hero.rating" :overview="hero.overview" :backdrop="hero.backdrop" :poster="hero.poster" :kind-label="hero.kind==='tv'?'Сериал':'Фильм'" show-tmdb><template #actions><LibraryButton :item="hero" /></template></CatalogHero>
+    <div v-else-if="loading||heroPending" class="catalog-hero-pending" aria-hidden="true"></div>
+    <div class="catalog-page">
+     <QuickCategories mode="torrents" />
+     <CatalogRailSkeleton v-if="loading" />
+     <div v-else-if="error" class="state-panel error-panel" role="alert">
+      <div class="state-icon"><svg xmlns="http://www.w3.org/2000/svg" width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></div>
+      <h2 class="state-title">Не удалось загрузить каталог</h2>
+      <p class="state-desc">{{error}}</p>
+      <button class="retry-btn" @click="load">Повторить</button>
+     </div>
+     <div v-else class="home-content">
+      <CatalogRail v-for="(rail,index) in rails" :key="rail.title" class="torrent-rail" :title="rail.title" :items="rail.items" :item-key="torrentKey" :view-all-link="{path:'/torrents',query:rail.query}" :eager="index===0">
+       <template #default="{item}"><TorrentCard :item="item" /></template>
+      </CatalogRail>
+      <LazyTorrentRail v-for="g in TORRENT_HOME_GENRES" :key="g.id" :title="g.name" :genre="g.id" />
+     </div>
+    </div>
+   </div>
   </template>
+  <section v-else-if="genresView" class="torrent-genres-index" aria-labelledby="torrent-genres-title">
+   <h1 id="torrent-genres-title">Жанры</h1>
+   <div v-for="group in genreGroups" :key="group.kind" class="genre-group">
+    <h2>{{group.title}}</h2>
+    <div class="genre-index-grid">
+     <router-link v-for="g in group.items" :key="`${group.kind}-${g.id}`" :to="{path:'/torrents',query:{kind:group.kind,genre:String(g.id)}}" class="genre-index-card" :data-genre="g.id">
+      <span class="genre-index-bg" :style="{backgroundImage:`url('/genres/v2/${g.slug}.jpg')`}" aria-hidden="true"></span>
+      <component :is="g.icon" :size="18" class="genre-index-icon" aria-hidden="true" /><span class="genre-index-name">{{g.name}}</span>
+     </router-link>
+    </div>
+   </div>
+  </section>
   <section v-else-if="data" class="torrent-results">
    <div class="results-heading"><h1>{{title}}</h1><p>В каталоге TMDB: {{data.total.toLocaleString('ru-RU')}}. Не количество доступных раздач.</p></div>
    <div v-if="data.items.length" class="torrent-grid"><TorrentCard v-for="entry in data.items" :key="`${entry.kind}-${entry.tmdb_id}`" :item="entry" /></div>
@@ -225,15 +269,14 @@ onBeforeUnmount(()=>{++generation;controller?.abort();clearTimeout(heroTimer)})
 </template>
 <style scoped>
 .torrent-page{--ease:cubic-bezier(.22,1,.36,1);--ui-link:#9ce8d7;--torrent-accent:#9ce8d7;--torrent-gold:#f4d45e;max-width:var(--page-frame-max);margin:0 auto;padding:24px var(--page-frame-gutter) 64px;box-sizing:border-box;width:100%;min-width:0;color:var(--ui-text,#fff)}a{color:inherit}.torrent-home{max-width:none;padding:0 0 48px}.mode-label{color:#9ce8d7;font-size:12px;line-height:16px;font-weight:600;letter-spacing:.08em}
-.torrent-hero{position:relative;overflow:hidden;min-height:420px;display:flex;align-items:center;isolation:isolate;margin-bottom:32px;background:#0a1012}.torrent-hero>img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 35%;z-index:-2}.hero-shade{position:absolute;inset:0;background:linear-gradient(90deg,rgba(7,12,14,.92),rgba(7,12,14,.62) 40%,rgba(7,12,14,.04) 80%),linear-gradient(0deg,rgba(7,12,14,.65),transparent 65%);z-index:-1}.hero-copy{width:100%;max-width:var(--page-frame-max);margin:0 auto;padding:48px var(--page-frame-gutter);box-sizing:border-box}.hero-copy h2{font-size:48px;line-height:1;font-weight:600;max-width:680px;margin:16px 0 24px;text-wrap:balance}.hero-copy p{max-width:640px;font-size:16px;line-height:24px;color:#d4d8d7;margin:24px 0 32px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;text-wrap:pretty}.hero-meta{display:flex;gap:16px;font-size:14px;line-height:20px;color:#c4c8c7}.hero-meta span:nth-child(2){color:var(--torrent-gold)}.hero-actions>a,.playback-pending>a{display:inline-flex;align-items:center;gap:16px;background:var(--torrent-gold);color:#141414;font-size:16px;line-height:24px;font-weight:600;padding:12px 16px;border-radius:12px;text-decoration:none;transition:background 300ms cubic-bezier(.22,1,.36,1)}.hero-actions>a:hover{background:#9ce8d7}.hero-schedule{position:absolute;bottom:24px;right:max(var(--page-frame-gutter),calc((100% - var(--page-frame-max))/2 + var(--page-frame-gutter)));font-size:12px;line-height:16px;color:#c9d0cc}
-.torrent-rail{max-width:var(--page-frame-max);margin:0 auto 40px;padding:0 var(--page-frame-gutter);box-sizing:border-box}.rail-heading{display:flex;justify-content:space-between;align-items:center;gap:16px;margin:0 0 24px}.rail-heading h2{display:flex;align-items:center;gap:12px;font-size:24px;line-height:32px;font-weight:600;margin:0}.rail-heading h2:before{content:'';height:24px;width:4px;background:var(--torrent-gold);border-radius:4px}.rail-heading>a{font-size:14px;line-height:20px;color:var(--torrent-gold);text-decoration:none;white-space:nowrap}.torrent-grid,.torrent-loading{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:24px 16px}.torrent-skeleton{aspect-ratio:2/3;border-radius:12px;background:#1f1f1f}.torrent-home>.torrent-loading{max-width:var(--page-frame-max);margin:32px auto;padding:0 var(--page-frame-gutter)}
+.playback-pending>a{display:inline-flex;align-items:center;gap:16px;background:var(--torrent-gold);color:#141414;font-size:16px;line-height:24px;font-weight:600;padding:12px 16px;border-radius:12px;text-decoration:none;transition:background 300ms cubic-bezier(.22,1,.36,1)}
+.torrent-grid,.torrent-loading{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:24px 16px}.torrent-skeleton{aspect-ratio:2/3;border-radius:12px;background:#1f1f1f}.torrent-home>.torrent-loading{max-width:var(--page-frame-max);margin:32px auto;padding:0 var(--page-frame-gutter)}
 .torrent-tools{display:flex;align-items:flex-start;flex-wrap:wrap;gap:12px;margin-bottom:24px}.torrent-filters{width:fit-content;max-width:100%}.torrent-filters>summary{display:flex;align-items:center;gap:8px;box-sizing:border-box;min-height:44px;width:fit-content;padding:10px 12px;list-style:none;cursor:pointer;border:1px solid var(--ui-control);border-radius:10px;background:var(--ui-surface);font-size:14px;line-height:20px;font-weight:600;user-select:none}.torrent-filters>summary::-webkit-details-marker{display:none}.torrent-filters>summary:hover{border-color:var(--torrent-accent)}.torrent-filters[open] .filter-chevron{transform:rotate(180deg)}.filter-count{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;border-radius:6px;background:#9ce8d7;color:#0a1714;font-size:12px}.filter-panel{box-sizing:border-box;width:400px;max-width:100%;margin-top:8px;padding:16px;border:1px solid var(--ui-control);border-radius:12px;background:var(--ui-surface)}.filter-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.filter-fields label{display:grid;gap:8px;min-width:0;font-size:14px;line-height:20px;color:var(--ui-secondary)}.select-wrap{position:relative;display:flex;align-items:center;min-width:0}.select-wrap>svg{position:absolute;right:12px;pointer-events:none}.torrent-filters select{appearance:none;box-sizing:border-box;width:100%;min-width:0;min-height:44px;padding:10px 36px 10px 12px;border:1px solid var(--ui-control);border-radius:8px;background:var(--ui-bg,#141414);font:inherit;font-size:14px;line-height:20px;color:var(--ui-text)}.torrent-filters select:disabled{opacity:.5;cursor:not-allowed}.filter-help{font-size:14px;line-height:20px;color:var(--ui-secondary);margin:12px 0 0}.filter-applied{font-size:14px;line-height:20px;color:var(--ui-secondary);padding:12px 0}.reset-filters,.torrent-pagination button,.torrent-state button{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:10px 12px;min-height:44px;box-sizing:border-box;background:var(--ui-surface);color:inherit;border:1px solid var(--ui-control);border-radius:8px;text-decoration:none;font-size:14px;line-height:20px;cursor:pointer}.reset-filters{margin-top:12px;color:var(--torrent-accent)}.search-context{font-size:14px;line-height:20px;color:var(--ui-secondary);margin:0 0 24px}.search-context button{margin-left:8px;color:var(--ui-link);background:none;border:0;text-decoration:underline;cursor:pointer;min-height:44px}
 .results-heading{margin:24px 0}.results-heading h1,.torrent-state h1{font-size:30px;line-height:36px;font-weight:600;margin:0 0 12px;text-wrap:balance}.results-heading p,.pagination-note{font-size:14px;line-height:20px;color:#bbb}.torrent-pagination{display:flex;justify-content:center;align-items:center;gap:16px;margin-top:32px}.torrent-pagination button:disabled{opacity:.4;cursor:default}.pagination-note{text-align:center}.torrent-state{padding:48px 24px;text-align:center;border:1px solid var(--ui-border);border-radius:12px}.torrent-state p{font-size:16px;line-height:24px;color:#bbb}.torrent-home>.torrent-state{margin:32px var(--page-frame-gutter)}.tmdb-credit{max-width:var(--page-frame-max);box-sizing:border-box;margin:48px auto 0;padding-top:24px;color:#bbb;font-size:12px;line-height:16px}.torrent-home .tmdb-credit{padding:24px var(--page-frame-gutter) 0}.tmdb-credit img{vertical-align:middle;margin-right:12px;max-width:100px}.tmdb-credit p{margin:8px 0}
 .playback-pending{padding:24px;margin-top:32px;background:#181818;border:1px solid #527d73;border-radius:12px}.playback-pending h2{font-size:20px;line-height:28px;margin:0}.playback-pending p{color:#bbb}a:focus-visible,button:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid #9ce8d7;outline-offset:4px}
-@media(max-width:1100px){.torrent-grid,.torrent-loading{grid-template-columns:repeat(4,minmax(0,1fr))}.rail-items>*:nth-child(n+5){display:none}.hero-copy h2{font-size:36px;line-height:40px}}
-@media(max-width:767px){.torrent-page{padding-top:16px}.torrent-home{padding-top:0}.torrent-hero{min-height:480px;align-items:flex-end}.torrent-hero>img{object-position:65% center}.hero-shade{background:linear-gradient(0deg,rgba(7,12,14,.98),rgba(7,12,14,.75) 45%,rgba(7,12,14,.04) 95%)}.hero-copy{padding-top:160px;padding-bottom:64px}.hero-copy h2{font-size:30px;line-height:36px;margin:12px 0 16px}.hero-copy p{font-size:14px;line-height:20px;-webkit-line-clamp:3;margin:16px 0 24px}.hero-schedule{bottom:24px;left:var(--page-frame-gutter);right:auto}.hero-meta{font-size:14px;gap:12px}.torrent-grid,.torrent-loading{grid-template-columns:repeat(2,minmax(0,1fr));gap:24px 16px}.rail-heading{margin-bottom:16px}.rail-heading h2{font-size:20px;line-height:28px}.rail-heading>a{font-size:12px}.results-heading h1{font-size:24px;line-height:32px}}
+@media(max-width:1100px){.torrent-grid,.torrent-loading{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(max-width:767px){.torrent-page{padding-top:16px}.torrent-home{padding-top:0}.torrent-grid,.torrent-loading{grid-template-columns:repeat(2,minmax(0,1fr));gap:24px 16px}.results-heading h1{font-size:24px;line-height:32px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
-.hero-actions{display:flex;align-items:center;gap:20px;margin-top:24px}.hero-tmdb{display:inline-block;width:70px;height:auto;margin-left:14px;vertical-align:middle}
 /* Title page of the reference layout in KINOSOTA honey: fixed backdrop with a two-way vignette, the text side blurred,
    a sticky poster with the release status, the action block and sideways-scrolling people strips. */
 .torrent-title{max-width:none;padding:0 0 64px;--title-sticky:60px}
@@ -289,4 +332,16 @@ onBeforeUnmount(()=>{++generation;controller?.abort();clearTimeout(heroTimer)})
 .mobile-stage{position:relative;z-index:21;width:100%;max-width:1240px;margin:8px auto 0;box-sizing:border-box}
 .torrent-detail.is-mobile{grid-template-columns:minmax(0,1fr);gap:16px;padding-top:16px}
 @media(max-width:640px){.torrent-title{overflow-x:hidden;overflow-x:clip}.title-badges,.title-facts,.title-chips{flex-wrap:wrap;max-width:100%}}
+/* 0.5.7.14: the torrent home in the Telegram home's frame (MainCatalogView .catalog-page / states) and the genre index. */
+.catalog-page{width:100%;min-height:100vh;padding:var(--page-frame-top) var(--page-frame-gutter) 64px;max-width:var(--page-frame-max);margin:0 auto;box-sizing:border-box}
+.catalog-hero-pending{min-height:420px;margin-bottom:32px;background:#0a1012}
+.state-panel{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:40vh;gap:16px;text-align:center;padding:40px 20px}
+.state-icon{color:var(--ui-on-primary)}.state-title{font-size:1.4rem;font-weight:600;color:var(--ui-text);margin:0}.state-desc{color:var(--ui-muted);font-size:1rem;margin:0;max-width:400px}
+.retry-btn{background:var(--ui-primary);color:var(--ui-on-primary);border:none;padding:10px 24px;border-radius:var(--ui-radius);font-size:.95rem;font-weight:600;cursor:pointer;margin-top:8px}
+.torrent-genres-index h1{font-size:30px;line-height:36px;font-weight:600;margin:8px 0 24px}.genre-group+.genre-group{margin-top:32px}.genre-group h2{font-size:20px;line-height:28px;font-weight:700;margin:0 0 16px}
+.genre-index-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px}
+.genre-index-card{position:relative;display:flex;align-items:center;gap:10px;min-height:64px;padding:12px 16px;box-sizing:border-box;border:1px solid #ffffff1c;border-radius:12px;overflow:hidden;isolation:isolate;color:#fff;text-decoration:none;font-size:15px;font-weight:600}
+.genre-index-bg{position:absolute;inset:0;z-index:-2;background-size:cover;background-position:center;opacity:.5;transition:transform .35s cubic-bezier(.22,1,.36,1)}.genre-index-card:after{content:'';position:absolute;inset:0;z-index:-1;background:linear-gradient(90deg,rgba(8,10,14,.92),rgba(8,10,14,.45))}
+.genre-index-icon{color:var(--torrent-gold);flex:none}.genre-index-card:hover{border-color:#f4d45e88}.genre-index-card:hover .genre-index-bg{transform:scale(1.05)}
+@media(max-width:767px){.catalog-hero-pending{min-height:480px}.genre-index-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.genre-index-card{min-height:56px;padding:10px 12px;font-size:14px}.torrent-genres-index h1{font-size:24px;line-height:32px}}
 </style>
