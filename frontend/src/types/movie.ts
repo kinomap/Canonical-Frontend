@@ -97,6 +97,10 @@ export interface HomeCollections {
 }
 
 export interface User {
+  /** 0.5.8: the e-mail address is confirmed (old accounts and Telegram accounts: always true). */
+  email_verified?: boolean
+  /** 0.5.8: a new e-mail account must still enter its 6-digit code (only while confirmation is switched on). */
+  email_verification_required?: boolean
   display_name?: string
   language?: 'ru'|'en'
   two_factor_enabled?: boolean

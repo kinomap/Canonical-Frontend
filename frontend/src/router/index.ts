@@ -22,6 +22,8 @@ const router = createRouter({
   routes: [
     {path:'/torrents', name:'torrent-catalog', component:()=>import('@/views/TorrentCatalogView.vue')},
     {path:'/torrents/library',name:'torrent-library',component:()=>import('@/views/LibraryView.vue'),meta:{requiresAuth:true}},
+    // 0.5.8 (Block 7): the KINOSOTA (Telegram catalogue) Kinoteka of the 🔖 button on TG film / series pages.
+    {path:'/library',name:'library',component:()=>import('@/views/LibraryView.vue'),meta:{requiresAuth:true}},
     {path:'/torrents/:kind/:id', name:'torrent-detail', component:()=>import('@/views/TorrentCatalogView.vue')},
     {
       path: '/',

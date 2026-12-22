@@ -35,6 +35,7 @@ const sessionExpired = computed(() => route.query.reason === 'session_expired')
 <template>
   <div class="auth-page">
     <div class="auth-card">
+      <router-link to="/" class="auth-home" data-testid="auth-home" aria-label="На главную">← На главную</router-link>
       <div class="auth-header">
         <h1 class="auth-title">{{ t("Sign In") }}</h1>
         <p class="auth-subtitle">{{ t("Access your KINOSOTA account") }}</p>
@@ -55,6 +56,7 @@ const sessionExpired = computed(() => route.query.reason === 'session_expired')
       <p class="login-divider">или</p>
       <SocialLogin @challenge="challenge=$event;password=''" />
       </template>
+      <p class="auth-footer" v-if="!challenge" data-testid="to-register">Нет аккаунта? <router-link :to="{ path: '/register', query: route.query.redirect ? { redirect: safeRedirect(route.query.redirect) } : {} }" class="auth-link">Зарегистрироваться</router-link></p>
       <form v-else class="auth-form" @submit.prevent="confirmFactor"><h2>Подтверждение 2FA</h2><label class="form-group">Код 2FA или резервный код<input class="form-input" v-model="otp" autocomplete="one-time-code" maxlength="64" autofocus required /></label><button class="submit-btn" :disabled="loading">Подтвердить вход</button><button type="button" class="submit-btn" @click="challenge='';otp=''">Назад</button></form>
 
     </div>
@@ -213,4 +215,7 @@ const sessionExpired = computed(() => route.query.reason === 'session_expired')
 .auth-link:hover {
   text-decoration: underline;
 }
+/* 0.5.8: a way back to the site from a direct /login or /register link */
+.auth-home{display:inline-flex;align-items:center;min-height:44px;margin:-8px 0 8px;padding:0 4px;color:#c9d0d6;font-size:14px;text-decoration:none}.auth-home:hover,.auth-home:focus-visible{color:#ffd84d}
+.auth-card{max-width:100%;box-sizing:border-box}
 </style>

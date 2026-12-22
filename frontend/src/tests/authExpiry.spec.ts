@@ -147,11 +147,18 @@ describe('LoginView – session_expired query-param banner', () => {
   })
 })
 
-// ── Suite 3: SessionExpiredModal component ────────────────────────────────────
-import SessionExpiredModal from '@/components/SessionExpiredModal.vue'
-
-describe('SessionExpiredModal',()=>{
- it('renders the actual sign-in form immediately',async()=>{const w=mount(SessionExpiredModal,{props:{visible:true,returnUrl:'/profile'},global:{stubs:{teleport:true,SignInForm:{template:'<form class="signin-stub" />'}}}});await flushPromises();expect(w.find('.session-overlay').exists()).toBe(true);expect(w.find('.signin-stub').exists()).toBe(true);expect(w.text()).toContain('Войдите, чтобы продолжить');w.unmount()})
- it('is hidden when the session is valid',()=>{const w=mount(SessionExpiredModal,{props:{visible:false,returnUrl:'/'},global:{stubs:{teleport:true}}});expect(w.find('.session-overlay').exists()).toBe(false);w.unmount()})
- it('signals restoration only after successful authentication',async()=>{const w=mount(SessionExpiredModal,{props:{visible:true,returnUrl:'/profile'},global:{stubs:{teleport:true,SignInForm:{template:`<button class="restored" @click="$emit('success')">Sign in</button>`}}}});await w.get('.restored').trigger('click');expect(w.emitted('confirm')).toHaveLength(1);w.unmount()})
+// ── Suite 3 (0.5.8): the AuthModal replaces SessionExpiredModal ──
+import AuthModal from '@/components/AuthModal.vue'
+import { openAuthModal, useAuthModal, closeAuthModal } from '@/composables/useAuthModal'
+import { useAuthStore as useAuthStoreStatic } from '@/stores/auth'
+const authStubs={teleport:true,SignInForm:{template:`<button class="restored" @click="$emit('success')">Sign in</button>`},SignUpForm:{template:'<form class="signup-stub" />'},EmailVerifyPanel:{template:'<div class="verify-stub" />'}}
+describe('AuthModal (expired session and guest actions)',()=>{
+ afterEach(()=>{closeAuthModal();localStorage.clear()})
+ it('renders the sign-in form for an expired session with the «Войдите, чтобы продолжить» title',async()=>{openAuthModal({expired:true});const w=mount(AuthModal,{global:{stubs:authStubs}});await flushPromises();expect(w.find('[data-testid="auth-modal"]').exists()).toBe(true);expect(w.find('.restored').exists()).toBe(true);expect(w.text()).toContain('Войдите, чтобы продолжить');w.unmount()})
+ it('is hidden until opened',()=>{const w=mount(AuthModal,{global:{stubs:authStubs}});expect(w.find('[data-testid="auth-modal"]').exists()).toBe(false);w.unmount()})
+ it('continues the interrupted action only after a confirmed sign-in',async()=>{const then=vi.fn();openAuthModal({then});const w=mount(AuthModal,{global:{stubs:authStubs}});localStorage.setItem('tg_stream_user',JSON.stringify({id:'u',username:'u'}));const auth=useAuthStoreStatic();auth.user.value={id:'u',username:'u'} as any;await w.get('.restored').trigger('click');await flushPromises();expect(then).toHaveBeenCalledTimes(1);expect(useAuthModal().state.value.open).toBe(false);w.unmount()})
+ it('× closes it, keeps the page and never runs the action',async()=>{const then=vi.fn(),dismiss=vi.fn();openAuthModal({then,onDismiss:dismiss});const w=mount(AuthModal,{global:{stubs:authStubs}});await w.get('[data-testid="auth-modal-close"]').trigger('click');expect(useAuthModal().state.value.open).toBe(false);expect(then).not.toHaveBeenCalled();expect(dismiss).toHaveBeenCalledTimes(1);w.unmount()})
+ it('switches between «Вход» and «Регистрация»',async()=>{openAuthModal();const w=mount(AuthModal,{global:{stubs:authStubs}});await w.get('[data-testid="auth-tab-register"]').trigger('click');expect(w.find('.signup-stub').exists()).toBe(true);await w.get('[data-testid="auth-tab-login"]').trigger('click');expect(w.find('.restored').exists()).toBe(true);w.unmount()})
+ it('Esc closes it',async()=>{openAuthModal();const w=mount(AuthModal,{global:{stubs:authStubs},attachTo:document.body});await flushPromises();document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));await flushPromises();expect(useAuthModal().state.value.open).toBe(false);w.unmount()})
+ it('a new e-mail account goes to the 6-digit code step before continuing',async()=>{const then=vi.fn();openAuthModal({then});const w=mount(AuthModal,{global:{stubs:authStubs}});const auth=useAuthStoreStatic();auth.setToken('cookie-session');auth.user.value={id:'u',username:'u',email_verified:false,email_verification_required:true} as any;await w.get('.restored').trigger('click');await flushPromises();expect(w.find('.verify-stub').exists()).toBe(true);expect(then).not.toHaveBeenCalled();auth.setToken(null);w.unmount()})
 })

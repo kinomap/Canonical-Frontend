@@ -46,6 +46,7 @@ async function handleSubmit() {
 <template>
   <div class="auth-page">
     <div class="auth-card">
+      <router-link to="/" class="auth-home" data-testid="auth-home" aria-label="На главную">← На главную</router-link>
       <div class="auth-header">
         <h1 class="auth-title">{{ t("Create Account") }}</h1>
         <p class="auth-subtitle">{{ t("Join KINOSOTA VOD Portal") }}</p>
@@ -113,7 +114,7 @@ async function handleSubmit() {
 
 <SocialLogin v-if="!challenge" @challenge="challenge=$event" />
       <form v-else class="auth-form" @submit.prevent="confirmFactor"><h2>{{t('Подтверждение 2FA')}}</h2><label class="form-group">{{t('Код 2FA или резервный код')}}<input class="form-input" v-model="otp" autocomplete="one-time-code" maxlength="64" required /></label><button class="submit-btn" :disabled="loading">{{t('Подтвердить вход')}}</button><button type="button" class="submit-btn" @click="challenge='';otp=''">{{t('Назад')}}</button></form>
-      <div class="auth-footer"> {{ t("Already have an account?") }} <router-link to="/login" class="auth-link">{{ t("Sign In") }}</router-link>
+      <div class="auth-footer"> Уже есть аккаунт? <router-link to="/login" class="auth-link" data-testid="to-login">Войти</router-link>
       </div>
     </div>
   </div>
@@ -241,4 +242,7 @@ async function handleSubmit() {
 .auth-link:hover {
   text-decoration: underline;
 }
+/* 0.5.8: a way back to the site from a direct /login or /register link */
+.auth-home{display:inline-flex;align-items:center;min-height:44px;margin:-8px 0 8px;padding:0 4px;color:#c9d0d6;font-size:14px;text-decoration:none}.auth-home:hover,.auth-home:focus-visible{color:#ffd84d}
+.auth-card{max-width:100%;box-sizing:border-box}
 </style>

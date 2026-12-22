@@ -50,6 +50,6 @@ describe('one sign-in window per real expiry',()=>{
  it('the renewal itself sends the CSRF echo (Lax cookie, readable after a Telegram link)',async()=>{
   const native=vi.fn(async(input:string)=>input==='/api/v1/auth/refresh'?ok():ok());const m=await setup(native)
   await m.renewBrowserSessionOutcome();const call=native.mock.calls.find(c=>c[0]==='/api/v1/auth/refresh')!
-  expect((call[1] as any).headers['X-CSRF-Token']).toBe('csrf-fixture')
+  expect(((call as any[])[1] as any).headers['X-CSRF-Token']).toBe('csrf-fixture')
  })
 })

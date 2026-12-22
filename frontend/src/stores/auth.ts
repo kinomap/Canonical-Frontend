@@ -60,15 +60,15 @@ export function useAuthStore() {
     }
   }
 
-  async function login(usernameOrEmail: string, password: string, otp = '') {
-    const resp = otp ? await apiClient.login(usernameOrEmail, password, otp) : await apiClient.login(usernameOrEmail, password)
+  async function login(usernameOrEmail: string, password: string, otp = '', turnstileToken = '') {
+    const resp = turnstileToken ? await apiClient.login(usernameOrEmail, password, otp, turnstileToken) : otp ? await apiClient.login(usernameOrEmail, password, otp) : await apiClient.login(usernameOrEmail, password)
     setToken(resp.access_token)
     setUser(resp.user)
     return resp
   }
 
-  async function register(username: string, email: string, password: string) {
-    const resp = await apiClient.register(username, email, password)
+  async function register(username: string, email: string, password: string, turnstileToken = '') {
+    const resp = turnstileToken ? await apiClient.register(username, email, password, turnstileToken) : await apiClient.register(username, email, password)
     setToken(resp.access_token)
     setUser(resp.user)
     return resp
@@ -86,6 +86,8 @@ export function useAuthStore() {
     loading,
     isAuthenticated,
     hasEntitlement: (code: string) => !!user.value?.entitlements?.includes(code),
+    /** 0.5.8: a signed-in new e-mail account that has not entered its code yet. */
+    needsEmailCode: computed(() => !!token.value && !!user.value?.email_verification_required && user.value?.email_verified === false),
     setToken,
     fetchCurrentUser,
     login,

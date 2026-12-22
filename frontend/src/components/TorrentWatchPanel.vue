@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { openAuthModal } from '@/composables/useAuthModal'
 /**
  * Title page action block of the reference layout in KINOSOTA honey: «Смотреть» + bookmark,
  * «✓ Выбрано: 1080p WEB-DL · ▲ 173 сида · 71,4 ГБ», then the Quality / Language pickers, Audio modal and season + episode selects.
@@ -140,7 +141,8 @@ async function primary() {
   const state = props.state
   switch (state.action) {
     case 'subscribe':
-      if (!auth.isAuthenticated.value) await router.push({ path: '/login', query: { redirect: route.fullPath } })
+      // 0.5.8 (Block 3, variant A): a guest's «Смотреть» opens the sign-in window over this page (× keeps it).
+      if (!auth.isAuthenticated.value) openAuthModal({ reason: 'Войдите, чтобы смотреть торренты', then: () => state.refresh() })
       else await router.push('/profile?tab=billing')
       return
     case 'retry': return state.refresh()

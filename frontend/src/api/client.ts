@@ -362,19 +362,30 @@ export const apiClient = {
     })
   },
 
-  async register(username: string, email: string, password: string): Promise<AuthTokenResponse> {
+  async register(username: string, email: string, password: string, turnstileToken = ''): Promise<AuthTokenResponse> {
     return request<AuthTokenResponse>('/auth/register', {
       method: 'POST',
-      body: JSON.stringify({ username, email, password, acquisition_source: sessionStorage.getItem('acquisition_source') || undefined }),
+      body: JSON.stringify({ username, email, password, acquisition_source: sessionStorage.getItem('acquisition_source') || undefined, ...(turnstileToken ? { turnstile_token: turnstileToken } : {}) }),
     })
   },
 
-  async login(usernameOrEmail: string, password: string, otp = ''): Promise<AuthTokenResponse> {
+  async login(usernameOrEmail: string, password: string, otp = '', turnstileToken = ''): Promise<AuthTokenResponse> {
     return request<AuthTokenResponse>('/auth/login', {
       method: 'POST',
       headers: otp ? {'X-TOTP-Code':otp} : undefined,
-      body: JSON.stringify({ username_or_email: usernameOrEmail, password }),
+      body: JSON.stringify({ username_or_email: usernameOrEmail, password, ...(turnstileToken ? { turnstile_token: turnstileToken } : {}) }),
     })
+  },
+
+  /** 0.5.8 (Block 5): the 6-digit e-mail code of a new account. */
+  verifyEmail(code: string): Promise<User> {
+    return request<User>('/auth/email/verify', { method: 'POST', body: JSON.stringify({ code }) })
+  },
+  resendEmailCode(turnstileToken = ''): Promise<{ ok: boolean; resend_after: number }> {
+    return request('/auth/email/resend', { method: 'POST', body: JSON.stringify(turnstileToken ? { turnstile_token: turnstileToken } : {}) })
+  },
+  changeEmail(email: string, turnstileToken = ''): Promise<{ ok: boolean; resend_after: number }> {
+    return request('/auth/email/change', { method: 'POST', body: JSON.stringify({ email, ...(turnstileToken ? { turnstile_token: turnstileToken } : {}) }) })
   },
 
   async getCurrentUser(token: string): Promise<User> {

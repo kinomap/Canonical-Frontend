@@ -47,5 +47,13 @@ export function useLibrary(){
    row.error=error instanceof ApiError&&error.status===409?error.message:'Не удалось сохранить изменение. Попробуйте ещё раз.';return 'error'}
   finally{if(version===epoch)row.loading=false}
  }
- return {entry,ensure,toggle,revision,guest}
+ /** 0.5.8: «add» (never a toggle) — the action a guest started before signing in, continued right after. */
+ async function save(item:TorrentItem):Promise<ToggleResult>{
+  if(guest.value)return 'login'
+  const row=entry(item),version=epoch;row.loading=true;row.error=''
+  try{const result=await libraryApi.set(item.kind,item.tmdb_id,true);if(version!==epoch)return 'ok';row.saved=result.saved;row.known=true;revision.value++;return 'ok'}
+  catch(error){if(version!==epoch)return 'ok';if(unauthorized(error)){guest.value=true;return 'login'};row.error='Не удалось сохранить изменение. Попробуйте ещё раз.';return 'error'}
+  finally{if(version===epoch)row.loading=false}
+ }
+ return {entry,ensure,toggle,save,revision,guest}
 }
