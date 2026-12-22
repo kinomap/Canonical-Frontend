@@ -70,7 +70,7 @@ describe('apiClient – expired token handling (real module)', () => {
     window.removeEventListener('auth:expired', onExpired)
   })
 
-  it('dispatches auth:expired on backend 401 even when client-side token looks valid', async () => {
+  it('0.5.8: a backend 401 is left to the browser transport (renew first, one signal)', async () => {
     // +60s — passes client-side check but backend rejects (clock skew)
     localStorage.setItem(TOKEN_KEY, buildJwt(Math.floor(Date.now() / 1000) + 60))
     vi.mocked(globalThis.fetch).mockResolvedValueOnce({
@@ -88,7 +88,9 @@ describe('apiClient – expired token handling (real module)', () => {
       message: 'Invalid token: Signature has expired.'
     })
 
-    expect(onExpired).toHaveBeenCalledTimes(1)
+    // 0.5.8: the api client never signals by itself; the browser transport (browserAuth.ts) renews first and
+    // signals ONE auth:expired only when the renewal was refused (BrowserSession.spec.ts).
+    expect(onExpired).not.toHaveBeenCalled()
     window.removeEventListener('auth:expired', onExpired)
   })
 

@@ -1,6 +1,6 @@
 import { ref, computed } from 'vue'
 import type { User } from '@/types/movie'
-import { apiClient, ApiError } from '@/api/client'
+import { apiClient } from '@/api/client'
 import {setLanguage} from '@/i18n'
 
 const TOKEN_KEY = 'tg_stream_access_token'
@@ -52,7 +52,8 @@ export function useAuthStore() {
       setUser(u)
       return u
     } catch (error) {
-      if (error instanceof ApiError && error.status === 401) window.dispatchEvent(new CustomEvent('auth:expired'))
+      // 0.5.8: a 401 here was already renewed + signalled once by the browser transport.
+      void error
       return null
     } finally {
       loading.value = false

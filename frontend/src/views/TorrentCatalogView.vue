@@ -20,6 +20,8 @@ import { TORRENT_HOME_GENRES, TORRENT_MOVIE_GENRES, TORRENT_TV_GENRES, torrentGe
 import { browserTrack, markBrowserSilent, releaseName, useTorrentWatch } from '@/composables/useTorrentWatch'
 import { isMobileBrowser } from '@/lib/browserCodecs'
 import { useAuthStore } from '@/stores/auth'
+import { ApiError } from '@/api/client'
+import { openAuthModal } from '@/composables/useAuthModal'
 import { NEW_RELEASE_YEAR } from '@/router/catalogSections'
 import { formatBudget, formatClock, formatDate, plural } from '@/utils/ruFormat'
 const route=useRoute(),router=useRouter()
@@ -39,6 +41,8 @@ const loading=ref(true),error=ref(''),data=ref<TorrentPage|null>(null),detail=re
 const auth=useAuthStore()
 let accessGeneration=0
 const playbackAccess=ref<boolean|null>(null),accessError=ref(false)
+// 0.5.8: why access is false ('sign_in' guest / 'pro'); a guest never sees the PRO screen.
+const accessReason=ref<'ok'|'sign_in'|'pro'|undefined>(undefined)
 const watchState=useTorrentWatch(detail,playbackAccess,{accessError,retryAccess:()=>retryAccess()})
 const player=ref<InstanceType<typeof TorrentPlayer>|null>(null)
 const navGuard=createStageNavGuard(()=>!!player.value?.stageActive)
@@ -118,13 +122,20 @@ function stripWheel(event:WheelEvent){
  strip.scrollTo({left,behavior:window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches?'auto':'smooth'})
 }
 function initials(name:string){return name.split(/\s+/).filter(Boolean).slice(0,2).map(part=>part[0]).join('').toLocaleUpperCase()}
+// 0.5.8 (Block 3, variant A): a guest's «Смотреть» opens the sign-in window over this page; after it the access check reruns.
+function signIn(){openAuthModal({reason:'Войдите, чтобы смотреть торренты',then:()=>retryAccess()})}
 async function loadAccess(version:number,signal:AbortSignal){
  const check=++accessGeneration
- playbackAccess.value=null;accessError.value=false
+ playbackAccess.value=null;accessError.value=false;accessReason.value=undefined
  // A hung check never locks the page: after 5 s it counts as failed and the viewer can retry.
  const limit=timeoutSignal(5000,signal)??signal
- try{const result=await torrentsApi.access(limit);if(version===generation&&check===accessGeneration)playbackAccess.value=result.allowed}
- catch{if(version===generation&&check===accessGeneration&&!signal.aborted)accessError.value=true}
+ try{const result=await torrentsApi.access(limit);if(version===generation&&check===accessGeneration){accessReason.value=result.reason||(result.allowed?'ok':(auth.isAuthenticated.value?'pro':'sign_in'));playbackAccess.value=result.allowed}}
+ catch(e){
+  if(version!==generation||check!==accessGeneration||signal.aborted)return
+  // A session the browser could not renew is a guest: the sign-in invite, never «PRO only» nor an error.
+  if(e instanceof ApiError&&e.status===401){accessReason.value='sign_in';playbackAccess.value=false}
+  else accessError.value=true
+ }
 }
 const rails=ref<{title:string;items:TorrentItem[];query:Record<string,string>}[]>([])
 const hero=ref<TorrentItem|null>(null),heroPending=ref(false)
@@ -196,7 +207,7 @@ onBeforeUnmount(()=>{++generation;controller?.abort();clearTimeout(heroTimer)})
    <div class="title-inner" data-testid="title-hero">
     <div class="title-topbar"><a class="back-link" :href="backHref" @click="goBack"><ArrowLeft :size="15" aria-hidden="true" />Назад</a></div>
     <div v-if="mobile" class="mobile-stage" data-testid="mobile-stage">
-     <TorrentPlayer ref="player" :source-media="watchState.browserPlan.source" :access="playbackAccess" :access-error="accessError" :poster="detail.backdrop||detail.poster||undefined" :kind="detail.kind" :tmdb-id="detail.tmdb_id" :torrent-status="watchState.view?.status.status" :ready="watchState.action==='launch'" :choice="watchState.browserChoice" :audio-ordinal="watchState.browserPlan.audioOrdinal" :mobile-playback-path="watchState.mobilePlaybackPath" :source-title="releaseName(watchState.browserPlan.source)" :audio-risk="watchState.browserPlan.audioRisk" :voice-notice="watchState.browserPlan.voiceMatches || !watchState.browserPlan.wanted ? null : { wanted: watchState.browserPlan.wanted, playing: watchState.browserPlan.playing || '', browser: watchState.browserPlan.compatible }" :browser-note="watchState.browserPlan.note" :launch-busy="watchState.busy==='launch'" :launch-message="watchState.message" :launch-error="watchState.error" :phone-alternative="watchState.phoneAlternative" @retry="retryAccess" @desktop="watchState.launch()" @silent="browserSilent" @prestart="mobilePrestart" />
+     <TorrentPlayer ref="player" :source-media="watchState.browserPlan.source" :access="playbackAccess" :access-error="accessError" :access-reason="accessReason" @sign-in="signIn" :poster="detail.backdrop||detail.poster||undefined" :kind="detail.kind" :tmdb-id="detail.tmdb_id" :torrent-status="watchState.view?.status.status" :ready="watchState.action==='launch'" :choice="watchState.browserChoice" :audio-ordinal="watchState.browserPlan.audioOrdinal" :mobile-playback-path="watchState.mobilePlaybackPath" :source-title="releaseName(watchState.browserPlan.source)" :audio-risk="watchState.browserPlan.audioRisk" :voice-notice="watchState.browserPlan.voiceMatches || !watchState.browserPlan.wanted ? null : { wanted: watchState.browserPlan.wanted, playing: watchState.browserPlan.playing || '', browser: watchState.browserPlan.compatible }" :browser-note="watchState.browserPlan.note" :launch-busy="watchState.busy==='launch'" :launch-message="watchState.message" :launch-error="watchState.error" :phone-alternative="watchState.phoneAlternative" @retry="retryAccess" @desktop="watchState.launch()" @silent="browserSilent" @prestart="mobilePrestart" />
     </div>
     <div class="torrent-detail" :class="{ 'is-mobile': mobile }">
      <aside v-if="!mobile" class="poster-col">
@@ -214,7 +225,7 @@ onBeforeUnmount(()=>{++generation;controller?.abort();clearTimeout(heroTimer)})
      </div>
     </div>
     <div class="title-details">
-     <TorrentPlayer v-if="!mobile" ref="player" :access="playbackAccess" :access-error="accessError" :poster="detail.backdrop||detail.poster||undefined" :kind="detail.kind" :tmdb-id="detail.tmdb_id" :torrent-status="watchState.view?.status.status" :ready="watchState.action==='launch'" :choice="watchState.browserChoice" :audio-ordinal="watchState.browserPlan.audioOrdinal" :mobile-playback-path="watchState.mobilePlaybackPath" :source-title="releaseName(watchState.browserPlan.source)" :audio-risk="watchState.browserPlan.audioRisk" :voice-notice="watchState.browserPlan.voiceMatches || !watchState.browserPlan.wanted ? null : { wanted: watchState.browserPlan.wanted, playing: watchState.browserPlan.playing || '', browser: watchState.browserPlan.compatible }" :browser-note="watchState.browserPlan.note" :launch-busy="watchState.busy==='launch'" :launch-message="watchState.message" :launch-error="watchState.error" @retry="retryAccess" @desktop="watchState.launch()" @silent="browserSilent" />
+     <TorrentPlayer v-if="!mobile" ref="player" :access="playbackAccess" :access-error="accessError" :access-reason="accessReason" @sign-in="signIn" :poster="detail.backdrop||detail.poster||undefined" :kind="detail.kind" :tmdb-id="detail.tmdb_id" :torrent-status="watchState.view?.status.status" :ready="watchState.action==='launch'" :choice="watchState.browserChoice" :audio-ordinal="watchState.browserPlan.audioOrdinal" :mobile-playback-path="watchState.mobilePlaybackPath" :source-title="releaseName(watchState.browserPlan.source)" :audio-risk="watchState.browserPlan.audioRisk" :voice-notice="watchState.browserPlan.voiceMatches || !watchState.browserPlan.wanted ? null : { wanted: watchState.browserPlan.wanted, playing: watchState.browserPlan.playing || '', browser: watchState.browserPlan.compatible }" :browser-note="watchState.browserPlan.note" :launch-busy="watchState.busy==='launch'" :launch-message="watchState.message" :launch-error="watchState.error" @retry="retryAccess" @desktop="watchState.launch()" @silent="browserSilent" />
      <section class="title-block" aria-labelledby="title-about-heading"><h2 id="title-about-heading">{{detail.kind==='tv'?'О сериале':'О фильме'}}</h2><p class="overview">{{detail.overview||'Описание на русском языке пока недоступно.'}}</p><ul v-if="titleChips.length" class="title-chips" data-testid="title-chips"><li v-for="c in titleChips" :key="c" class="title-chip">{{c}}</li></ul></section>
      <section v-if="directorCards.length" class="title-block" aria-labelledby="title-directors-heading"><h2 id="title-directors-heading">{{directorHeading}}</h2><ul class="title-people" data-testid="title-directors" @wheel="stripWheel"><li v-for="p in directorCards" :key="p.name" class="person"><img v-if="p.photo" :src="p.photo" alt="" width="88" height="88" loading="lazy" /><span v-else class="person-ph" aria-hidden="true">{{initials(p.name)}}</span><span class="person-text"><b>{{p.name}}</b><span>{{directorRole}}</span></span></li></ul></section>
      <section v-if="detail.cast?.length" class="title-block" aria-labelledby="title-cast-heading"><h2 id="title-cast-heading">В ролях</h2><ul class="title-people" data-testid="title-cast" @wheel="stripWheel"><li v-for="p in detail.cast" :key="`${p.name}-${p.character}`" class="person"><img v-if="p.photo" :src="p.photo" alt="" width="88" height="88" loading="lazy" /><span v-else class="person-ph" aria-hidden="true">{{initials(p.name)}}</span><span class="person-text"><b>{{p.name}}</b><span v-if="p.character">{{p.character}}</span></span></li></ul></section>

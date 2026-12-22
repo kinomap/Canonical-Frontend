@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import {safeRedirect} from '@/lib/safeRedirect'
 import {ref,onMounted,onBeforeUnmount} from 'vue'
 import {useAuthStore} from '@/stores/auth'
 import {useRouter,useRoute} from 'vue-router'
@@ -46,7 +47,7 @@ function login(){
       auth.setToken('cookie-session')
       if(!await auth.fetchCurrentUser()){auth.setToken(null);throw new Error('Вход не подтверждён. Повторите попытку.')}
       clearLegacyTelegramFlags()
-      if(!disposed){if(props.inline)emit('success');else await router.push(typeof route.query.redirect==='string'&&route.query.redirect.startsWith('/')&&!route.query.redirect.startsWith('//')?route.query.redirect:'/')}
+      if(!disposed){if(props.inline)emit('success');else await router.push(safeRedirect(route.query.redirect))}
     }catch(e:any){if(!disposed)message.value=e.message}finally{if(!disposed)busy.value=false}
   }
   try{sdk.auth({bot_id:botId,request_access:'write'},user=>{void complete(user)})}

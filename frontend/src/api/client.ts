@@ -162,9 +162,7 @@ async function performRequest<T>(endpoint: string, options?: RequestInit, cacheT
     // ── Centralized 401 handler ────────────────────────────────────────────
     // Expired / invalid tokens → clear session and redirect to login.
     // Do NOT expose the raw backend error message via alert().
-    if (response.status === 401) {
-      window.dispatchEvent(new CustomEvent('auth:expired'))
-    }
+    // 0.5.8: a 401 is signalled once by the browser transport (browserAuth.ts) after a failed renewal only.
     throw new ApiError(response.status, errorDetail, structuredDetail)
   }
 
@@ -176,7 +174,7 @@ async function performRequest<T>(endpoint: string, options?: RequestInit, cacheT
 }
 
 export const apiClient = {
-  getTorrentPlaybackAccess(signal?: AbortSignal): Promise<{allowed:boolean;requirement:'pro'|'free';playback_available:false}> {
+  getTorrentPlaybackAccess(signal?: AbortSignal): Promise<{allowed:boolean;requirement:'pro'|'free';signed_in?:boolean;reason?:'ok'|'sign_in'|'pro';playback_available:false}> {
     return request('/torrents/playback-access', {signal, cache:'no-store'})
   },
   getTorrentMetadata<T>(path: string, signal?: AbortSignal): Promise<T> {
