@@ -24,8 +24,6 @@ const props = defineProps<{
   quality?: string | null
   genres?: Genre[]
   overview?: string | null
-  /** The page's own title class (movie-title / series-title) kept for its tests and SEO hooks. */
-  titleClass?: string
 }>()
 const expanded = ref(false)
 const ratingText = computed(() => typeof props.rating === 'number' && props.rating > 0 ? props.rating.toFixed(1) : '')
@@ -37,7 +35,7 @@ const hasMeta = computed(() => !!(ratingText.value || props.year || props.runtim
 </script>
 <template>
   <section class="tg-details" data-testid="tg-details">
-    <h1 class="tg-title" :class="titleClass">{{ title }}</h1>
+    <h1 class="tg-title">{{ title }}</h1>
     <ReactionsBlock class="tg-reactions" :target-id="id" :target-type="kind" />
     <article class="tg-card" data-testid="tg-card">
       <div v-if="hasMeta" class="tg-meta">
@@ -70,9 +68,9 @@ const hasMeta = computed(() => !!(ratingText.value || props.year || props.runtim
   </section>
 </template>
 <style>
-.tg-details{--tg-yellow:#ffd23f;--tg-card:#10141a;--tg-line:#232a33;--tg-muted:#9aa4ae;box-sizing:border-box;width:100%;max-width:100%;min-width:0;display:grid;gap:14px;padding:16px 16px 28px;color:#f5f6f7}
+.tg-details{--tg-yellow:#ffd23f;--tg-card:#10141a;--tg-line:#232a33;--tg-muted:#9aa4ae;box-sizing:border-box;width:100%;max-width:100%;min-width:0;display:grid;gap:14px;padding:16px 0 28px;color:#f5f6f7}
 .tg-details *{box-sizing:border-box}
-.tg-title{margin:0;font-size:24px;line-height:30px;font-weight:800;letter-spacing:-.01em;color:#fff;overflow-wrap:anywhere}
+.tg-details .tg-title{margin:0;font-size:24px;line-height:30px;font-weight:800;letter-spacing:-.01em;color:#fff;overflow-wrap:anywhere}
 .tg-card{min-width:0;padding:16px;border:1px solid var(--tg-line);border-radius:16px;background:var(--tg-card)}
 .tg-meta{display:flex;align-items:center;flex-wrap:wrap;gap:10px 14px;min-width:0}
 .tg-rating{display:inline-flex;align-items:center;gap:6px;color:var(--tg-yellow)}
@@ -93,6 +91,6 @@ const hasMeta = computed(() => !!(ratingText.value || props.year || props.runtim
 .tg-round-btn:hover,.tg-round-btn:focus-visible{border-color:var(--tg-yellow,#ffd23f);color:var(--tg-yellow,#ffd23f);outline:none}
 .tg-round-btn.is-saved{border-color:var(--tg-yellow,#ffd23f);color:var(--tg-yellow,#ffd23f)}
 .tg-round-btn:disabled{opacity:.6;cursor:wait}
-@media (min-width:900px){.tg-details{padding:20px 0 32px}.tg-title{font-size:28px;line-height:36px}}
-@media (max-width:359px){.tg-details{padding:14px 12px 24px}.tg-card{padding:14px 12px}.tg-meta{gap:8px 10px}.tg-meta-item{font-size:13px}}
+@media (min-width:900px){.tg-details{padding:20px 0 32px}.tg-details .tg-title{font-size:28px;line-height:36px}}
+@media (max-width:359px){.tg-details{padding:14px 0 24px}.tg-card{padding:14px 12px}.tg-meta{gap:8px 10px}.tg-meta-item{font-size:13px}}
 </style>

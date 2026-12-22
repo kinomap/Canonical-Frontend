@@ -382,7 +382,7 @@ onMounted(() => {
       <!-- Main Content Area -->
       <div class="main-content">
         <!-- 0.5.8 (Block 7): everything below the player, 1:1 with tg-movie-ref.jpg; the season / episode choice keeps its place. -->
-        <TgDetailsPanel kind="series" :id="seriesId" title-class="series-title" :title="series.title" :rating="series.rating" :year="series.year"
+        <TgDetailsPanel kind="series" :id="seriesId" :title="series.title" :rating="series.rating" :year="series.year"
           :size="formattedFileSize" :genres="series.genres" :overview="series.overview">
           <!-- Compact Season & Episode Navigation -->
           <div class="navigation-section" v-if="series.seasons && series.seasons.length > 0">

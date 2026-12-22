@@ -52,6 +52,15 @@
             </span>
           </div>
         </div>
+        <!-- 0.5.8: sign-up protection readiness (no secrets: only whether keys are present). -->
+        <div v-if="overview.email" class="card card-wide" data-test="signup-protection">
+          <div class="card-label">Sign-up protection</div>
+          <div class="card-row">
+            <span :style="{ color: overview.email.configured ? stateMeta('PASS').color : stateMeta('UNKNOWN').color }">E-mail: {{ overview.email.provider }} · {{ overview.email.configured ? 'ready' : 'not configured' }}</span>
+            <span :style="{ color: overview.email.turnstile_configured ? stateMeta('PASS').color : stateMeta('UNKNOWN').color }">Turnstile: {{ overview.email.turnstile_configured ? 'on' : 'keys missing' }}</span>
+            <span :style="{ color: overview.email.verification_effective ? stateMeta('PASS').color : stateMeta('UNKNOWN').color }">E-mail code for new accounts: {{ overview.email.verification_effective ? 'required' : 'off (safe mode)' }}</span>
+          </div>
+        </div>
         <div class="card card-wide">
           <div class="card-label">Evidence sources</div>
           <div class="src-list">

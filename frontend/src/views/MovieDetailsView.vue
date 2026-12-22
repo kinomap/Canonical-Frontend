@@ -537,7 +537,7 @@ onMounted(() => {
       <!-- Main Content Area -->
       <div class="main-content">
         <!-- 0.5.8 (Block 7): everything below the player, 1:1 with tg-movie-ref.jpg (the player above is untouched). -->
-        <TgDetailsPanel kind="movie" :id="movieId" title-class="movie-title" :title="movie.title" :rating="movie.rating" :year="movie.year"
+        <TgDetailsPanel kind="movie" :id="movieId" :title="movie.title" :rating="movie.rating" :year="movie.year"
           :runtime="formattedRuntime" :size="formattedFileSize" :quality="movie.quality" :genres="movie.genres" :overview="movie.overview">
           <template #details><AudioTracksList v-if="audioTracks?.length" :tracks="audioTracks" class="audio-tracks-mt" /></template>
         </TgDetailsPanel>
