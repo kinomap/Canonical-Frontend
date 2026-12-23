@@ -1,3 +1,4 @@
+import { ApiError } from '@/api/client'
 import {beforeEach,afterEach,describe,it,expect,vi} from 'vitest'
 import {mount,flushPromises} from '@vue/test-utils'
 import {createMemoryHistory,createRouter} from 'vue-router'
@@ -49,10 +50,20 @@ describe('reference hierarchy',()=>{
 
 describe('torrent PRO message without changing public browsing',()=>{
  it('shows the dedicated PRO message for a free user/guest, while keeping metadata and bookmarks',async()=>{
-  vi.mocked(torrentsApi.access).mockResolvedValue({allowed:false,requirement:'pro',playback_available:false});const{w}=await at('/torrents/movie/1');
+  vi.mocked(torrentsApi.access).mockResolvedValue({allowed:false,requirement:'pro',signed_in:true,reason:'pro',playback_available:false});const{w}=await at('/torrents/movie/1');
   expect(w.find('.torrent-detail h1').text()).toBe('Название фильма');expect(w.find('.subscription-player').exists()).toBe(true);
   expect(w.text()).toContain('Фильмы из раздела «Торренты» доступны только с подпиской PRO');expect(w.text()).toContain('без рекламы');expect(w.text()).toContain('Доступные озвучки и качество зависят от конкретной раздачи');
   expect(w.find('.subscription-primary').attributes('href')).toBe('/profile?tab=billing');expect(w.find('.subscription-secondary').attributes('href')).toBe('/torrents');expect(w.find('video').exists()).toBe(false)
+ });
+ it('0.5.8: a guest gets the sign-in invite, never the PRO screen (also while torrents are open to everyone)',async()=>{
+  for(const requirement of ['pro','free'] as const){
+   vi.mocked(torrentsApi.access).mockResolvedValue({allowed:false,requirement,signed_in:false,reason:'sign_in',playback_available:false});const{w}=await at('/torrents/movie/1');
+   expect(w.find('.torrent-detail h1').exists()).toBe(true);expect(w.find('.subscription-player').exists()).toBe(false);expect(w.find('[data-testid="torrent-sign-in"]').exists()).toBe(true)
+  }
+ });
+ it('0.5.8: a session the browser could not renew (401) is a guest, not «PRO only» nor an access error',async()=>{
+  vi.mocked(torrentsApi.access).mockRejectedValue(new ApiError(401,'Not authenticated'));const{w}=await at('/torrents/movie/1');
+  expect(w.find('.subscription-player').exists()).toBe(false);expect(w.find('[role=alert]').exists()).toBe(false);expect(w.find('[data-testid="torrent-sign-in"]').exists()).toBe(true)
  });
  it('does not query rights or block any catalogue section',async()=>{vi.mocked(torrentsApi.access).mockResolvedValue({allowed:false,requirement:'pro',playback_available:false});for(const path of ['/torrents','/torrents?kind=movie','/torrents?kind=tv','/torrents?kind=movie&genre=18']){const{w}=await at(path);expect(w.find('.subscription-player').exists()).toBe(false);expect(w.find(path==='/torrents'?'.catalog-rail .torrent-card':'.torrent-grid').exists()).toBe(true)}expect(torrentsApi.access).not.toHaveBeenCalled()});
  it('does not pretend that a PRO account means a playable source exists',async()=>{vi.mocked(torrentPlaybackApi.sources).mockResolvedValue(view({in_library:true,status:{status:'searching',playable:false,progress:35,start_ms:null}}) as any);const{w}=await at('/torrents/movie/1');expect(w.find('.subscription-player').exists()).toBe(false);expect(w.find('[data-testid="watch-progress"]').text()).toContain('Поиск источников...');expect(w.find('[data-testid="watch-progress"]').text()).toContain('35%');expect(w.find('[data-testid="watch-button"]').attributes('disabled')).toBeDefined();expect(w.find('[data-testid="torrent-player"]').exists()).toBe(false);expect(w.find('video').exists()).toBe(false)});

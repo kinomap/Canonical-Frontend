@@ -39,6 +39,7 @@ import { Globe } from 'lucide-vue-next'
 import CinemaIntro from './CinemaIntro.vue'
 import AdPlaybackContainer from './AdPlaybackContainer.vue'
 import TorrentPlaybackSubscription from './TorrentPlaybackSubscription.vue'
+import { isProRequired } from '@/lib/accessErrors'
 import PlaybackCompatibility from './PlaybackCompatibility.vue'
 import { torrentPlaybackApi, type MobilePlaybackTicketOptions, type PlaybackTicket, type StreamChoice, type TorrentPlaybackStatus } from '@/api/torrents'
 import { codecList, containerRisk, isMobileBrowser, missingPicture, soundWatcher, unsupportedCodecs, type CodecRisk, type CompatibilityIssue } from '@/lib/browserCodecs'
@@ -57,6 +58,8 @@ import { warmIntroAudio } from '@/lib/introBufferAudio'
 const props = withDefaults(defineProps<{
   access: boolean | null
   accessError: boolean
+  /** 0.5.8: why access is false: 'sign_in' (a guest: sign-in invite) or 'pro'. The PRO screen only for 'pro'. */
+  accessReason?: 'ok' | 'sign_in' | 'pro'
   poster?: string
   kind: 'movie' | 'tv'
   tmdbId?: number
@@ -99,7 +102,7 @@ const props = withDefaults(defineProps<{
   phoneAlternative?: 'ready' | 'candidate' | 'none' | null
 }>(), { poster: undefined, tmdbId: undefined, torrentStatus: undefined, ready: undefined, choice: undefined, mobilePlaybackPath: null, sourceTitle: undefined, audioRisk: undefined, voiceNotice: null, browserNote: '', launchBusy: false, launchMessage: '', launchError: '', sourceMedia: null, phoneAlternative: null })
 /** «silent»: the browser played the stream without sound — the page drops that release's browser badge. */
-const emit = defineEmits<{retry: []; desktop: []; silent: [kind: 'audio']; prestart: [] }>()
+const emit = defineEmits<{retry: []; desktop: []; silent: [kind: 'audio']; prestart: []; 'sign-in': [] }>()
 
 const streamUrl = ref<string | null>(null)
 /** Phone/tablet: no «KINOSOTA Player» prompts (there is no desktop player on a phone). */
@@ -790,8 +793,9 @@ async function startPlayback(force = false) {
     if (id !== launchId) return
     launching.value = false
     starting.value = false
-    if (e instanceof ApiError && e.status === 403) {
-      // Torrents for PRO subscribers only: straight to the PRO checkout.
+    if (isProRequired(e)) {
+      // Torrents for PRO subscribers only (the server's TORRENT_PRO_REQUIRED code, 0.5.8): straight to the PRO checkout.
+      // Any other 403 (CSRF, Origin, TV slot, 2FA) is a different problem and falls through to its own message.
       streamError.value = 'Просмотр торрентов доступен по подписке PRO.'
       void router?.push('/profile?tab=billing')
       return
@@ -1463,7 +1467,8 @@ defineExpose({ startPlayback, playInBrowser, stageActive })
 </script>
 <template>
   <section v-if="visible" ref="root" class="torrent-player" :class="{ 'is-mobile': mobile }" data-testid="torrent-player" aria-label="Плеер фильма">
-    <TorrentPlaybackSubscription v-if="access===false&&!accessError" :poster="poster" />
+    <TorrentPlaybackSubscription v-if="access===false&&!accessError&&accessReason!=='sign_in'" :poster="poster" />
+    <div v-else-if="access===false&&!accessError" class="torrent-player-state" data-testid="torrent-sign-in"><h2>Войдите, чтобы смотреть</h2><p>Каталог и описание открыты всем. Для просмотра торрентов войдите или зарегистрируйтесь.</p><button type="button" @click="$emit('sign-in')">Войти</button></div>
     <div v-else-if="accessError" class="torrent-player-state" role="alert"><h2>Не удалось проверить доступ к просмотру</h2><p>Каталог и описание доступны. Повторите проверку перед воспроизведением.</p><button type="button" @click="$emit('retry')">Повторить проверку</button></div>
     <!-- Phones (Блок А п.1): the access check already holds the exact 16:9 stage with the backdrop (no 96 px box). -->
     <div v-else-if="access===null && mobile" class="torrent-video-wrap is-stage is-checking" data-stage="checking" data-testid="torrent-access-stage" role="status" aria-label="Проверяем доступ к просмотру…"><img v-if="poster" :src="poster" alt="" class="stage-backdrop" data-testid="stage-backdrop" /></div>

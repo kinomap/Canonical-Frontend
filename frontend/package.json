@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:unit": "vitest run",
-    "test:layout": "node scripts/test-page-frame.mjs"
+    "test:layout": "node scripts/test-page-frame.mjs",
+    "test:tg-page": "node scripts/test-tg-page.mjs"
   },
   "dependencies": {
     "@ton/core": "^0.63.1",

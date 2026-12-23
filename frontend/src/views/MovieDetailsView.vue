@@ -22,8 +22,8 @@ import { telegramPhoneVerdict, type FatalReason } from '@/lib/mobileStageFlow'
 import { loadIntroConfig } from '@/lib/cinemaIntro'
 import PlaybackUnavailable from '@/components/PlaybackUnavailable.vue'
 import PlaybackSubscription from '@/components/PlaybackSubscription.vue'
-import ReactionsBlock from '@/components/ReactionsBlock.vue'
-import CommentsBlock from '@/components/CommentsBlock.vue'
+import TgDetailsPanel from '@/components/TgDetailsPanel.vue'
+import { openAuthModal } from '@/composables/useAuthModal'
 import { Play } from 'lucide-vue-next'
 
 const route = useRoute()
@@ -94,7 +94,6 @@ const subscriptionRequired = ref(false)
 const loading = ref(true)
 const error = ref<string | null>(null)
 const isNotFound = ref(false)
-const descriptionExpanded = ref(false)
 const compatibilityWarning = ref(false)
 const unavailableWarning = ref(false)
 const diagnosing = ref(false)
@@ -199,10 +198,8 @@ async function fetchData() {
 
 async function handlePlay() {
   if (playbackStarting.value) return
-  if (!isAuthenticated.value) {
-    router.push('/login')
-    return
-  }
+  // 0.5.8 (Block 3): KINOSOTA (TG) films and series play for guests too (a short signed guest ticket, media straight
+  // from the Media Node). Only when the server asks for an account (401 SIGN_IN_REQUIRED) the sign-in window opens.
   playError.value = null
   subscriptionRequired.value = false
   compatibilityWarning.value = false
@@ -268,7 +265,8 @@ async function handlePlay() {
         compatIssue.value = PROBE_ISSUES[String(err?.detail?.reason || '')] || 'codec'
         await diagnoseFailure(4)
       }
-      // 401 is handled globally by auth:expired → no duplicate message
+      // 401 of a signed-in viewer is handled globally (auth:expired); a guest the server refused gets the sign-in window.
+      if (err?.status === 401 && !isAuthenticated.value) openAuthModal({ reason: 'Войдите, чтобы смотреть этот фильм', then: () => handlePlay() })
       if (err?.status !== 401 && !subscriptionRequired.value && !unavailableWarning.value && err?.detail?.code !== 'BROWSER_MEDIA_UNSUPPORTED') {
         playError.value = err?.message || 'Failed to start playback'
       }
@@ -538,43 +536,11 @@ onMounted(() => {
 
       <!-- Main Content Area -->
       <div class="main-content">
-        <!-- Title & Reactions -->
-        <div class="header-content">
-          <h1 class="movie-title">{{ movie.title }}</h1>
-          <ReactionsBlock :target-id="movieId" target-type="movie" />
-        </div>
-
-        <!-- Collapsible Description -->
-        <div class="description-box" :class="{ expanded: descriptionExpanded }" @click="descriptionExpanded = !descriptionExpanded">
-          <div class="desc-stats">
-            <span class="stat-badge">{{ movie.rating?.toFixed(1) || 'N/A' }} ⭐</span>
-            <span class="stat-text" v-if="movie.year">{{ movie.year }}</span>
-            <span class="stat-text" v-if="formattedRuntime">{{ formattedRuntime }}</span>
-            <span class="stat-text" v-if="formattedFileSize">{{ formattedFileSize }}</span>
-            <span class="stat-text quality" v-if="movie.quality">{{ movie.quality }}</span>
-          </div>
-          
-          <div class="desc-genres" v-if="movie.genres?.length">
-            <span v-for="g in movie.genres" :key="g.id" class="desc-genre">#{{ g.slug }}</span>
-          </div>
-
-          <div class="desc-text">
-            {{ movie.overview || 'No description provided.' }}
-          </div>
-          
-          <AudioTracksList v-if="descriptionExpanded && audioTracks?.length" :tracks="audioTracks" class="audio-tracks-mt" />
-
-          <button class="expand-btn" @click.stop="descriptionExpanded = !descriptionExpanded">
-            {{ descriptionExpanded ? 'Show less' : 'Show more' }}
-          </button>
-        </div>
-
-        <!-- Comments Section -->
-        <div class="content-row comments-row" v-if="movie">
-          <div class="main-column">
-            <CommentsBlock :target-id="movieId" target-type="movie" />
-          </div>
-        </div>
+        <!-- 0.5.8 (Block 7): everything below the player, 1:1 with tg-movie-ref.jpg (the player above is untouched). -->
+        <TgDetailsPanel kind="movie" :id="movieId" :title="movie.title" :rating="movie.rating" :year="movie.year"
+          :runtime="formattedRuntime" :size="formattedFileSize" :quality="movie.quality" :genres="movie.genres" :overview="movie.overview">
+          <template #details><AudioTracksList v-if="audioTracks?.length" :tracks="audioTracks" class="audio-tracks-mt" /></template>
+        </TgDetailsPanel>
 
       </div>
     </div>

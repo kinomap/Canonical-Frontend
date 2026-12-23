@@ -1,3 +1,4 @@
+import { safeRedirect } from '@/lib/safeRedirect'
 import { catalogViews } from './catalogViews'
 import { createRouter, createWebHistory } from 'vue-router'
 import MainCatalogView from '@/views/MainCatalogView.vue'
@@ -21,6 +22,8 @@ const router = createRouter({
   routes: [
     {path:'/torrents', name:'torrent-catalog', component:()=>import('@/views/TorrentCatalogView.vue')},
     {path:'/torrents/library',name:'torrent-library',component:()=>import('@/views/LibraryView.vue'),meta:{requiresAuth:true}},
+    // 0.5.8 (Block 7): the KINOSOTA (Telegram catalogue) Kinoteka of the 🔖 button on TG film / series pages.
+    {path:'/library',name:'library',component:()=>import('@/views/LibraryView.vue'),meta:{requiresAuth:true}},
     {path:'/torrents/:kind/:id', name:'torrent-detail', component:()=>import('@/views/TorrentCatalogView.vue')},
     {
       path: '/',
@@ -118,7 +121,8 @@ router.beforeEach((to, _from, next) => {
   if (to.meta.requiresAuth && !token) {
     // A guest opening the player pairing link signs in inside the approval modal, no detour via /login.
     if (typeof to.query.player_code === 'string') next({ path: '/', query: { player_code: to.query.player_code } })
-    else next({ path: '/login', query: { redirect: to.fullPath } })
+    // 0.5.8: never /login?redirect=/login (or /register): a sign-in page is not a place to come back to.
+    else next({ path: '/login', query: { redirect: safeRedirect(to.fullPath) } })
   } else {
     next()
   }

@@ -3,6 +3,8 @@ import { ref, watch, onMounted } from 'vue'
 import { apiClient } from '@/api/client'
 import type { MovieReaction } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
+import { openAuthModal, showVerifyStep } from '@/composables/useAuthModal'
+import { compactCount } from '@/lib/compactCount'
 
 const props = defineProps<{
   targetId: string
@@ -40,8 +42,15 @@ async function fetchReactions() {
 // viewer the result depends on that order.
 let pendingToggle: Promise<void> = Promise.resolve()
 
+/** 0.5.8: a guest's tap opens the sign-in window and the reaction is set right after; a new account confirms its e-mail first. */
+function tap(reaction_type: string) {
+  if (!isAuthenticated.value) { openAuthModal({ reason: 'Войдите, чтобы поставить реакцию', then: async () => { await fetchReactions(); const r = reactions.value.find(x => x.reaction_type === reaction_type); if (!r?.user_reacted) await toggleReaction(reaction_type) } }); return }
+  if (authStore.needsEmailCode?.value) { showVerifyStep(); return }
+  void toggleReaction(reaction_type)
+}
+
 async function toggleReaction(reaction_type: string) {
-  if (!isAuthenticated.value) return // Handled by App/router globally usually, but we keep it safe
+  if (!isAuthenticated.value) return
 
   // Optimistic update. One reaction per viewer: a new pick takes the previous
   // one back, the same pick again removes it.
@@ -92,85 +101,88 @@ watch(() => props.targetId, () => {
 </script>
 
 <template>
-  <div class="reactions-bar">
+  <div class="reactions-bar" role="group" aria-label="Реакции">
     <template v-if="isLoading">
       <div v-for="i in 5" :key="i" class="reaction-btn skeleton-btn">
         <div class="reactions-skeleton"></div>
       </div>
     </template>
     <template v-else>
-      <button 
-        v-for="r in reactions" 
+      <button
+        v-for="r in reactions"
         :key="r.reaction_type"
-        class="reaction-btn" 
+        type="button"
+        class="reaction-btn"
         :class="{ 'active': r.user_reacted }"
-        :disabled="!isAuthenticated"
-        @click="toggleReaction(r.reaction_type)"
+        :aria-pressed="r.user_reacted"
+        :aria-label="`${r.reaction_type} ${r.count}`"
+        @click="tap(r.reaction_type)"
       >
-        <span class="reaction-emoji">{{ r.reaction_type }}</span>
-        <span class="reaction-count">{{ r.count > 0 ? r.count : '' }}</span>
+        <span class="reaction-emoji" aria-hidden="true">{{ r.reaction_type }}</span>
+        <span class="reaction-count">{{ compactCount(r.count) }}</span>
       </button>
     </template>
   </div>
 </template>
 
 <style scoped>
+/* 0.5.8 (Block 7, tg-movie-ref.jpg): one compact row; 5 pills fit 390 px, at 320 px the row scrolls inside itself. */
 .reactions-bar {
   display: flex;
   gap: 8px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
 }
+.reactions-bar::-webkit-scrollbar { display: none; }
 
 .reaction-btn {
+  flex: 1 1 0;
+  min-width: 58px;
+  max-width: 120px;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 12px;
-  background: var(--ui-raised);
-  border: 1px solid var(--ui-border);
-  border-radius: var(--ui-radius-panel);
-  cursor: pointer;
-  transition: all 0.2s ease;
-  color: var(--ui-secondary);
-  font-size: 0.95rem;
-  min-width: 48px;
   justify-content: center;
-}
-
-.reaction-btn:hover:not(:disabled) {
+  gap: 6px;
+  height: 40px;
+  padding: 0 10px;
   background: var(--ui-raised);
-  border-color: var(--ui-border);
-  transform: translateY(-1px);
+  background: #151a21;
+  border: 1px solid #262d36;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: border-color .15s ease, background .15s ease;
+  color: #d9dee3;
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
 }
-
-.reaction-btn.active {
-  background: var(--ui-raised);
-  border-color: var(--ui-border);
-  color: var(--ui-text);
-}
-
-.reaction-btn:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
+.reaction-emoji { font-size: 17px; line-height: 1; }
+.reaction-count { font-variant-numeric: tabular-nums; }
+.reaction-btn:hover { border-color: #3a434e; }
+.reaction-btn.active { border-color: #ffd23f; color: #ffd23f; background: #ffd23f12; }
+.reaction-btn:focus-visible { outline: 2px solid #ffd23f; outline-offset: 2px; }
 
 .skeleton-btn {
   border-color: transparent;
   background: transparent;
   padding: 0;
 }
-
 .reactions-skeleton {
-  width: 54px;
-  height: 34px;
-  border-radius: var(--ui-radius-panel);
+  width: 100%;
+  height: 40px;
+  border-radius: 999px;
   background: var(--ui-surface);
   background-size: 200% 100%;
   animation: shimmer 1.6s infinite;
 }
-
 @keyframes shimmer {
   0% { background-position: 200% 0; }
   100% { background-position: -200% 0; }
 }
+@media (max-width: 359px) { .reaction-btn { min-width: 56px; padding: 0 8px; gap: 4px; font-size: 13px; } }
 </style>

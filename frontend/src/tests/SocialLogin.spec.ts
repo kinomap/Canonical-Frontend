@@ -37,3 +37,9 @@ describe('One native Telegram Login.auth button',()=>{
 
 it('expires an SDK attempt without a callback and ignores its late result',async()=>{vi.useFakeTimers();await click();await vi.advanceTimersByTimeAsync(300001);expect(w.get('button').attributes('disabled')).toBeUndefined();expect(w.text()).toContain('Время входа истекло');await reply();expect(m.setToken).not.toHaveBeenCalled();clean()})
 it('opens SDK before the asynchronous state setup resolves',async()=>{let resolve:any;vi.mocked(fetch).mockReturnValueOnce(new Promise(r=>{resolve=r}));await click();expect(sdk).toHaveBeenCalledTimes(1);expect(m.setToken).not.toHaveBeenCalled();resolve(response({state:'deferred-state'}));await reply();expect(m.push).toHaveBeenCalledWith('/')})
+
+describe('0.5.8: «Telegram недоступен» only for a real failure',()=>{
+ it('hides the button quietly when the server has no Telegram provider',async()=>{w.unmount();vi.stubGlobal('fetch',vi.fn(async()=>response({providers:{telegram:false}})));w=mount(SocialLogin);await flushPromises();expect(w.find('button').exists()).toBe(false);expect(w.find('[role=alert]').exists()).toBe(false);expect(w.text()).not.toContain('Telegram недоступен')})
+ it('stays silent when the background preparation fails, reports only after a click',async()=>{w.unmount();vi.stubGlobal('fetch',vi.fn(async()=>{throw new TypeError('Failed to fetch')}));w=mount(SocialLogin);await flushPromises();expect(w.find('[role=alert]').exists()).toBe(false);await click();expect(w.get('[role=alert]').text()).toBe('Telegram недоступен');expect(sdk).not.toHaveBeenCalled()})
+ it('reports a broken provider answer only after a click',async()=>{w.unmount();vi.stubGlobal('fetch',vi.fn(async()=>response({detail:'down'},false)));w=mount(SocialLogin);await flushPromises();expect(w.find('[role=alert]').exists()).toBe(false);await click();expect(w.text()).toContain('Telegram недоступен')})
+})

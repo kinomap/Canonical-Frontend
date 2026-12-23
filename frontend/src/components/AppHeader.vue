@@ -186,7 +186,7 @@ watch(route, () => {
         <!-- Auth Navigation -->
         <div class="auth-controls">
           <template v-if="authStore.isAuthenticated.value">
-            <details class="profile-menu"><summary class="profile-btn" aria-label="Меню профиля"><UserAvatar :user="authStore.user.value" :size="44" /></summary><div class="genre-dropdown"><router-link to="/profile">Личный кабинет</router-link><button @click="authStore.logout()">Выйти</button></div></details>
+            <details class="profile-menu"><summary class="profile-btn" aria-label="Меню профиля"><UserAvatar :user="authStore.user.value" :size="44" /></summary><div class="genre-dropdown"><router-link to="/profile">Личный кабинет</router-link><router-link :to="torrentMode ? '/torrents/library' : '/library'">Кинотека</router-link><button @click="authStore.logout()">Выйти</button></div></details>
           </template>
           <template v-else>
             <router-link to="/login" class="login-btn">{{ t("Sign In") }}</router-link>

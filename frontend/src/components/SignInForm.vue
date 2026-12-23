@@ -2,8 +2,13 @@
 import {ref} from 'vue'
 import {useAuthStore} from '@/stores/auth'
 import SocialLogin from '@/components/SocialLogin.vue'
+import TurnstileWidget from '@/components/TurnstileWidget.vue'
+import {ApiError} from '@/api/client'
+import {signupConfig} from '@/lib/signupConfig'
 const emit=defineEmits<{success:[]}>(),auth=useAuthStore()
 const username=ref(auth.user.value?.username||''),password=ref(''),otp=ref(''),challenge=ref(''),busy=ref(false),error=ref('')
+// 0.5.8 (Block 5): after a few wrong passwords the server may ask for the bot check (only when it has Turnstile keys).
+const siteKey=ref<string|null>(null),turnstile=ref('')
 async function submit(){
  if(busy.value)return
  busy.value=true;error.value=''
@@ -12,11 +17,13 @@ async function submit(){
    const r=await fetch('/api/v1/auth/mfa/complete',{method:'POST',headers:{'Content-Type':'application/json','X-TOTP-Code':otp.value},body:JSON.stringify({challenge:challenge.value})})
    const d=await r.json();if(!r.ok)throw new Error(typeof d.detail==='string'?d.detail: 'Проверьте код подтверждения.')
    auth.setToken('cookie-session');await auth.fetchCurrentUser()
-  }else await auth.login(username.value.trim(),password.value,otp.value)
+  }else await auth.login(username.value.trim(),password.value,otp.value,turnstile.value)
   password.value='';otp.value='';emit('success')
  }catch(e:any){
   let d:any;try{d=JSON.parse(e.message)}catch{}
+  const code=e instanceof ApiError?String(e.detail?.code||''):''
   if(d?.code==='MFA_REQUIRED'&&d.challenge){challenge.value=d.challenge;password.value=''}
+  else if(code.startsWith('TURNSTILE')){siteKey.value=(await signupConfig()).turnstile_site_key;turnstile.value='';error.value='Подтвердите, что вы не робот, и повторите вход.'}
   else error.value='Не удалось войти. Проверьте данные аккаунта и соединение.'
  }finally{busy.value=false}
 }
@@ -25,6 +32,7 @@ async function submit(){
  <form class="inline-signin" @submit.prevent="submit">
   <template v-if="!challenge"><label>Логин или email<input v-model="username" name="username" autocomplete="username" required maxlength="254"/></label><label>Пароль<input v-model="password" name="password" type="password" autocomplete="current-password" required maxlength="1024"/></label><label>Код 2FA, если включена<input v-model="otp" autocomplete="one-time-code" maxlength="64"/></label></template>
   <label v-else>Код 2FA или резервный код<input v-model="otp" autocomplete="one-time-code" required maxlength="64"/></label>
+  <TurnstileWidget v-if="siteKey" :site-key="siteKey" action="login" @token="turnstile=$event"/>
   <p v-if="error" role="alert">{{error}}</p><button :disabled="busy">{{busy?'Входим…':'Войти и продолжить'}}</button>
  </form>
  <SocialLogin inline @success="emit('success')" v-if="!challenge" @challenge="challenge=$event;password=''" />

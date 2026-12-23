@@ -3,6 +3,7 @@
  * choice and the KINOSOTA Player hand-off. Server data is authoritative; the
  * page only remembers what the user picked.
  */
+import { isProRequired } from '@/lib/accessErrors'
 import { computed, onBeforeUnmount, reactive, ref, watch, type Ref } from 'vue'
 import { cleanTrackTitle } from '@/lib/audioTrackLabel'
 import { ApiError } from '@/api/client'
@@ -1257,7 +1258,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
       await torrentPlaybackApi.prepareSource(source.source_id)
       message.value = (phone && attemptNote) || 'Раздача поставлена в очередь на проверку'
     } catch (e) {
-      if (e instanceof ApiError && e.status === 403) proRequired.value = true
+      if (isProRequired(e)) proRequired.value = true
       error.value = e instanceof ApiError && (e.status === 429 || e.status === 404 || e.status === 403) ? e.message : 'Не удалось поставить раздачу в очередь. Повторите попытку.'
     } finally {
       busy.value = ''
@@ -1422,7 +1423,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
       }, { signal: ctl.signal, sinceAttempts: since })
     } catch (e) {
       hideCinemaPrestart()
-      if (!ctl.signal.aborted && e instanceof ApiError && e.status === 403) proRequired.value = true
+      if (!ctl.signal.aborted && isProRequired(e)) proRequired.value = true
       if (!ctl.signal.aborted) error.value = e instanceof ApiError && e.status < 500 ? e.message : 'Не удалось открыть KINOSOTA Player. Повторите попытку.'
     } finally {
       if (launchController === ctl) busy.value = ''

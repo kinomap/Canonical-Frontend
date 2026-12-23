@@ -13,8 +13,8 @@ import { isMobileBrowser, type CompatibilityIssue } from '@/lib/browserCodecs'
 import { isSmartTvClient } from '@/lib/tvClient'
 import { telegramPhoneVerdict, type FatalReason } from '@/lib/mobileStageFlow'
 import PlaybackCompatibility from '@/components/PlaybackCompatibility.vue'
-import ReactionsBlock from '@/components/ReactionsBlock.vue'
-import CommentsBlock from '@/components/CommentsBlock.vue'
+import TgDetailsPanel from '@/components/TgDetailsPanel.vue'
+import { openAuthModal } from '@/composables/useAuthModal'
 import { Play } from 'lucide-vue-next'
 
 const route = useRoute()
@@ -54,7 +54,6 @@ const stageIssue = ref<CompatibilityIssue>(null)
 const loading = ref(true)
 const error = ref<string | null>(null)
 const isNotFound = ref(false)
-const descriptionExpanded = ref(false)
 const playError = ref<string | null>(null)
 
 const playingEpisodeTitle = computed(() => {
@@ -125,10 +124,8 @@ async function fetchData() {
 
 async function handlePlay() {
   if (playbackStarting.value) return
-  if (!isAuthenticated.value) {
-    router.push('/login')
-    return
-  }
+  // 0.5.8 (Block 3): KINOSOTA (TG) films and series play for guests too (a short signed guest ticket, media straight
+  // from the Media Node). Only when the server asks for an account (401 SIGN_IN_REQUIRED) the sign-in window opens.
   if (!selectedEpisode.value) return
   stageIssue.value = null
   // Phones (Блок Г п.1 / п.2.4): a known unplayable episode shows the notice in the stage at once.
@@ -185,6 +182,9 @@ async function startEpisodePlayback(episodeId: string): Promise<boolean> {
   } catch (err: any) {
     if (err?.status !== 401) {
       playError.value = err?.message || 'Failed to start playback'
+    } else if (!isAuthenticated.value) {
+      // 0.5.8: a guest the server refused (SIGN_IN_REQUIRED) gets the sign-in window over the page.
+      openAuthModal({ reason: 'Войдите, чтобы смотреть этот сериал', then: () => handlePlay() })
     }
     return false
   }
@@ -381,89 +381,54 @@ onMounted(() => {
 
       <!-- Main Content Area -->
       <div class="main-content">
-        <!-- Title & Reactions -->
-        <div class="header-content">
-          <h1 class="series-title">{{ series.title }}</h1>
-          <ReactionsBlock :target-id="seriesId" target-type="series" />
-        </div>
+        <!-- 0.5.8 (Block 7): everything below the player, 1:1 with tg-movie-ref.jpg; the season / episode choice keeps its place. -->
+        <TgDetailsPanel kind="series" :id="seriesId" :title="series.title" :rating="series.rating" :year="series.year"
+          :size="formattedFileSize" :genres="series.genres" :overview="series.overview">
+          <!-- Compact Season & Episode Navigation -->
+          <div class="navigation-section" v-if="series.seasons && series.seasons.length > 0">
+            <!-- Season Selector -->
+            <div class="selector-block">
+              <div class="selector-label">{{ t("SEASONS") }}</div>
+              <div class="seasons-row" role="tablist" :aria-label="t('Seasons')">
+                <button
+                  v-for="s in series.seasons"
+                  :key="s.id"
+                  class="season-btn"
+                  :class="{ active: selectedSeason?.id === s.id }"
+                  role="tab"
+                  :aria-selected="selectedSeason?.id === s.id"
+                  @click="selectSeason(s)"
+                > {{ t("Season") }} {{ s.season_number }}
+                </button>
+              </div>
+            </div>
 
-        <!-- Description Box -->
-        <div
-          class="description-box"
-          :class="{ expanded: descriptionExpanded }"
-          @click="descriptionExpanded = !descriptionExpanded"
-        >
-          <div class="desc-stats">
-            <span class="stat-badge" v-if="series.rating">{{ series.rating.toFixed(1) }} ⭐</span>
-            <span class="stat-text" v-if="series.year">{{ series.year }}</span>
-            <span class="stat-text" v-if="selectedEpisode?.episode_number">
-              {{ playingEpisodeTitle }}
-            </span>
-            <span class="stat-text" v-if="formattedFileSize">{{ formattedFileSize }}</span>
-          </div>
-
-          <div class="desc-genres" v-if="series.genres?.length">
-            <span v-for="g in series.genres" :key="g.id" class="desc-genre">#{{ g.slug || g.name.toLowerCase() }}</span>
-          </div>
-
-          <div class="desc-text">
-            {{ series.overview || 'No description provided.' }}
-          </div>
-
-          <button class="expand-btn" @click.stop="descriptionExpanded = !descriptionExpanded">
-            {{ descriptionExpanded ? 'Show less' : 'Show more' }}
-          </button>
-        </div>
-
-        <!-- Compact Season & Episode Navigation -->
-        <div class="navigation-section" v-if="series.seasons && series.seasons.length > 0">
-          <!-- Season Selector -->
-          <div class="selector-block">
-            <div class="selector-label">{{ t("SEASONS") }}</div>
-            <div class="seasons-row" role="tablist" :aria-label="t('Seasons')">
-              <button
-                v-for="s in series.seasons"
-                :key="s.id"
-                class="season-btn"
-                :class="{ active: selectedSeason?.id === s.id }"
-                role="tab"
-                :aria-selected="selectedSeason?.id === s.id"
-                @click="selectSeason(s)"
-              > {{ t("Season") }} {{ s.season_number }}
-              </button>
+            <!-- Episode Selector -->
+            <div class="selector-block" v-if="selectedSeason">
+              <div class="selector-label">{{ t("EPISODES") }}</div>
+              <div
+                v-if="!selectedSeason.episodes || selectedSeason.episodes.length === 0"
+                class="no-episodes-text"
+              > {{ t("No episodes in this season.") }} </div>
+              <div v-else class="episodes-row" role="tablist" :aria-label="t('Episodes')">
+                <button
+                  v-for="ep in selectedSeason.episodes"
+                  :key="ep.id"
+                  class="episode-btn"
+                  :class="{
+                    active: selectedEpisode?.id === ep.id,
+                    disabled: !isEpisodePlayable(ep)
+                  }"
+                  :disabled="!isEpisodePlayable(ep)"
+                  role="tab"
+                  :aria-selected="selectedEpisode?.id === ep.id"
+                  @click="selectEpisode(ep)"
+                >
+                  {{ ep.episode_number }} {{ t("серия") }} </button>
+              </div>
             </div>
           </div>
-
-          <!-- Episode Selector -->
-          <div class="selector-block" v-if="selectedSeason">
-            <div class="selector-label">{{ t("EPISODES") }}</div>
-            <div
-              v-if="!selectedSeason.episodes || selectedSeason.episodes.length === 0"
-              class="no-episodes-text"
-            > {{ t("No episodes in this season.") }} </div>
-            <div v-else class="episodes-row" role="tablist" :aria-label="t('Episodes')">
-              <button
-                v-for="ep in selectedSeason.episodes"
-                :key="ep.id"
-                class="episode-btn"
-                :class="{
-                  active: selectedEpisode?.id === ep.id,
-                  disabled: !isEpisodePlayable(ep)
-                }"
-                :disabled="!isEpisodePlayable(ep)"
-                role="tab"
-                :aria-selected="selectedEpisode?.id === ep.id"
-                @click="selectEpisode(ep)"
-              >
-                {{ ep.episode_number }} {{ t("серия") }} </button>
-            </div>
-          </div>
-        </div>
-
-        <!-- Comments Section -->
-        <div class="comments-row">
-          <CommentsBlock :target-id="seriesId" target-type="series" />
-        </div>
+        </TgDetailsPanel>
       </div>
     </div>
   </div>

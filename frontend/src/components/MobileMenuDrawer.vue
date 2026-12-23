@@ -108,6 +108,7 @@ defineExpose({ focusSearch: () => search.value?.focus() })
       <nav class="menu-list menu-account" aria-label="Аккаунт">
         <template v-if="auth.isAuthenticated.value">
           <router-link v-if="torrentMode" to="/torrents/library" class="mobile-nav-link menu-row" :class="{ active: route.path === '/torrents/library' }" @click="close"><Bookmark class="row-icon" :size="22" :stroke-width="1.8" aria-hidden="true" />Кинотека</router-link>
+          <router-link v-else-if="auth.isAuthenticated.value" to="/library" class="mobile-nav-link menu-row" :class="{ active: route.path === '/library' }" data-testid="menu-library" @click="close"><Bookmark class="row-icon" :size="22" :stroke-width="1.8" aria-hidden="true" />Кинотека</router-link>
           <router-link to="/profile" class="mobile-nav-link menu-row" :class="{ active: route.path === '/profile' }" data-testid="menu-profile" @click="close"><User class="row-icon" :size="22" :stroke-width="1.8" aria-hidden="true" />{{ profileLabel }}</router-link>
           <button type="button" class="mobile-logout-btn menu-row logout" data-testid="menu-logout" @click="logout"><LogOut class="row-icon" :size="22" :stroke-width="1.8" aria-hidden="true" />Выйти</button>
         </template>

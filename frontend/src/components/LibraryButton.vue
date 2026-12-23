@@ -1,18 +1,19 @@
 <script setup lang="ts">
 import { computed, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { openAuthModal } from '@/composables/useAuthModal'
 import { Bookmark } from 'lucide-vue-next'
 import type { TorrentItem } from '@/api/torrents'
 import { useLibrary } from '@/stores/library'
 import { useAuthStore } from '@/stores/auth'
 const props=defineProps<{item:TorrentItem}>()
-const auth=useAuthStore(), library=useLibrary(), route=useRoute(), router=useRouter()
+const auth=useAuthStore(), library=useLibrary()
 const state=computed(()=>library.entry(props.item))
 const label=computed(()=>state.value.error|| (state.value.saved?'Удалить из кинотеки':'Добавить в кинотеку'))
 watch(()=>[props.item.kind,props.item.tmdb_id,auth.token.value,auth.user.value?.id],()=>library.ensure(props.item),{immediate:true})
-// Guests and expired sessions (401) go to sign-in and come back here; no error badge for them.
-const toLogin=()=>router.push({path:'/login',query:{redirect:route.fullPath}})
-async function toggle(){if(!auth.isAuthenticated.value||library.guest.value){await toLogin();return}if(await library.toggle(props.item)==='login')await toLogin()}
+// 0.5.8 (Block 2): guests and expired sessions get the sign-in window over this page; right after signing in the
+// title is saved (the interrupted action continues). No error badge for them.
+const toLogin=()=>openAuthModal({reason:'Войдите, чтобы добавить фильм в кинотеку',then:()=>library.save(props.item)})
+async function toggle(){if(!auth.isAuthenticated.value||library.guest.value){toLogin();return}if(await library.toggle(props.item)==='login')toLogin()}
 </script>
 <template><div class="library-control"><button type="button" class="library-button" :class="{'is-saved':state.saved}" :title="label" :aria-label="label" :aria-pressed="state.saved" :aria-busy="state.loading" :disabled="state.loading" @click.stop.prevent="toggle"><Bookmark :size="21" :fill="state.saved?'currentColor':'none'" :stroke-width="1.8" aria-hidden="true" /></button><span class="library-tooltip" role="tooltip">{{label}}</span><span v-if="state.error" class="library-feedback" role="alert">{{state.error}}</span></div></template>
 <style scoped>

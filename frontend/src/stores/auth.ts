@@ -1,6 +1,6 @@
 import { ref, computed } from 'vue'
 import type { User } from '@/types/movie'
-import { apiClient, ApiError } from '@/api/client'
+import { apiClient } from '@/api/client'
 import {setLanguage} from '@/i18n'
 
 const TOKEN_KEY = 'tg_stream_access_token'
@@ -52,22 +52,23 @@ export function useAuthStore() {
       setUser(u)
       return u
     } catch (error) {
-      if (error instanceof ApiError && error.status === 401) window.dispatchEvent(new CustomEvent('auth:expired'))
+      // 0.5.8: a 401 here was already renewed + signalled once by the browser transport.
+      void error
       return null
     } finally {
       loading.value = false
     }
   }
 
-  async function login(usernameOrEmail: string, password: string, otp = '') {
-    const resp = otp ? await apiClient.login(usernameOrEmail, password, otp) : await apiClient.login(usernameOrEmail, password)
+  async function login(usernameOrEmail: string, password: string, otp = '', turnstileToken = '') {
+    const resp = turnstileToken ? await apiClient.login(usernameOrEmail, password, otp, turnstileToken) : otp ? await apiClient.login(usernameOrEmail, password, otp) : await apiClient.login(usernameOrEmail, password)
     setToken(resp.access_token)
     setUser(resp.user)
     return resp
   }
 
-  async function register(username: string, email: string, password: string) {
-    const resp = await apiClient.register(username, email, password)
+  async function register(username: string, email: string, password: string, turnstileToken = '') {
+    const resp = turnstileToken ? await apiClient.register(username, email, password, turnstileToken) : await apiClient.register(username, email, password)
     setToken(resp.access_token)
     setUser(resp.user)
     return resp
@@ -85,6 +86,8 @@ export function useAuthStore() {
     loading,
     isAuthenticated,
     hasEntitlement: (code: string) => !!user.value?.entitlements?.includes(code),
+    /** 0.5.8: a signed-in new e-mail account that has not entered its code yet. */
+    needsEmailCode: computed(() => !!token.value && !!user.value?.email_verification_required && user.value?.email_verified === false),
     setToken,
     fetchCurrentUser,
     login,

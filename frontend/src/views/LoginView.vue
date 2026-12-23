@@ -4,6 +4,7 @@ import SocialLogin from '@/components/SocialLogin.vue'
 import { ref, computed } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
+import { safeRedirect } from '@/lib/safeRedirect'
 
 const router = useRouter()
 const route = useRoute()
@@ -14,14 +15,14 @@ const password = ref('')
 const otp = ref('')
 async function passwordLogin(){
  loading.value=true;error.value=null
- try{await authStore.login(username.value.trim(),password.value);password.value='';await router.push(typeof route.query.redirect==='string' && route.query.redirect.startsWith('/') && !route.query.redirect.startsWith('//') ? route.query.redirect : '/')}
+ try{await authStore.login(username.value.trim(),password.value);password.value='';await router.push(safeRedirect(route.query.redirect))}
  catch(e:any){let detail:any;try{detail=JSON.parse(e.message)}catch{}
   if(detail?.code==='MFA_REQUIRED'&&detail.challenge){challenge.value=detail.challenge;password.value=''}
   else error.value=e.message
  }finally{loading.value=false}
 }
 const challenge = ref('')
-async function finishLogin(){authStore.setToken('cookie-session');await authStore.fetchCurrentUser();await router.push(typeof route.query.redirect==='string' && route.query.redirect.startsWith('/') && !route.query.redirect.startsWith('//') ? route.query.redirect : '/')}
+async function finishLogin(){authStore.setToken('cookie-session');await authStore.fetchCurrentUser();await router.push(safeRedirect(route.query.redirect))}
 async function confirmFactor(){loading.value=true;error.value=null;try{const r=await fetch('/api/v1/auth/mfa/complete',{method:'POST',headers:{'Content-Type':'application/json','X-TOTP-Code':otp.value,'X-Session-Mode':'cookie'},body:JSON.stringify({challenge:challenge.value})});const d=await r.json();if(!r.ok)throw new Error(typeof d.detail==='string'?d.detail:'Неверный код подтверждения');await finishLogin();localStorage.removeItem('telegram_require_confirmation');localStorage.removeItem('tg_just_unlinked');localStorage.removeItem('tg_unlinked_username')}catch(e:any){error.value=e.message}finally{loading.value=false}}
 
 const loading = ref(false)
@@ -34,6 +35,7 @@ const sessionExpired = computed(() => route.query.reason === 'session_expired')
 <template>
   <div class="auth-page">
     <div class="auth-card">
+      <router-link to="/" class="auth-home" data-testid="auth-home" aria-label="На главную">← На главную</router-link>
       <div class="auth-header">
         <h1 class="auth-title">{{ t("Sign In") }}</h1>
         <p class="auth-subtitle">{{ t("Access your KINOSOTA account") }}</p>
@@ -54,6 +56,7 @@ const sessionExpired = computed(() => route.query.reason === 'session_expired')
       <p class="login-divider">или</p>
       <SocialLogin @challenge="challenge=$event;password=''" />
       </template>
+      <p class="auth-footer" v-if="!challenge" data-testid="to-register">Нет аккаунта? <router-link :to="{ path: '/register', query: route.query.redirect ? { redirect: safeRedirect(route.query.redirect) } : {} }" class="auth-link">Зарегистрироваться</router-link></p>
       <form v-else class="auth-form" @submit.prevent="confirmFactor"><h2>Подтверждение 2FA</h2><label class="form-group">Код 2FA или резервный код<input class="form-input" v-model="otp" autocomplete="one-time-code" maxlength="64" autofocus required /></label><button class="submit-btn" :disabled="loading">Подтвердить вход</button><button type="button" class="submit-btn" @click="challenge='';otp=''">Назад</button></form>
 
     </div>
@@ -212,4 +215,7 @@ const sessionExpired = computed(() => route.query.reason === 'session_expired')
 .auth-link:hover {
   text-decoration: underline;
 }
+/* 0.5.8: a way back to the site from a direct /login or /register link */
+.auth-home{display:inline-flex;align-items:center;min-height:44px;margin:-8px 0 8px;padding:0 4px;color:#c9d0d6;font-size:14px;text-decoration:none}.auth-home:hover,.auth-home:focus-visible{color:#ffd84d}
+.auth-card{max-width:100%;box-sizing:border-box}
 </style>

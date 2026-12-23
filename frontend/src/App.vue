@@ -1,19 +1,20 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { RouterView, useRouter, useRoute } from 'vue-router'
+import { RouterView, useRoute } from 'vue-router'
 import AppHeader from '@/components/AppHeader.vue'
 import CinemaFooter from '@/components/CinemaFooter.vue'
 import {toastMessage} from '@/lib/toast'
 import {warmCatalogLink} from '@/router/catalogViews'
 import DesktopAuthorizeModal from '@/components/DesktopAuthorizeModal.vue'
-import SessionExpiredModal from '@/components/SessionExpiredModal.vue'
+import AuthModal from '@/components/AuthModal.vue'
+import { openAuthModal, useAuthModal } from '@/composables/useAuthModal'
 import CinemaPrestartOverlay from '@/components/CinemaPrestartOverlay.vue'
 import { loadIntroConfig } from '@/lib/cinemaIntro'
 import { cancelCinemaPrestart, useCinemaPrestart } from '@/composables/useCinemaPrestart'
 import { useAuthStore } from '@/stores/auth'
 import { mobileStageEnabled } from '@/lib/mobileStageLog'
+import { resetExpirySignal, sessionIsLive } from '@/browserAuth'
 
-const router = useRouter()
 const route = useRoute()
 const authStore = useAuthStore()
 const cinemaPrestart = useCinemaPrestart()
@@ -26,27 +27,36 @@ const tvLayer = computed(() => route.meta.tvLayer === true)
  */
 const phoneSkip = mobileStageEnabled()
 
-// Modal state — shown when auth:expired fires
-const sessionExpiredVisible = ref(false)
-// Captures the page the user was on when the session expired
-const sessionReturnUrl = ref('/')
+// 0.5.8 (Block 2): the one sign-in window (AuthModal) also serves an expired session.
+const authModal = useAuthModal().state
 
-function handleAuthExpired() {
-  // Only act if there is actually an active session to expire
-  if (authStore.token.value) {
-    // Snapshot current path before clearing auth state
-    sessionReturnUrl.value = route.fullPath
-    // Do NOT redirect yet — show the friendly modal first
-    sessionExpiredVisible.value = true
+// 0.5.8 (sign-in loop on phones): the window opens only when the ACCOUNT itself is signed out (/auth/me after a
+// renewal), once per expiry; an endpoint-specific 401 or a network blip never opens it. After signing in the page
+// stays and is re-rendered in place: no blind full reload (router.go(0)) that re-entered the same failure.
+const viewKey = ref(0)
+let verifyingExpiry = false
+async function handleAuthExpired() {
+  if (!authStore.token.value || authModal.value.open || verifyingExpiry) return
+  verifyingExpiry = true
+  try {
+    const live = await sessionIsLive()
+    if (live !== false) { resetExpirySignal(); return }
+    // Signed out for real: the site now treats the viewer as a guest (no more 401 storms), the window offers sign-in.
+    authStore.setToken(null)
+    openAuthModal({ expired: true, then: handleSessionConfirm, onDismiss: handleSessionDismiss })
+  } finally {
+    verifyingExpiry = false
   }
 }
 
 function handleSessionConfirm() {
-  sessionExpiredVisible.value = false
-  // The form has established a new cookie session; keep the current page.
-  window.dispatchEvent(new CustomEvent('auth:restored'))
-  router.go(0)
+  // The window has established (and /auth/me confirmed) a new cookie session: keep the current page, re-render it.
+  viewKey.value++
+}
 
+function handleSessionDismiss() {
+  // × on an expired session: stay on the page as a guest.
+  resetExpirySignal()
 }
 
 // Register before RouterView children mount and start their first account request.
@@ -66,18 +76,14 @@ onUnmounted(() => {
     <AppHeader v-if="!tvLayer" />
     <p v-if="toastMessage" class="global-toast" role="status" aria-live="polite">{{toastMessage}}</p>
     <main id="main-content" tabindex="-1" class="app-main">
-      <RouterView />
+      <RouterView :key="viewKey" />
     </main>
     <CinemaFooter v-if="!tvLayer && !['/profile','/login','/register'].includes(route.path) && !route.path.startsWith('/torrents')" />
 
     <DesktopAuthorizeModal />
     <CinemaPrestartOverlay :show="cinemaPrestart.visible" @cancel="cancelCinemaPrestart" />
-    <!-- Global session-expired modal — rendered above everything -->
-    <SessionExpiredModal
-      :visible="sessionExpiredVisible"
-      :return-url="sessionReturnUrl"
-      @confirm="handleSessionConfirm"
-    />
+    <!-- 0.5.8: the single sign-in / sign-up window (guest actions and an expired session) -->
+    <AuthModal />
   </div>
 </template>
 

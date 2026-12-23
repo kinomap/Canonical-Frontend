@@ -65,3 +65,33 @@ describe('Comment avatars and anti-spam',()=>{
   }finally{vi.useRealTimers()}
  })
 })
+
+describe('0.5.8 comments block (tg-movie-ref.jpg + anti-spam answers)',()=>{
+ it('a guest sees the comment row as an invitation that opens the sign-in window, never an input',async()=>{
+  const {useAuthModal,closeAuthModal}=await import('@/composables/useAuthModal')
+  w=mount(CommentsBlock,{props:{targetId:'v',targetType:'movie'}});await flushPromises()
+  expect(w.find('.comment-input').exists()).toBe(false);await w.get('[data-testid="comment-guest"]').trigger('click')
+  expect(useAuthModal().state.value.open).toBe(true);closeAuthModal()
+ })
+ it('header with the count pill, the sort switch and the empty state',async()=>{
+  w=mount(CommentsBlock,{props:{targetId:'v',targetType:'series'}});await flushPromises()
+  expect(w.get('[data-testid="comments-count"]').text()).toBe('0');expect(w.get('[data-testid="no-comments"]').text()).toContain('Комментариев пока нет. Будьте первым, кто поделится мнением!')
+  expect(w.get('[data-testid="comments-sort"]').findAll('option').map((o:any)=>o.text())).toEqual(['Сначала новые','Сначала старые'])
+ })
+ it('sorts newest first by default and oldest first on request',async()=>{
+  const c=(id:string,at:string)=>({id,movie_id:'v',user:{id:'u',username:'u'},text:id,created_at:at,updated_at:at})
+  vi.mocked(apiClient.getComments).mockResolvedValue([c('old','2026-01-01T00:00:00Z'),c('new','2026-02-01T00:00:00Z')] as any)
+  w=mount(CommentsBlock,{props:{targetId:'v',targetType:'movie'}});await flushPromises()
+  expect(w.findAll('.comment-text').map((x:any)=>x.text())).toEqual(['new','old'])
+  await w.get('[data-testid="comments-sort"]').setValue('old');expect(w.findAll('.comment-text').map((x:any)=>x.text())).toEqual(['old','new'])
+ })
+ it('shows the server anti-spam reason in Russian and never sends control characters',async()=>{
+  const {ApiError}=await vi.importActual<typeof import('@/api/client')>('@/api/client')
+  auth.setToken('cookie-session');auth.user.value={...person};w=mount(CommentsBlock,{props:{targetId:'v',targetType:'movie'}});await flushPromises()
+  vi.mocked(apiClient.postComment).mockRejectedValue(new ApiError(422,'x',{code:'COMMENT_LINKS_FORBIDDEN'}))
+  await w.get('.comment-input').setValue('смотри example.com');await w.get('.post-btn').trigger('click');await flushPromises()
+  expect(w.get('[role=alert]').text()).toContain('Ссылки в комментариях не допускаются')
+  vi.mocked(apiClient.postComment).mockClear();await w.get('.comment-input').setValue('bad\u0007text');await w.get('.post-btn').trigger('click');await flushPromises()
+  expect(apiClient.postComment).not.toHaveBeenCalled()
+ })
+})
