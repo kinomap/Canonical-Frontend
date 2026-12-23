@@ -332,7 +332,7 @@ onMounted(() => {
       <div class="player-wrapper">
         <!-- Phones: ONE edge-to-edge 16:9 stage — the player, its prestart (backdrop + ▶) and the honest notice. -->
         <div v-if="mobileStage" ref="stageEl" class="mobile-stage tg-stage" :class="{ 'has-notice': !!stageIssue }" data-testid="mobile-stage">
-          <VideoPlayer ref="videoPlayer" :traffic-id="trafficId" :target-id="isAuthenticated?selectedEpisode?.id:undefined" target-type="episode"
+          <VideoPlayer ref="videoPlayer" :traffic-id="trafficId" :target-id="selectedEpisode?.id" target-type="episode"
             :requested="shouldPlay"
             :src="shouldPlay ? (streamUrl || '') : ''"
             :poster="series.backdrop_url || series.poster_url || undefined"
@@ -363,7 +363,7 @@ onMounted(() => {
 
         <!-- Phones: the ad's PRO offer (AdPlaybackContainer teleports it here, under the stage, never over the ad). -->
         <div v-if="mobileStage" class="ad-pro-slot" data-ad-pro-slot></div>
-        <VideoPlayer v-if="!mobileStage" ref="videoPlayer" :traffic-id="trafficId" :target-id="isAuthenticated?selectedEpisode?.id:undefined" target-type="episode"
+        <VideoPlayer v-if="!mobileStage" ref="videoPlayer" :traffic-id="trafficId" :target-id="selectedEpisode?.id" target-type="episode"
           v-show="shouldPlay || introStarting" :requested="shouldPlay"
           :src="shouldPlay ? (streamUrl || '') : ''"
           :poster="series.backdrop_url || series.poster_url || undefined"

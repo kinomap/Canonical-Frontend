@@ -235,7 +235,8 @@ async function handlePlay() {
   if (!streamUrl.value) {
     try {
       if(!resumeLoaded){
-        const saved=await readResume()
+        // 0.5.8: a guest has no watch history: no /account/history read (it answered 401 and opened the sign-in window).
+        const saved=isAuthenticated.value?await readResume():null
         resumeLoaded=true
         if(saved?.item?.available&&!saved.item.completed){selectedSourceId.value=saved.item.source_id||undefined;resumePosition.value=saved.item.position}
         await nextTick()
@@ -247,7 +248,8 @@ async function handlePlay() {
         : await apiClient.startPlayback(movieId.value)
       if(disposed){void apiClient.stopPlayback(res.session_id,{keepalive:true}).catch(()=>{});return}
       trafficId.value = res.traffic_id || ''
-      historySessionId.value=res.session_id
+      // A guest session never writes watch history (VideoPlayer skips progress without a history session id).
+      historySessionId.value=isAuthenticated.value?res.session_id:''
       // Use media_url directly (points to Media Worker)
       if (!res.media_url) {
         throw new Error('No media_url returned from backend')
@@ -385,7 +387,7 @@ async function refreshStream(): Promise<string> {
   }
   if (!res.media_url) throw new Error('No media_url returned from backend')
   trafficId.value = res.traffic_id || trafficId.value
-  historySessionId.value = res.session_id
+  historySessionId.value = isAuthenticated.value ? res.session_id : ''
   beginSessionLease(res.session_id, res.heartbeat_interval_seconds)
   return res.media_url
 }
@@ -494,7 +496,7 @@ onMounted(() => {
       <!-- Player Area -->
       <!-- Phones: ONE edge-to-edge 16:9 stage — the player, its prestart (backdrop + ▶) and the honest notice. -->
       <div v-if="mobileStage" ref="stageEl" class="mobile-stage tg-stage" :class="{ 'has-notice': compatibilityWarning }" data-testid="mobile-stage">
-        <VideoPlayer ref="videoPlayer" :key="playerKey" :history-session-id="historySessionId" :initial-position="resumePosition" :traffic-id="trafficId" :target-id="isAuthenticated?movie?.id:undefined" target-type="movie" :requested="shouldPlay" :src="streamUrl||''" :poster="movie.backdrop || movie.poster || undefined" :title="movie.title" :refresh-stream="refreshStream" @ended="handlePlaybackEnded" @media-error="handleMediaError" @codec-issue="onCodecIssue">
+        <VideoPlayer ref="videoPlayer" :key="playerKey" :history-session-id="historySessionId" :initial-position="resumePosition" :traffic-id="trafficId" :target-id="movie?.id" target-type="movie" :requested="shouldPlay" :src="streamUrl||''" :poster="movie.backdrop || movie.poster || undefined" :title="movie.title" :refresh-stream="refreshStream" @ended="handlePlaybackEnded" @media-error="handleMediaError" @codec-issue="onCodecIssue">
           <template #overlay>
             <PlaybackCompatibility v-if="codecIssue" overlay can-browse :issue="codecIssue" :busy="handoff.busy" :status="handoff.status" :error="handoff.error" :pro="handoff.pro" @desktop="openInPlayer" @browser="continueInBrowser" @close="dismissCompatibility" />
           </template>
@@ -518,7 +520,7 @@ onMounted(() => {
       <PlaybackSubscription v-if="subscriptionRequired" :poster="movie.backdrop || movie.poster || undefined" />
       <!-- Phones: the ad's PRO offer (AdPlaybackContainer teleports it here, under the stage, never over the ad). -->
       <div v-if="mobileStage" class="ad-pro-slot" data-ad-pro-slot></div>
-      <VideoPlayer v-if="!mobileStage" ref="videoPlayer" :key="playerKey" :history-session-id="historySessionId" :initial-position="resumePosition" :traffic-id="trafficId" :target-id="isAuthenticated?movie?.id:undefined" target-type="movie" v-show="shouldPlay || introStarting" :requested="shouldPlay" :src="streamUrl||''" :poster="movie.backdrop || movie.poster || undefined" :title="movie.title" :refresh-stream="refreshStream" @ended="handlePlaybackEnded" @media-error="handleMediaError" @codec-issue="onCodecIssue">
+      <VideoPlayer v-if="!mobileStage" ref="videoPlayer" :key="playerKey" :history-session-id="historySessionId" :initial-position="resumePosition" :traffic-id="trafficId" :target-id="movie?.id" target-type="movie" v-show="shouldPlay || introStarting" :requested="shouldPlay" :src="streamUrl||''" :poster="movie.backdrop || movie.poster || undefined" :title="movie.title" :refresh-stream="refreshStream" @ended="handlePlaybackEnded" @media-error="handleMediaError" @codec-issue="onCodecIssue">
         <template #overlay>
           <PlaybackCompatibility v-if="codecIssue" overlay can-browse :issue="codecIssue" :busy="handoff.busy" :status="handoff.status" :error="handoff.error" :pro="handoff.pro" @desktop="openInPlayer" @browser="continueInBrowser" @close="dismissCompatibility" />
         </template>
