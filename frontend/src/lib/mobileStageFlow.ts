@@ -411,3 +411,130 @@ export function createSeekIndicator(onChange: (shown: boolean) => void, delayMs 
     dispose() { clearTimeout(timer); timer = undefined; shown = false },
   }
 }
+
+// ── 0.5.9 (TZ torrent liveness / failover): real frame motion, frozen picture, one failover funnel ──────────
+// Phones show the film's own controls only once its frames really move; a frozen picture (frames stand still
+// while currentTime runs) and a film that never starts after the ad go to ONE funnel: at most FAILOVER_ATTEMPTS
+// other releases (the backend leaves `failover_from` out and only re-checks it), then an honest «unavailable».
+
+/** After the ad: the film must move within this, else the next release (the 120 s launch limit is gone by then). */
+export const AFTER_AD_FILM_LIMIT_MS = 15_000
+/** Frames that stand still this long while currentTime runs: a frozen picture. */
+export const FROZEN_PICTURE_MS = 3_000
+/** Other releases tried after a failed start / frozen picture before the honest «unavailable». */
+export const FAILOVER_ATTEMPTS = 2
+const FRAME_TICK_MS = 250
+
+/** How frames are counted: rVFC (iOS 15.4+), else WebKit's decoded counter (iOS 15.0–15.3 / iPhone 8 Plus), else time. */
+export type FrameSource = 'rvfc' | 'decoded' | 'time'
+
+type FrameVideo = HTMLVideoElement & {
+  requestVideoFrameCallback?: (cb: () => void) => number
+  cancelVideoFrameCallback?: (handle: number) => void
+  webkitDecodedFrameCount?: number
+  webkitDisplayingFullscreen?: boolean
+}
+
+export function frameSourceOf(v: HTMLVideoElement): FrameSource {
+  const fv = v as FrameVideo
+  if (typeof fv.requestVideoFrameCallback === 'function') return 'rvfc'
+  if (typeof fv.webkitDecodedFrameCount === 'number') return 'decoded'
+  return 'time'
+}
+
+export interface FrameSample {
+  frames: number | null          // presented / decoded frames so far; null = not countable (time source)
+  time: number                   // currentTime
+  paused: boolean
+  readyState: number
+  width: number                  // videoWidth
+  hidden?: boolean               // page hidden / native fullscreen / PiP: frame counters may stop, never «frozen»
+}
+
+/**
+ * Pure state machine over periodic samples: `moving` once frames really move (rVFC / decoded counter grew
+ * by >= 2 with the film playing and currentTime advancing; the time source: videoWidth > 0 && readyState >= 2
+ * && !paused && currentTime advancing), then `frozen` when the counter stands still >= frozenMs while
+ * currentTime runs on. Seeks (time jumps), stalls (time stands), pauses and hidden pages reset the window.
+ */
+export function createFrameMotion(opts: { frozenMs?: number } = {}) {
+  const frozenMs = opts.frozenMs ?? FROZEN_PICTURE_MS
+  let moving = false
+  let base: FrameSample | null = null
+  let still: { frames: number; at: number; time: number } | null = null
+  let prevTime: number | null = null
+  return {
+    get moving() { return moving },
+    reset() { moving = false; base = null; still = null; prevTime = null },
+    sample(s: FrameSample, now: number): 'idle' | 'moving' | 'frozen' {
+      const step = prevTime === null ? 0 : s.time - prevTime
+      prevTime = s.time
+      const playing = !s.paused && s.readyState >= 2
+      if (!moving) {
+        if (!playing || s.width <= 0) { base = null; return 'idle' }
+        if (!base) { base = s; return 'idle' }
+        const advanced = s.time - base.time > 0.04
+        const framed = s.frames === null || base.frames === null || s.frames - base.frames >= 2
+        if (advanced && framed) { moving = true; still = null; return 'moving' }
+        return 'idle'
+      }
+      if (s.frames === null || !playing || s.hidden || step <= 0 || step > 1.5) { still = null; return 'moving' }
+      if (!still || s.frames !== still.frames) { still = { frames: s.frames, at: now, time: s.time }; return 'moving' }
+      if (now - still.at >= frozenMs && s.time - still.time >= (frozenMs / 1000) * 0.6) { still = null; return 'frozen' }
+      return 'moving'
+    },
+  }
+}
+
+/** Binds createFrameMotion to a <video>: `onMoving` once, `onFrozen` per frozen window. Returns the stop. */
+export function watchFrameMotion(
+  v: HTMLVideoElement,
+  handlers: { onMoving?: (source: FrameSource) => void; onFrozen?: (source: FrameSource) => void },
+  opts: { frozenMs?: number; tickMs?: number } = {},
+): () => void {
+  const fv = v as FrameVideo
+  const source = frameSourceOf(v)
+  const motion = createFrameMotion({ frozenMs: opts.frozenMs })
+  let presented = 0
+  let handle: number | undefined
+  let stopped = false
+  let wasMoving = false
+  if (source === 'rvfc' && fv.requestVideoFrameCallback) {
+    const tick = () => { if (stopped) return; presented += 1; handle = fv.requestVideoFrameCallback!(tick) }
+    handle = fv.requestVideoFrameCallback(tick)
+  }
+  const frames = () => (source === 'rvfc' ? presented : source === 'decoded' ? (fv.webkitDecodedFrameCount ?? 0) : null)
+  const hidden = () => (typeof document !== 'undefined' && (document.visibilityState === 'hidden'
+    || !!(document as Document & { pictureInPictureElement?: Element | null }).pictureInPictureElement))
+    || !!fv.webkitDisplayingFullscreen
+  const timer = setInterval(() => {
+    if (stopped) return
+    const verdict = motion.sample({ frames: frames(), time: v.currentTime || 0, paused: v.paused, readyState: v.readyState,
+      width: v.videoWidth || 0, hidden: hidden() }, Date.now())
+    if (verdict === 'moving' && !wasMoving) { wasMoving = true; stageLog('film:frames', { moving: true, source }); handlers.onMoving?.(source) }
+    if (verdict === 'frozen') { stageLog('film:frames', { frozen: true, source }); handlers.onFrozen?.(source) }
+  }, opts.tickMs ?? FRAME_TICK_MS)
+  return () => {
+    stopped = true
+    clearInterval(timer)
+    if (handle !== undefined) { try { fv.cancelVideoFrameCallback?.(handle) } catch { /* gone */ } }
+  }
+}
+
+/** The single failover funnel of one viewing: the releases tried so far, at most `max` switches. */
+export function createFailoverFunnel(max = FAILOVER_ATTEMPTS) {
+  let tried: string[] = []
+  let used = 0
+  return {
+    get used() { return used },
+    get tried() { return [...tried] },
+    /** The failed release -> the `failover_from` list for the next ticket, or null: no attempts left. */
+    next(failed: string | null | undefined): string[] | null {
+      if (used >= max) return null
+      used += 1
+      if (failed && !tried.includes(failed)) tried = [...tried, failed].slice(-max)
+      return [...tried]
+    },
+    reset() { tried = []; used = 0 },
+  }
+}

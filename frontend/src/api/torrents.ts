@@ -95,7 +95,11 @@ export type PlaybackTicket = {
   /** 0.5.7.12 phones: why HLS is unavailable (capacity | transcode_busy | stale_heartbeat | disabled). */
   hls_reason?: 'capacity' | 'transcode_busy' | 'stale_heartbeat' | 'disabled' | string | null
 }
-export type MobilePlaybackTicketOptions = { mobile_hls?: boolean; needs_transcode?: boolean; start_seconds?: number }
+/**
+ * Phones only (TorrentPlayer's mobile branch). 0.5.9 `failover_from`: at most 2 releases of this title that did not
+ * move on this phone; the backend leaves them out of this ticket and only asks for their background re-check.
+ */
+export type MobilePlaybackTicketOptions = { mobile_hls?: boolean; needs_transcode?: boolean; start_seconds?: number; failover_from?: string[] }
 export type DesktopLaunch = { launch_id: string; deep_link: string; expires_at: string }
 /** GET /torrents/desktop-launch/{id}: 0.5.0 adds contacted / attempts / error / terminal. */
 export type LaunchState = { opened: boolean; expired: boolean; contacted?: boolean; attempts?: number; error?: string | null; terminal?: boolean }

@@ -93,21 +93,32 @@ export function installMobileCompat(): string[] {
  * videoHeight still 0: judging the picture there blocked films that play perfectly. This watcher asks
  * only after `seconds` of real progress of `currentTime` (playing, not seeking, a decoded current
  * frame); a resume position or a seek back restarts the count, exactly like soundWatcher.
+ * 0.5.9: iOS 15.0–15.3 (iPhone 8 Plus) has no requestVideoFrameCallback; there WebKit's decoded-frame counter that
+ * grew over the window proves a picture even while videoWidth / videoHeight still read 0.
  */
 export function pictureWatcher(seconds = 2.5) {
   let base: number | null = null
+  let baseFrames: number | null = null
   let done = false
   return {
-    reset() { base = null; done = false },
+    reset() { base = null; baseFrames = null; done = false },
     /** Stop asking for this source (the viewer chose to continue as is). */
     finish() { done = true },
     /** True exactly once when the playing film has no picture. */
     check(video: HTMLVideoElement): boolean {
       if (done || video.paused || video.ended || video.seeking || video.readyState < 2) return false
-      if (base === null || video.currentTime < base) { base = video.currentTime; return false }
+      if (base === null || video.currentTime < base) { base = video.currentTime; baseFrames = decodedFrames(video); return false }
       if (video.currentTime - base < seconds) return false
       done = true
+      const frames = decodedFrames(video)
+      if (frames !== null && baseFrames !== null && frames - baseFrames >= 2) return false
       return video.videoWidth === 0 && video.videoHeight === 0
     },
   }
+}
+
+/** WebKit's decoded-frame counter (the iOS 15.0–15.3 fallback of requestVideoFrameCallback); null where the engine has none. */
+export function decodedFrames(video: HTMLVideoElement): number | null {
+  const count = (video as HTMLVideoElement & { webkitDecodedFrameCount?: unknown }).webkitDecodedFrameCount
+  return typeof count === 'number' && Number.isFinite(count) ? count : null
 }

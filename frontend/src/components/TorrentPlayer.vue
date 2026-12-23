@@ -41,6 +41,7 @@ import AdPlaybackContainer from './AdPlaybackContainer.vue'
 import TorrentPlaybackSubscription from './TorrentPlaybackSubscription.vue'
 import { isProRequired } from '@/lib/accessErrors'
 import PlaybackCompatibility from './PlaybackCompatibility.vue'
+import PlaybackUnavailable from './PlaybackUnavailable.vue'
 import { torrentPlaybackApi, type MobilePlaybackTicketOptions, type PlaybackTicket, type StreamChoice, type TorrentPlaybackStatus } from '@/api/torrents'
 import { codecList, containerRisk, isMobileBrowser, missingPicture, soundWatcher, unsupportedCodecs, type CodecRisk, type CompatibilityIssue } from '@/lib/browserCodecs'
 import { detectMobilePlatform, type MobilePlaybackSelection } from '@/lib/mobilePlaybackPath'
@@ -51,7 +52,7 @@ import { VEIL_SAFETY_MS, createStageVeil, type StageVeil } from '@/lib/stageVeil
 import { StreamRecovery, isFinalRecoveryError, recoverableMediaError, resumeTarget, type RecoveryAttempt, type RecoveryResult } from '@/lib/streamRecovery'
 import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, fadeInFilm, firstFrameWatcher, holdWarm, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, prefersReducedMotion, type IntroGate } from '@/lib/cinemaIntro'
 // TZ «unified mobile player» (phones only): the shared stage orchestrator, the gain manager and the stage log.
-import { createPhoneIntroGate, createSeekIndicator, createStageFlow, hlsFailureFatal, hlsStartFails, hlsStartIssue, phoneReleaseVerdict, probeHlsStart, stageLog, withVideoCodecs, type PhoneIntroGate, type ReleaseMedia } from '@/lib/mobileStageFlow'
+import { AFTER_AD_FILM_LIMIT_MS, createFailoverFunnel, createPhoneIntroGate, createSeekIndicator, createStageFlow, hlsFailureFatal, hlsStartFails, hlsStartIssue, phoneReleaseVerdict, probeHlsStart, stageLog, watchFrameMotion, withVideoCodecs, type PhoneIntroGate, type ReleaseMedia } from '@/lib/mobileStageFlow'
 import { INTRO_FADE_OUT_MS, unlockStageAudio, isFadingIn, releaseStageAudio, retainStageAudio } from '@/lib/mobileAudioFade'
 // iOS phones (0.5.7.11): the intro's audio-only file is fetched + decoded when the page opens, ready at the ▶ tap.
 import { warmIntroAudio } from '@/lib/introBufferAudio'
@@ -301,7 +302,7 @@ const prestart = computed(() => !streamUrl.value && !launching.value && !startin
  */
 type MobileStage = 'prestart' | 'intro' | 'preroll' | 'film' | 'break' | 'notice'
 const stage = computed<MobileStage>(() => {
-  if (issue.value || pickedFatal.value) return 'notice'
+  if (issue.value || pickedFatal.value || unavailable.value) return 'notice'
   if (adsRef.value?.active) return launching.value ? 'preroll' : 'break'
   if (starting.value || stageHold.value || (launching.value && !introGone.value) || overlayHold.value) return 'intro'
   if (launching.value) return 'preroll'
@@ -446,6 +447,17 @@ const soundLocked = ref(false)
  */
 const starting = ref(false)
 /**
+ * 0.5.9 phones (TZ torrent liveness / failover): the film's frames really move (rVFC → webkitDecodedFrameCount →
+ * videoWidth / readyState / currentTime, mobileStageFlow.watchFrameMotion). Only then does the film get its own
+ * controls; until then a black cover (spinner, or ▶ when autoplay was refused) hides the <video>, so the raw
+ * crossed-out Play of a failed start is never on screen.
+ */
+const framesMoving = ref(false)
+/** 0.5.9 phones: autoplay was refused after the hand-over — the cover offers our own ▶ instead of the native one. */
+const tapToPlay = ref(false)
+/** 0.5.9 phones: the failover funnel ran dry (or no live alternative): the honest «unavailable» text, '' = none. */
+const unavailable = ref('')
+/**
  * Called from the Play tap on phones, before startPlayback awaits anything: right after Vue mounts the
  * player box (same task, the tap's microtask checkpoint) `load()` under the user gesture lifts the
  * «gesture required» restriction of the film and the ad elements (WebKit, Android WebView), so the
@@ -466,16 +478,18 @@ function validStartSeconds(seconds?: number | null): number | undefined {
   if (!Number.isFinite(seconds) || !seconds || seconds <= 0) return undefined
   return Math.min(86400, Math.max(1, Math.floor(seconds)))
 }
-function ticketMobileOptions(seconds?: number | null): MobilePlaybackTicketOptions | undefined {
-  if (!mobileHlsAllowed.value) return undefined
+function ticketMobileOptions(seconds?: number | null, failoverFrom?: string[] | null): MobilePlaybackTicketOptions | undefined {
+  // 0.5.9: `failover_from` exists only in this mobile branch (phones; never desktop, TV or the Telegram player).
+  const failover = phoneUi && failoverFrom?.length ? { failover_from: failoverFrom.slice(0, 2) } : {}
+  if (!mobileHlsAllowed.value) return failover.failover_from ? failover : undefined
   const start = validStartSeconds(seconds)
   if (!hlsFallbackUsed.value && props.mobilePlaybackPath?.mode === 'hls') {
-    return { mobile_hls: true, needs_transcode: props.mobilePlaybackPath.needsTranscode, ...(start ? { start_seconds: start } : {}) }
+    return { mobile_hls: true, needs_transcode: props.mobilePlaybackPath.needsTranscode, ...(start ? { start_seconds: start } : {}), ...failover }
   }
-  return start ? { start_seconds: start } : undefined
+  return start || failover.failover_from ? { ...(start ? { start_seconds: start } : {}), ...failover } : undefined
 }
-function requestPlaybackTicket(choice: StreamChoice, seconds?: number | null): Promise<PlaybackTicket> {
-  const mobileOptions = ticketMobileOptions(seconds)
+function requestPlaybackTicket(choice: StreamChoice, seconds?: number | null, failoverFrom?: string[] | null): Promise<PlaybackTicket> {
+  const mobileOptions = ticketMobileOptions(seconds, failoverFrom)
   return mobileOptions
     ? torrentPlaybackApi.playbackTicket(props.kind, props.tmdbId!, choice, undefined, mobileOptions)
     : torrentPlaybackApi.playbackTicket(props.kind, props.tmdbId!, choice)
@@ -553,6 +567,8 @@ async function hlsStartFailed(id: number, status: number | null): Promise<void> 
   }
   // Phones: the node says the source is gone — one honest notice, never a progressive retry.
   if (mobile && (code === 404 || code === 410)) {
+    // 0.5.9 phones: after the hand-over the failover funnel tries another release first.
+    if (phoneUi && !launching.value && playingSourceId) { void failover(`hls-${code}`); return }
     stopPlayback()
     issue.value = { kind: 'unavailable', stopped: true }
     return
@@ -699,6 +715,10 @@ async function startPlayback(force = false) {
     return
   }
   const id = ++launchId
+  // 0.5.9 phones: a start of the viewer (tap, «Повторить», another pick) opens a fresh failover funnel.
+  funnel.reset()
+  stopFrames()
+  unavailable.value = ''
   destroyHls()
   usingHls.value = false
   hlsFallbackUsed.value = false
@@ -789,6 +809,7 @@ async function startPlayback(force = false) {
     resetRecovery()
     playingSourceId = ticket.source_id ?? null
     await setTicketSource(ticket, id)
+    if (id === launchId && phoneUi && video.value) watchFrames(video.value)
   } catch (e) {
     if (id !== launchId) return
     launching.value = false
@@ -844,6 +865,7 @@ function stopPlayback() {
   clearTimeout(filmLimit)
   filmWarm = false
   refusedReady = false
+  stopFrames()
   waitingFilm.value = false
   introGone.value = false
   adsRequested.value = false
@@ -868,6 +890,7 @@ function reset() {
   releaseHold()
   stopPlayback()
   issue.value = null
+  unavailable.value = ''
   riskAccepted.value = false
 }
 
@@ -988,6 +1011,8 @@ async function softHlsRecovery(v: HTMLVideoElement, attempt: RecoveryAttempt, ta
 }
 function giveUpRecovery(attempt: RecoveryAttempt) {
   logRecovery('stream recovery gave up', { attempts: attempt.attempt, reason: attempt.reason, position: Math.round(attempt.position) })
+  // 0.5.9 phones: this release is spent — the failover funnel tries another one (then the honest «unavailable»).
+  if (phoneUi && playingSourceId && !failingOver) { void failover('recovery', attempt.position); return }
   // Explicit, never silent: the viewer sees why the film stopped and can start it again.
   stopPlayback()
   if (phoneUi) { showStartIssue('timeout', 'Воспроизведение прервалось — проверьте соединение и повторите попытку.'); return }
@@ -1003,6 +1028,118 @@ function resetRecovery() {
   filmPlayed = false
   resumeAt = null
   knownDuration = 0
+}
+
+/**
+ * 0.5.9 phones (TZ torrent liveness / failover): ONE funnel for a film that never moved after the hand-over
+ * (AFTER_AD_FILM_LIMIT_MS), a frozen picture (frames stand while currentTime runs, FROZEN_PICTURE_MS), a stream
+ * that broke after the hand-over and a spent recovery budget. At most FAILOVER_ATTEMPTS other releases: the ticket
+ * carries `failover_from` (the backend leaves those releases out and only asks for their background re-check —
+ * a phone never strikes a release by itself); then the honest «unavailable». Intro and pre-roll never run again.
+ */
+const funnel = createFailoverFunnel()
+let failingOver = false
+let stopFrameWatch: (() => void) | null = null
+let filmStartLimit: ReturnType<typeof setTimeout> | undefined
+function watchFrames(v: HTMLVideoElement) {
+  if (!phoneUi) return
+  stopFrameWatch?.()
+  const id = launchId
+  stopFrameWatch = watchFrameMotion(v, {
+    onMoving: () => {
+      if (id !== launchId || video.value !== v) return
+      framesMoving.value = true
+      tapToPlay.value = false
+      clearTimeout(filmStartLimit); filmStartLimit = undefined
+    },
+    onFrozen: () => {
+      if (id !== launchId || video.value !== v || launching.value || failingOver || v.seeking || recovery.busy || adsRef.value?.busy || issue.value) return
+      void failover('frozen', Number.isFinite(v.currentTime) ? v.currentTime : 0)
+    },
+  })
+}
+function stopFrames() {
+  stopFrameWatch?.(); stopFrameWatch = null
+  clearTimeout(filmStartLimit); filmStartLimit = undefined
+  framesMoving.value = false
+  tapToPlay.value = false
+}
+/** The film is handed over (launching off): its frames must move within AFTER_AD_FILM_LIMIT_MS, else the funnel. */
+function armFilmStartLimit(v: HTMLVideoElement) {
+  if (!phoneUi || framesMoving.value) return
+  clearTimeout(filmStartLimit)
+  const id = launchId
+  filmStartLimit = setTimeout(() => {
+    filmStartLimit = undefined
+    if (id !== launchId || video.value !== v || framesMoving.value || tapToPlay.value || issue.value || unavailable.value || adsRef.value?.busy) return
+    void failover('no-frames')
+  }, AFTER_AD_FILM_LIMIT_MS)
+}
+/** ▶ on the cover (autoplay refused): the tap is a user gesture, the film starts with sound and gets the limit. */
+function playTapped() {
+  const v = video.value
+  if (!v) return
+  tapToPlay.value = false
+  unmuteFilm(v)
+  playFilm(v)
+  armFilmStartLimit(v)
+}
+function showUnavailable(message = '') {
+  stageLog('film:unavailable', { surface: 'torrent', tried: funnel.used })
+  stopPlayback()
+  unavailable.value = message || 'Мы попробовали другие раздачи — ни одна сейчас не запускается. Повторите попытку чуть позже или выберите другое качество.'
+}
+/** «Повторить» on «unavailable»: the tap is a user gesture, the whole chain runs again with a fresh funnel. */
+function retryUnavailable() {
+  unavailable.value = ''
+  void startPlayback()
+}
+async function failover(reason: string, at = 0): Promise<void> {
+  if (!phoneUi || failingOver || unavailable.value) return
+  const id = launchId
+  const failed = playingSourceId
+  const from = funnel.next(failed)
+  stageLog('film:failover', { surface: 'torrent', reason, attempt: funnel.used, from: failed ?? null, left: from !== null })
+  if (!from || !failed) { showUnavailable(); return }
+  failingOver = true
+  const resume = at > 1 ? at : 0
+  try {
+    try { video.value?.pause() } catch { /* jsdom */ }
+    stopFrameWatch?.(); stopFrameWatch = null
+    clearTimeout(filmStartLimit); filmStartLimit = undefined
+    framesMoving.value = false
+    tapToPlay.value = false
+    resetRecovery()
+    hlsProbeAbort?.abort(); hlsProbeAbort = null
+    destroyHls()
+    usingHls.value = false
+    hlsFallbackUsed.value = false
+    hlsNotice.value = ''
+    hlsLanding = null
+    seekIndicator.clear()
+    const ticket = await requestPlaybackTicket(props.choice ?? {}, resume || null, from)
+    if (id !== launchId) return
+    sound.reset()
+    picture.reset()
+    ignoreSilent = false
+    playingSourceId = ticket.source_id ?? null
+    await setTicketSource(ticket, id, resume)
+    await nextTick()
+    const el = video.value
+    if (id !== launchId || issue.value || !el) return
+    if (!usingAndroidHls.value) { try { el.load() } catch { /* jsdom */ } }
+    playFilm(el, () => { el.muted = true; filmMuted.value = true; soundLocked.value = true; playFilm(el) })
+    guardSound(el)
+    watchFrames(el)
+    armFilmStartLimit(el)
+  } catch (e) {
+    if (id !== launchId) return
+    const noLive = e instanceof ApiError && e.status === 409 && e.detail?.code === 'NO_LIVE_ALTERNATIVE'
+    stageLog('film:failover-failed', { surface: 'torrent', reason, status: e instanceof ApiError ? e.status : null })
+    showUnavailable(noLive ? (e.detail?.message || '') : '')
+  } finally {
+    failingOver = false
+  }
 }
 /** The film plays for real: start watching it (once per start). */
 function markFilmPlaying(v: HTMLVideoElement) {
@@ -1049,7 +1186,7 @@ function onSeeked() {
 
 function onVideoError() {
   // 0.5.7.12 phones: the element of a start that is already stopped (an honest notice is on) reports nothing new.
-  if (phoneUi && (issue.value || !streamUrl.value)) return
+  if (phoneUi && (issue.value || unavailable.value || failingOver || !streamUrl.value)) return
   if (usingHls.value) {
     // hls.js (Android) reports its own failures through Hls.Events.ERROR (onHlsFatal).
     if (usingAndroidHls.value) return
@@ -1065,6 +1202,8 @@ function onVideoError() {
     logRecovery('stream dropped', { reason: 'error', code, position: Math.round(recovery.position) })
     if (recovery.trigger('error')) { reconnecting.value = true; return }
   }
+  // 0.5.9 phones: a stream that broke after the hand-over (not a codec the phone lacks) tries another release first.
+  if (phoneUi && !launching.value && code !== 3 && code !== 4 && playingSourceId) { void failover('error', filmPlayed ? recovery.position : 0); return }
   stopPlayback()
   // 3 = decode, 4 = format / codecs not supported; anything else is the connection.
   if (code === 3 || code === 4) issue.value = { kind: risks.value.length || code === 3 ? 'codec' : 'container', stopped: true }
@@ -1119,6 +1258,7 @@ function autoplayRefused(v: HTMLVideoElement) {
   clearTimeout(refusedHold); refusedHold = undefined
   launching.value = false
   unmuteFilm(v)
+  if (phoneUi) tapToPlay.value = true
 }
 function unmuteFilm(v: HTMLVideoElement) {
   soundLocked.value = false
@@ -1214,6 +1354,7 @@ function handoff() {
       adsSettled.value = true
       launching.value = false
       unmuteFilm(v)
+      if (phoneUi) tapToPlay.value = true
     }
     return
   }
@@ -1249,7 +1390,7 @@ function onAdsSettled() {
   if (introGone.value) return startFilmAfterAd(v)
   // No ad was shown: the intro dissolves into the film (as soon as it has frames).
   if (!filmWarm) {
-    if (refusedReady) { launching.value = false; unmuteFilm(v) }
+    if (refusedReady) { launching.value = false; unmuteFilm(v); if (phoneUi) tapToPlay.value = true }
     // 0.5.7.13 iPhone: the decoder was held under the intro, so there are no frames to wait for — start it now.
     else if (decoderHoldStart) startHeldFilm(v)
     return
@@ -1268,6 +1409,10 @@ function startFilmAfterAd(v: HTMLVideoElement) {
   launching.value = false
   unmuteFilm(v)
   playFilm(v, () => { v.muted = true; filmMuted.value = true; soundLocked.value = true; playFilm(v) })
+  // 0.5.9 phones: the film takes over only with a frame (readyState >= 2 / first frame); until then the black cover
+  // with a spinner stays over it. Once launching is off the 120 s launch limit no longer applies, so the film gets
+  // its own AFTER_AD_FILM_LIMIT_MS: no moving frames by then → the failover funnel.
+  if (phoneUi) { stageLog('film:after-ad', { surface: 'torrent', readyState: v.readyState }); armFilmStartLimit(v) }
   // Phones, Pre-roll → Film: the ad faded into black (container); the film's sound fades in and the veil
   // lifts on its first frame.
   if (veil) { fadeInFilm(v, veil.ms); veil.liftOn(v, VEIL_SAFETY_MS, false) }
@@ -1321,6 +1466,8 @@ function liftStage(id = launchId) {
   veil.lift()
 }
 function revealFilm(v: HTMLVideoElement) {
+  // 0.5.9 phones: the hand-over without an ad gets the same limit (the 120 s launch limit stops with launching).
+  if (phoneUi) armFilmStartLimit(v)
   if (veil) return revealFilmVeiled(v, veil)
   launching.value = false
   filmMuted.value = false
@@ -1385,11 +1532,14 @@ function onTime() {
   if (v && !ignoreSilent && !issue.value && sound.check(v)) silent('audio')
   // Phones: the film really plays (its own clock ran 2.5 s, also muted under the intro) and still has no picture:
   // only then is its video codec judged unsupported (never at loadedmetadata). Never while an ad holds it.
-  if (mobile && v && !ignoreSilent && !issue.value && !adsRef.value?.busy && picture.check(v)) silent('video')
+  // 0.5.9: frames that already move (rVFC / decoded counter) are a picture, whatever videoWidth says.
+  if (mobile && v && !ignoreSilent && !issue.value && !adsRef.value?.busy && !framesMoving.value && picture.check(v)) silent('video')
 }
 /** Post-roll (when planned) before the player closes. */
 async function onEnded() {
   const v = video.value
+  // 0.5.9 phones: the old release of a failover in progress may still report «ended»: never a stop.
+  if (failingOver) return
   recovery.setExpectPlaying(false)
   if (settleAttempt) { finishAttempt(false); return }
   if (v && filmPlayed && !adsRef.value?.busy) {
@@ -1459,7 +1609,7 @@ function onStageTap() {
   void playInBrowser()
 }
 onBeforeUnmount(() => { veil?.dispose(); clearTimeout(veilGuard); clearTimeout(stageSafety); destroyHls(); clearTimeout(soundGuard); clearTimeout(adWait); clearTimeout(adReveal); clearTimeout(introHold); releaseHold(); clearInterval(stallTimer); recovery.dispose(); finishAttempt(false) })
-onBeforeUnmount(() => { hlsProbeAbort?.abort(); seekIndicator.dispose() })
+onBeforeUnmount(() => { hlsProbeAbort?.abort(); seekIndicator.dispose(); stopFrames() })
 watch(pickedFatal, (on) => { if (on) stageLog('flow:fatal-on-pick', { surface: 'torrent', reason: phoneVerdict.value?.reason }) }, { immediate: true })
 /** 0.5.7.13: something runs on the stage (intro, ad or film) — the page's stage-nav guard is armed only then. */
 const stageActive = computed(() => !!streamUrl.value || launching.value || starting.value)
@@ -1487,7 +1637,7 @@ defineExpose({ startPlayback, playInBrowser, stageActive })
           @waiting="onWaiting"
           :muted="filmMuted"
           :src="usingAndroidHls ? undefined : (streamUrl || undefined)"
-          :controls="stage === 'film'"
+          :controls="stage === 'film' && (!phoneUi || framesMoving)"
           :autoplay="!decoderHeld"
           playsinline
           :preload="filmPreload"
@@ -1503,6 +1653,11 @@ defineExpose({ startPlayback, playInBrowser, stageActive })
           @timeupdate="onTime"
         />
         <div v-if="seekLoading && stage === 'film' && !issue" class="seek-wait" role="status" data-testid="seek-wait"><span class="launch-wait__dot"></span>Загрузка фрагмента…</div>
+        <!-- 0.5.9 phones: the <video> is covered until its frames really move (never the raw crossed-out Play). -->
+        <div v-if="phoneUi && stage === 'film' && !framesMoving" class="film-cover" role="status" aria-live="polite" data-testid="film-cover">
+          <button v-if="tapToPlay" type="button" class="browser-play stage-play" data-testid="film-cover-play" aria-label="Смотреть" @click.stop="playTapped"><span class="stage-play__icon" aria-hidden="true"></span></button>
+          <div v-else class="film-cover__wait" data-testid="film-cover-wait"><span class="launch-wait__dot"></span>Загружаем фильм…</div>
+        </div>
         <div v-if="streamUrl || launching || starting" class="launch-overlay" :class="{ 'is-hidden': !(launching || overlayHold) || introGone }" :style="{ transitionDuration: INTRO_FADE_OUT_MS + 'ms' }" role="status" aria-live="polite" :aria-hidden="launching && !introGone ? undefined : 'true'" data-testid="launch-overlay">
           <CinemaIntro ref="introRef" :key="introKey" :active="(launching || overlayHold) && !introGone" :fade-ms="INTRO_FADE_OUT_MS" target="browser_torrents" class="launch-intro" @started="onIntroStarted" @finished="onIntroClip" />
           <div v-if="waitingFilm && !introGone" class="launch-wait" data-testid="launch-wait"><span class="launch-wait__dot"></span>Загружаем фильм…</div>
@@ -1513,7 +1668,7 @@ defineExpose({ startPlayback, playInBrowser, stageActive })
         <AdPlaybackContainer v-if="tmdbId" :key="adKey" ref="adsRef" manual :prepare-allowed="adPrepareAllowed" :main="video" :source="streamUrl || ''" :requested="adsRequested || (!launching && !starting && !!streamUrl)" :covered="launching && !introGone" :veil="veil" :before-break="fadeIntroForBreak" host-starts surface="torrent_browser" :torrent-kind="kind" :tmdb-id="tmdbId" :season="adSeason" :episode="adEpisode" @settled="onAdsSettled" />
         <div v-if="prestart || stageHold" class="stage-prestart" :class="{ 'is-holding': !prestart }" data-testid="mobile-prestart" @click="onStageTap">
           <img v-if="poster" :src="poster" alt="" class="stage-backdrop" data-testid="stage-backdrop" />
-          <template v-if="prestart && !shownIssue">
+          <template v-if="prestart && !shownIssue && !unavailable">
             <button type="button" class="browser-play stage-play" data-testid="stage-play" :disabled="streamLoading" :aria-label="streamLoading ? 'Подготовка…' : 'Смотреть'" @click.stop="onStageTap"><span class="stage-play__icon" aria-hidden="true"></span></button>
             <p v-if="streamError" role="alert" class="stage-status stream-error">{{ streamError }}</p>
             <p v-else-if="torrentStatus==='partial'" class="stage-status status-hint">Доступны не все серии — остальные появятся позже.</p>
@@ -1521,6 +1676,7 @@ defineExpose({ startPlayback, playInBrowser, stageActive })
         </div>
         <div v-if="veil" :ref="veil.bind" class="stage-veil" :class="{ on: veil.shown.value }" :style="{ transitionDuration: veil.ms + 'ms' }" aria-hidden="true" data-testid="stage-veil" />
         <PlaybackCompatibility v-if="shownIssue" overlay :can-browse="!shownIssue.stopped" :codecs="shownIssue.kind === 'format' ? (phoneVerdict?.label || '') : ''" :issue="shownIssue.kind" :busy="launchBusy" :status="launchMessage" :error="launchError" :alternative="phoneUi ? phoneAlternative : null" :retry="retryable" :message="issueMessage" :data-picked="pickedFatal ? 'true' : undefined" @desktop="emit('desktop')" @browser="browseAnyway" @close="closeNotice" @retry="retryStart" />
+        <PlaybackUnavailable v-else-if="unavailable" overlay retry :heading="kind === 'tv' ? 'Серия сейчас не запускается' : 'Фильм сейчас не запускается'" :message="unavailable" @retry="retryUnavailable" />
       </div>
       <div v-else-if="streamUrl || launching || starting" class="torrent-video-wrap" :class="{ 'has-notice': issue }" :aria-busy="launching || starting" data-testid="torrent-video-wrap">
         <!-- Phones: the element exists source-less from the tap on (unlockMedia); desktop only with a stream. -->
@@ -1652,4 +1808,7 @@ defineExpose({ startPlayback, playInBrowser, stageActive })
 /* Phones: the access check holds the 16:9 stage; «Загрузка фрагмента…» is a compact pill over the film. */
 .torrent-video-wrap.is-checking{background:#000}
 .seek-wait{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:33;display:flex;align-items:center;gap:8px;max-width:calc(100% - 24px);box-sizing:border-box;padding:6px 12px;border-radius:999px;background:rgba(7,11,14,.72);color:#fff;font-size:13px;line-height:1.3;pointer-events:none;white-space:nowrap}
+/* 0.5.9 phones: the black cover over a film whose frames do not move yet (spinner, or our own ▶ after a refused autoplay). */
+.film-cover{position:absolute;inset:0;z-index:30;display:grid;place-items:center;background:#000}
+.film-cover__wait{display:flex;align-items:center;gap:10px;max-width:calc(100% - 24px);box-sizing:border-box;padding:8px 16px;border-radius:999px;background:rgba(7,11,14,.72);color:#fff;font-size:14px;line-height:1.3;pointer-events:none}
 </style>
