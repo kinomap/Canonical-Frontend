@@ -49,7 +49,7 @@ async function wait(expression,what){for(let i=0;i<200;i++){if(await ev(expressi
 const measure=`(()=>{const vw=document.documentElement.clientWidth;const bad=[];for(const e of document.querySelectorAll('.tg-details *')){if(e.closest('.reactions-bar')&&!e.classList.contains('reactions-bar'))continue;const r=e.getBoundingClientRect();if(r.width&&(r.right>vw+0.5||r.left<-0.5))bad.push({cls:String(e.className&&e.className.baseVal!==undefined?e.className.baseVal:e.className).slice(0,60),tag:e.tagName,left:Math.round(r.left),right:Math.round(r.right)})}
  const bar=document.querySelector('.reactions-bar'),input=document.querySelector('.comment-input, .comment-guest-input')
  const box=s=>{const e=document.querySelector(s);if(!e)return null;const r=e.getBoundingClientRect();return {x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height),right:Math.round(r.right)}}
- return {vw,scroll:document.documentElement.scrollWidth,bad:bad.slice(0,8),barFits:bar?bar.scrollWidth<=bar.clientWidth+1:null,barButtons:document.querySelectorAll('.reaction-btn').length,input:box('.comment-input, .comment-guest-input'),title:box('.tg-title'),card:box('.tg-card'),comments:box('.comments-section'),quality:document.querySelector('[data-testid=tg-quality]')?.textContent,genres:[...document.querySelectorAll('.tg-genre')].map(g=>g.textContent),counts:[...document.querySelectorAll('.reaction-count')].map(c=>c.textContent)}})()`
+ return {vw,scroll:document.documentElement.scrollWidth,bad:bad.slice(0,8),barFits:bar?bar.scrollWidth<=bar.clientWidth+1:null,barButtons:document.querySelectorAll('.reaction-btn').length,input:box('.comment-input, .comment-guest-input'),title:box('.tg-title'),card:box('.tg-card'),comments:box('.comments-section'),quality:document.querySelector('[data-testid=tg-quality]')?.textContent,genres:[...document.querySelectorAll('.tg-genre')].map(g=>g.textContent),metaRows:new Set([...document.querySelectorAll('.tg-meta > *')].map(e=>Math.round(e.getBoundingClientRect().top+e.getBoundingClientRect().height/2))).size,genreRows:new Set([...document.querySelectorAll('.tg-genre')].map(e=>Math.round(e.getBoundingClientRect().top))).size,counts:[...document.querySelectorAll('.reaction-count')].map(c=>c.textContent)}})()`
 try{
  for(let i=0;!fs.existsSync(profile+'/DevToolsActivePort');i++){assert(i<200,'Chrome did not start');await pause(50)}
  const port=fs.readFileSync(profile+'/DevToolsActivePort','utf8').split('\n')[0],tabs=await(await fetch('http://127.0.0.1:'+port+'/json/list')).json()
@@ -73,6 +73,7 @@ try{
     if(width>=390)assert(m.barFits,JSON.stringify({kind:'reactions do not fit one row',width,route}))
     assert.deepEqual(m.counts,['2.4K','1.1K','86','12','0'])
     if(kind==='movie'){assert.equal(m.quality,'FHD');assert.deepEqual(m.genres,genres.map(g=>g.name))}
+    if(kind==='movie'&&width>=390){assert.equal(m.metaRows,1,JSON.stringify({kind:'metadata wraps to a second row',width,route}));assert.equal(m.genreRows,1,JSON.stringify({kind:'genres wrap to a second row',width,route}))}
     proof.push({width,height,route,state,...m})
     if(state==='empty'){
      await ev(`(()=>{const d=document.querySelector('.tg-details');window.scrollTo(0,d.getBoundingClientRect().top+window.scrollY-8)})()`);await pause(200)

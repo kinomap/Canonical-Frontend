@@ -8,22 +8,29 @@ import {loadTelegramLogin,clearLegacyTelegramFlags,type TelegramUser} from '@/li
 const props=defineProps<{inline?:boolean}>()
 const emit=defineEmits<{challenge:[string];success:[]}>()
 const route=useRoute(),auth=useAuthStore(),router=useRouter(),busy=ref(false),initializing=ref(true),message=ref('')
+// 0.5.8: the button is hidden when the server has no Telegram provider (nothing to fix for the viewer), and a
+// failed background preparation stays silent: the red message appears only after the viewer pressed the button
+// and Telegram really could not be reached or configured.
+const available=ref(true)
 let disposed=false,attempt=0,botId='',sdk:Awaited<ReturnType<typeof loadTelegramLogin>>|undefined
 let timer:ReturnType<typeof setTimeout>|undefined
 onBeforeUnmount(()=>{disposed=true;attempt++;clearTimeout(timer)})
-async function prepare(){
+async function prepare(reportError=false){
   initializing.value=true;message.value='';clearLegacyTelegramFlags()
   try{
-    const [loaded,r]=await Promise.all([loadTelegramLogin(),fetch('/api/v1/auth/social/providers')])
-    const config=await r.json()
-    if(!r.ok||!config.providers?.telegram||!/^\d+$/.test(String(config.telegram_bot_id)))throw new Error('Telegram недоступен')
-    sdk=loaded;botId=String(config.telegram_bot_id)
-  }catch(e:any){if(!disposed)message.value=e.message}finally{initializing.value=false}
+    const [loaded,providers]=await Promise.allSettled([loadTelegramLogin(),fetch('/api/v1/auth/social/providers')])
+    if(providers.status!=='fulfilled')throw new Error('Telegram недоступен')
+    const r=providers.value,config=await r.json().catch(()=>({}))
+    if(r.ok&&config?.providers&&!config.providers.telegram){available.value=false;return}
+    if(!r.ok||!/^\d+$/.test(String(config?.telegram_bot_id)))throw new Error('Telegram недоступен')
+    if(loaded.status!=='fulfilled')throw new Error('Telegram недоступен')
+    available.value=true;sdk=loaded.value;botId=String(config.telegram_bot_id)
+  }catch(e:any){if(!disposed&&reportError)message.value=e?.message||'Telegram недоступен'}finally{if(!disposed)initializing.value=false}
 }
 onMounted(prepare)
 function login(){
   if(busy.value||initializing.value)return
-  if(!sdk||!botId){void prepare();return}
+  if(!sdk||!botId){void prepare(true);return}
   busy.value=true;message.value='';const current=++attempt
   clearTimeout(timer);timer=setTimeout(()=>{if(!disposed&&current===attempt){attempt++;busy.value=false;message.value='Время входа истекло. Разрешите всплывающее окно Telegram и повторите вход.'}},300000)
   // Start CSRF/state setup concurrently, without awaiting before Login.auth.
@@ -54,5 +61,5 @@ function login(){
   catch(e:any){clearTimeout(timer);attempt++;busy.value=false;message.value=e.message||'Не удалось открыть Telegram'}
 }
 </script>
-<template><section class="social-login"><button type="button" :disabled="busy||initializing" @click="login">{{tr('Войти через Telegram','Sign in with Telegram')}}</button><p v-if="message" role="alert">{{message}}</p></section></template>
+<template><section v-if="available" class="social-login"><button type="button" :disabled="busy||initializing" @click="login">{{tr('Войти через Telegram','Sign in with Telegram')}}</button><p v-if="message" role="alert">{{message}}</p></section></template>
 <style scoped>.social-login{margin:20px 0}.social-login button{width:100%;box-sizing:border-box;min-height:46px;padding:12px;border:1px solid var(--ui-control);border-radius:var(--ui-radius);background:var(--ui-raised);color:var(--ui-text);font-size:1rem;font-weight:700;cursor:pointer}.social-login p{color:var(--ui-danger);font-size:14px}.social-login button:disabled{opacity:.5}</style>
