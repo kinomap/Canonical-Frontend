@@ -52,7 +52,7 @@ import { VEIL_SAFETY_MS, createStageVeil, type StageVeil } from '@/lib/stageVeil
 import { StreamRecovery, isFinalRecoveryError, recoverableMediaError, resumeTarget, type RecoveryAttempt, type RecoveryResult } from '@/lib/streamRecovery'
 import { DISSOLVE_MS, FILM_WAIT_LIMIT_MS, MIN_INTRO_MS, createIntroGate, fadeInFilm, firstFrameWatcher, holdWarm, introClock, introConfig, introEnabledFor, introRemaining, loadIntroConfig, prefersReducedMotion, type IntroGate } from '@/lib/cinemaIntro'
 // TZ «unified mobile player» (phones only): the shared stage orchestrator, the gain manager and the stage log.
-import { AFTER_AD_FILM_LIMIT_MS, createFailoverFunnel, createPhoneIntroGate, createSeekIndicator, createStageFlow, hlsFailureFatal, hlsStartFails, hlsStartIssue, phoneReleaseVerdict, probeHlsStart, stageLog, watchFrameMotion, withVideoCodecs, type PhoneIntroGate, type ReleaseMedia } from '@/lib/mobileStageFlow'
+import { AFTER_AD_FILM_LIMIT_MS, INTRO_AD_PENDING_MAX_MS, createFailoverFunnel, createPhoneIntroGate, createSeekGuard, createSeekIndicator, createStageFlow, hlsFailureFatal, hlsStartFails, hlsStartIssue, phoneReleaseVerdict, probeHlsStart, stageLog, watchFrameMotion, withVideoCodecs, type PhoneIntroGate, type ReleaseMedia } from '@/lib/mobileStageFlow'
 import { INTRO_FADE_OUT_MS, unlockStageAudio, isFadingIn, releaseStageAudio, retainStageAudio } from '@/lib/mobileAudioFade'
 // iOS phones (0.5.7.11): the intro's audio-only file is fetched + decoded when the page opens, ready at the ▶ tap.
 import { warmIntroAudio } from '@/lib/introBufferAudio'
@@ -401,6 +401,21 @@ const shownIssue = computed(() => issue.value ?? (pickedFatal.value ? { kind: (p
 /** Phones: «Загрузка фрагмента…» over the film after ~600 ms of waiting / seeking (Блок В п.3). */
 const seekLoading = ref(false)
 const seekIndicator = createSeekIndicator((on) => { seekLoading.value = on })
+/** 0.6.0 phones: isolates HLS seeking from frozen-frame failover and ticket-killing refreshes. */
+const seekGuard = createSeekGuard()
+const seekToast = ref('')
+let seekToastTimer: ReturnType<typeof setTimeout> | undefined
+function showSeekToast(message = 'Фрагмент загружается слишком долго — попробуйте перемотать ещё раз') {
+  clearTimeout(seekToastTimer)
+  seekToast.value = message
+  seekToastTimer = setTimeout(() => { seekToast.value = '' }, 6000)
+}
+function clearSeekToast() {
+  clearTimeout(seekToastTimer); seekToastTimer = undefined
+  seekToast.value = ''
+}
+/** 0.6.0 phones: bounded re-check after MIN_INTRO_MS if ad plan/prepare is still 'pending'. */
+let adPendingCap: ReturnType<typeof setTimeout> | undefined
 function onWaiting() { if (mobile && filmPlayed) seekIndicator.wait() }
 /** Phones: the intro's sound fades out (gain) together with the black veil before the pre-roll takes over. */
 const introRef = ref<{ end?: () => Promise<void> } | null>(null)
@@ -509,7 +524,9 @@ async function loadAndroidHls(url: string, id: number, resume = 0): Promise<bool
       enableWorker: true,
       lowLatencyMode: false,
       backBufferLength: 60,
-      maxBufferLength: 30,
+      maxBufferLength: 24,
+      fragLoadingTimeOut: 36_000,
+      fragLoadingMaxRetry: 2,
       startPosition: resume > 0 ? resume : -1,
     })
     activeHls = hls as unknown as HlsInstanceLike
@@ -765,6 +782,7 @@ async function startPlayback(force = false) {
   introKey.value++
   introStart = introClock.now()
   clearTimeout(introHold); introHold = undefined
+  clearTimeout(adPendingCap); adPendingCap = undefined
   clearTimeout(refusedHold); refusedHold = undefined
   clearTimeout(filmLimit)
   introGate = createIntroGate(introStart)
@@ -861,6 +879,7 @@ function stopPlayback() {
   clearTimeout(adWait)
   clearTimeout(adReveal)
   clearTimeout(introHold); introHold = undefined
+  clearTimeout(adPendingCap); adPendingCap = undefined
   clearTimeout(refusedHold); refusedHold = undefined
   clearTimeout(filmLimit)
   filmWarm = false
@@ -882,7 +901,7 @@ function stopPlayback() {
   revealing = false
   clearTimeout(stageSafety)
   // Phones: nothing of this start survives the stop (warm-ups, watchers) — the next tap runs the whole chain again.
-  if (mobile) { releaseHold(); stopHlsPrewarm(); picture.reset(); clipEnded = false; introGate = null; phoneGate = null; hlsProbeAbort?.abort(); hlsProbeAbort = null; seekIndicator.clear(); flow.end('stop'); adPrepareAllowed.value = false; adsRef.value?.halt?.() }
+  if (mobile) { releaseHold(); stopHlsPrewarm(); picture.reset(); clipEnded = false; introGate = null; phoneGate = null; hlsProbeAbort?.abort(); hlsProbeAbort = null; seekIndicator.clear(); seekGuard.reset(); clearSeekToast(); flow.end('stop'); adPrepareAllowed.value = false; adsRef.value?.halt?.() }
   veil?.lift()
 }
 
@@ -939,6 +958,27 @@ async function runRecovery(attempt: RecoveryAttempt): Promise<RecoveryResult> {
   const id = launchId
   if (!streamUrl.value || !video.value || !props.tmdbId) return true
   const target = resumeTarget(attempt)
+  // 0.6.0 phones on HLS: a slow seek NEVER requests a fresh ticket (that killed the live HLS session on the node
+  // via viewer_replaced and reset everything) and NEVER escalates into release failover. At most one gentle in-place
+  // retry at the same target, then a non-destructive toast leaving the film and session alive.
+  const seekActive = phoneUi && usingHls.value
+    && (attempt.reason === 'stall' || attempt.reason === 'seek_stall')
+    && (seekGuard.isSeeking(video.value) || attempt.reason === 'seek_stall')
+  if (seekActive) {
+    const v = video.value
+    if (!v || id !== launchId) return true
+    if (seekGuard.allowRetry(target)) {
+      reconnecting.value = true
+      logRecovery('hls seek gentle retry', { attempt: attempt.attempt, reason: attempt.reason, position: Math.round(target) })
+      const soft = await softHlsRecovery(v, { ...attempt, reason: 'stall' }, target, id)
+      reconnecting.value = false
+      if (soft === true || id !== launchId) return true
+    }
+    reconnecting.value = false
+    seekIndicator.clear()
+    showSeekToast()
+    return true
+  }
   reconnecting.value = true
   logRecovery('stream recovery', { attempt: attempt.attempt, reason: attempt.reason, position: Math.round(attempt.position), fresh: attempt.refresh })
   let freshTicket: PlaybackTicket | null = null
@@ -1011,6 +1051,15 @@ async function softHlsRecovery(v: HTMLVideoElement, attempt: RecoveryAttempt, ta
 }
 function giveUpRecovery(attempt: RecoveryAttempt) {
   logRecovery('stream recovery gave up', { attempts: attempt.attempt, reason: attempt.reason, position: Math.round(attempt.position) })
+  // 0.6.0 phones on HLS: a stuck seek never kills the playing session or triggers release failover.
+  if (phoneUi && usingHls.value
+    && (attempt.reason === 'stall' || attempt.reason === 'seek_stall')
+    && (seekGuard.isSeeking(video.value) || attempt.reason === 'seek_stall')) {
+    reconnecting.value = false
+    seekIndicator.clear()
+    showSeekToast()
+    return
+  }
   // 0.5.9 phones: this release is spent — the failover funnel tries another one (then the honest «unavailable»).
   if (phoneUi && playingSourceId && !failingOver) { void failover('recovery', attempt.position); return }
   // Explicit, never silent: the viewer sees why the film stopped and can start it again.
@@ -1028,6 +1077,8 @@ function resetRecovery() {
   filmPlayed = false
   resumeAt = null
   knownDuration = 0
+  seekGuard.reset()
+  clearSeekToast()
 }
 
 /**
@@ -1053,7 +1104,8 @@ function watchFrames(v: HTMLVideoElement) {
       clearTimeout(filmStartLimit); filmStartLimit = undefined
     },
     onFrozen: () => {
-      if (id !== launchId || video.value !== v || launching.value || failingOver || v.seeking || recovery.busy || adsRef.value?.busy || issue.value) return
+      // 0.6.0: silence frozen-frame failover while seeking, during seekGrace (10 s) or while buffering (readyState < 3).
+      if (id !== launchId || video.value !== v || launching.value || failingOver || seekGuard.suppressFrozen(v) || recovery.busy || adsRef.value?.busy || issue.value) return
       void failover('frozen', Number.isFinite(v.currentTime) ? v.currentTime : 0)
     },
   })
@@ -1157,6 +1209,7 @@ function markFilmPlaying(v: HTMLVideoElement) {
 function onPlaying() {
   const v = video.value
   seekIndicator.clear()
+  if (phoneUi) { seekGuard.landed(); clearSeekToast() }
   onProgress()
   if (!v) return
   markFilmPlaying(v)
@@ -1172,15 +1225,18 @@ function onSeeking() {
   if (mobile && usingHls.value && hlsLanding && Date.now() - ownSeekAt > OWN_SEEK_MS) hlsLanding = null
   if (!v || !filmPlayed || resumeAt !== null || recovery.busy) return
   // Phones on HLS: no 20 s seek clock (a cold segment of a big release may take longer on the node, and a
-  // reopen would only restart the seek); the target becomes the resume point and the regular stall clock
-  // (45 s without progress) stays the only watchdog.
-  if (mobile && usingHls.value) recovery.notePosition(v.currentTime)
-  else recovery.noteSeeking(v.currentTime)
+  // reopen would only restart the seek); the target becomes the resume point and seekGuard isolates the seek.
+  if (mobile && usingHls.value) {
+    seekGuard.start(v.currentTime)
+    clearSeekToast()
+    recovery.notePosition(v.currentTime)
+  } else recovery.noteSeeking(v.currentTime)
   if (mobile) seekIndicator.wait()
 }
 function onSeeked() {
   const v = video.value
   seekIndicator.clear()
+  if (phoneUi) { seekGuard.landed(); clearSeekToast() }
   if (v && filmPlayed && resumeAt === null && !recovery.busy) recovery.noteSeeked(v.currentTime)
 }
 
@@ -1329,11 +1385,18 @@ function handoff() {
       if (filmWarm && !adsRequested.value && v) holdFilm(v) // The ready film holds, paused and muted, under the intro.
       const wait = introRemaining(introStart)
       if (wait > 0 && !introHold) introHold = setTimeout(() => { introHold = undefined; handoff() }, wait)
+      // 0.6.0 phones: if the intro minimum elapsed and ad plan/prepare is still 'pending', cap wait at INTRO_AD_PENDING_MAX_MS.
+      else if (phoneUi && wait <= 0 && !adsSettled.value && adsRef.value?.preroll === 'pending' && !adPendingCap) {
+        adPendingCap = setTimeout(() => { adPendingCap = undefined; handoff() }, INTRO_AD_PENDING_MAX_MS)
+      }
       return
     }
   } else if (!filmReady() && !(!adsRequested.value && adsRef.value?.preroll === 'ready')) return
+  clearTimeout(adPendingCap); adPendingCap = undefined
   waitingFilm.value = false
-  if (adsSettled.value || (!adsRequested.value && adsRef.value?.preroll === 'none')) {
+  const adPendingTimedOut = phoneUi && !adsSettled.value && !adsRequested.value && adsRef.value?.preroll === 'pending'
+    && introRemaining(introStart) <= 0 && (introClock.now() - introStart >= MIN_INTRO_MS + INTRO_AD_PENDING_MAX_MS)
+  if (adsSettled.value || adPendingTimedOut || (!adsRequested.value && adsRef.value?.preroll === 'none')) {
     // 0.5.7.13 iPhone, Intro → Film without an ad: the bytes are warm (probe / metadata) and a held decoder makes no
     // frames — the intro starts its fade and the decoder starts at the same moment (preload auto + play()).
     if (v && decoderHeld.value && !refusedReady) {
@@ -1355,6 +1418,12 @@ function handoff() {
       launching.value = false
       unmuteFilm(v)
       if (phoneUi) tapToPlay.value = true
+    } else if (phoneUi && v) {
+      // 0.6.0: never silently freeze on the intro's last frame up to 120 s when preroll='none'/timed-out and
+      // decoderHeld was already released without filmWarm — hand over into film_loading (film-cover + 15 s limit).
+      clearTimeout(adWait)
+      adsSettled.value = true
+      startHeldFilm(v)
     }
     return
   }
@@ -1382,10 +1451,13 @@ function phoneIntroOpen(gate: PhoneIntroGate): boolean {
 /** The pre-roll is over (or there is none): the film starts with sound — never through the intro again. */
 function onAdsSettled() {
   clearTimeout(adWait)
+  clearTimeout(adPendingCap); adPendingCap = undefined
   if (adsSettled.value) return
   adsSettled.value = true
   const v = video.value
-  if (!v || !launching.value || !adsRequested.value) return
+  if (!v || !launching.value) return
+  // 0.6.0: if ads settled (empty/error) before adsRequested became true, re-run handoff so intro never stalls.
+  if (!adsRequested.value) { if (phoneUi && !introGone.value) handoff(); return }
   // The pre-roll played: straight into the film, no second intro, no overlay animation.
   if (introGone.value) return startFilmAfterAd(v)
   // No ad was shown: the intro dissolves into the film (as soon as it has frames).
@@ -1608,7 +1680,7 @@ function onStageTap() {
   if (!isPlayable.value) { emit('prestart'); return }
   void playInBrowser()
 }
-onBeforeUnmount(() => { veil?.dispose(); clearTimeout(veilGuard); clearTimeout(stageSafety); destroyHls(); clearTimeout(soundGuard); clearTimeout(adWait); clearTimeout(adReveal); clearTimeout(introHold); releaseHold(); clearInterval(stallTimer); recovery.dispose(); finishAttempt(false) })
+onBeforeUnmount(() => { veil?.dispose(); clearTimeout(veilGuard); clearTimeout(stageSafety); destroyHls(); clearTimeout(soundGuard); clearTimeout(adWait); clearTimeout(adReveal); clearTimeout(introHold); clearTimeout(adPendingCap); clearTimeout(seekToastTimer); releaseHold(); clearInterval(stallTimer); recovery.dispose(); finishAttempt(false) })
 onBeforeUnmount(() => { hlsProbeAbort?.abort(); seekIndicator.dispose(); stopFrames() })
 watch(pickedFatal, (on) => { if (on) stageLog('flow:fatal-on-pick', { surface: 'torrent', reason: phoneVerdict.value?.reason }) }, { immediate: true })
 /** 0.5.7.13: something runs on the stage (intro, ad or film) — the page's stage-nav guard is armed only then. */
@@ -1653,6 +1725,7 @@ defineExpose({ startPlayback, playInBrowser, stageActive })
           @timeupdate="onTime"
         />
         <div v-if="seekLoading && stage === 'film' && !issue" class="seek-wait" role="status" data-testid="seek-wait"><span class="launch-wait__dot"></span>Загрузка фрагмента…</div>
+        <div v-else-if="seekToast && stage === 'film' && !issue" class="seek-wait seek-toast" role="status" data-testid="seek-toast">{{ seekToast }}</div>
         <!-- 0.5.9 phones: the <video> is covered until its frames really move (never the raw crossed-out Play). -->
         <div v-if="phoneUi && stage === 'film' && !framesMoving" class="film-cover" role="status" aria-live="polite" data-testid="film-cover">
           <button v-if="tapToPlay" type="button" class="browser-play stage-play" data-testid="film-cover-play" aria-label="Смотреть" @click.stop="playTapped"><span class="stage-play__icon" aria-hidden="true"></span></button>

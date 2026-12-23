@@ -27,8 +27,12 @@ export { mobileStageEnabled, stageLog } from '@/lib/mobileStageLog'
 export const MOBILE_MIN_INTRO_MS = 5000
 /** cinema.py INTRO_GATE_GRACE_MS: the stream answers but its first frame is still being decoded. */
 export const INTRO_GATE_GRACE_MS = 800
+/** 0.6.0: max wait after MIN_INTRO_MS while a torrent pre-roll plan/prepare is still 'pending' (never 15 s). */
+export const INTRO_AD_PENDING_MAX_MS = 2000
 /** «Загрузка фрагмента…» shows only after this long of waiting / seeking. */
 export const SEEK_INDICATOR_DELAY_MS = 600
+/** 0.6.0: post-seek grace window silencing frozen-frame failover and ticket-killing recovery refreshes. */
+export const SEEK_GRACE_MS = 10_000
 
 // ── Video codecs of this phone (Блок Г п.2.3: `vc=` of the HLS playlist) ─────────────────────────────────────────
 
@@ -269,6 +273,10 @@ export function introExitDecision(s: IntroExitInput): IntroExit {
   if (s.fatal) return 'abort'
   if (s.elapsedMs < MOBILE_MIN_INTRO_MS) return 'wait'
   if (s.adWithoutBytes && s.preroll === 'ready') return 'to-ad'
+  // 0.6.0: on a mobile torrent stage never wait past MIN_INTRO_MS + 2 s for a 'pending' ad plan/prepare.
+  if (s.adWithoutBytes && s.preroll === 'pending' && s.elapsedMs >= MOBILE_MIN_INTRO_MS + INTRO_AD_PENDING_MAX_MS) {
+    return 'to-film'
+  }
   const ready = s.bytesReady || s.framesReady
   if (!ready) return 'wait'
   if (s.fullClip && !s.clipEnded) return 'wait'
@@ -536,5 +544,48 @@ export function createFailoverFunnel(max = FAILOVER_ATTEMPTS) {
       return [...tried]
     },
     reset() { tried = []; used = 0 },
+  }
+}
+
+/**
+ * 0.6.0 (TZ torrent-player-overhaul-060): isolates mobile HLS seeking from startup failover and ticket-killing
+ * session refreshes (`viewer_replaced`). While seeking or within `graceMs` after landing (or while `readyState < 3`),
+ * frozen-frame failover is silenced and recovery performs at most one gentle in-place retry at the same position.
+ */
+export function createSeekGuard(graceMs = SEEK_GRACE_MS, now: () => number = () => Date.now()) {
+  let seeking = false
+  let postSeekBuffer = false
+  let graceUntil = 0
+  let retriedAt: number | null = null
+  return {
+    get seeking() { return seeking },
+    get active() { return seeking || postSeekBuffer || now() < graceUntil },
+    start(target: number) {
+      seeking = true
+      postSeekBuffer = true
+      graceUntil = now() + graceMs
+      if (retriedAt !== null && Math.abs(retriedAt - target) >= 2) retriedAt = null
+      stageLog('seek:guard-start', { at: Math.round(target) })
+    },
+    landed() {
+      if (!seeking) return
+      seeking = false
+      graceUntil = now() + graceMs
+    },
+    isSeeking(v?: { seeking?: boolean } | null): boolean {
+      return seeking || !!v?.seeking || now() < graceUntil
+    },
+    suppressFrozen(v?: { seeking?: boolean; readyState?: number } | null): boolean {
+      if (v?.seeking) { seeking = true; postSeekBuffer = true; graceUntil = Math.max(graceUntil, now() + graceMs); return true }
+      if (postSeekBuffer && (v?.readyState ?? 0) >= 3) postSeekBuffer = false
+      return seeking || postSeekBuffer || now() < graceUntil
+    },
+    allowRetry(target: number): boolean {
+      if (retriedAt !== null && Math.abs(retriedAt - target) < 2) return false
+      retriedAt = target
+      graceUntil = now() + graceMs
+      return true
+    },
+    reset() { seeking = false; postSeekBuffer = false; graceUntil = 0; retriedAt = null },
   }
 }

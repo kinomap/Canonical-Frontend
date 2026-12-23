@@ -70,7 +70,9 @@ let initialReady:Promise<void>=Promise.resolve(),preStarted=false,retried=false
 let running:Promise<unknown>=Promise.resolve()
 let prepared:{id:string;at:number;maxAge:number;value:Promise<Ad|null>}|null=null
 function clearTimer(){if(watchdog)clearTimeout(watchdog);watchdog=null}
-function arm(){clearTimer();watchdog=setTimeout(()=>complete('error'),20000)}
+function arm(ms = 20000){clearTimer();watchdog=setTimeout(()=>complete('error'),ms)}
+/** 0.6.0 phones (manual torrent host): cap pre-playing ad start wait at 10 s instead of 20 s black screen. */
+const START_WATCHDOG_MS=10000
 let telemetry:Promise<void>=Promise.resolve()
 function event(kind:string){const id=ad.value?.delivery_id;if(!id)return Promise.resolve();telemetry=telemetry.then(async()=>{try{await adRequest('/ads/events/'+id,{method:'POST',body:JSON.stringify({event:kind}),signal:timeoutSignal(5000)})}catch{/* Never fake completion or interrupt the movie on telemetry failure. */}});return telemetry}
 /** Phones: resolves once `/ads/prepare` may run (prepareAllowed); at once on desktop / TV. */
@@ -151,7 +153,7 @@ async function run(list:Cue[],g:number):Promise<boolean>{
   if(!value)continue
   ad.value=value;elapsed.value=0;started=false;retried=false;blocked.value=false;playing.value=false;active.value=true;loading.value=false
   await nextTick()
-  await new Promise<void>(resolve=>{finish=resolve;arm();start()})
+  await new Promise<void>(resolve=>{finish=resolve;arm(props.manual?START_WATCHDOG_MS:20000);start()})
   if(g!==generation)break
   active.value=false;playing.value=false;ad.value=null;prepared=null;loading.value=true
  }
@@ -179,7 +181,7 @@ async function runVeiled(list:Cue[],g:number,veil:StageVeil):Promise<boolean>{
   if(!paused){props.main?.pause();paused=true}
   ad.value=value;elapsed.value=0;started=false;retried=false;blocked.value=false;playing.value=false;active.value=true;loading.value=false
   await nextTick()
-  await new Promise<void>(resolve=>{finish=resolve;arm();start()})
+  await new Promise<void>(resolve=>{finish=resolve;arm(props.manual?START_WATCHDOG_MS:20000);start()})
   if(disposed||g!==generation)break
   // The ad fades into black before whatever comes next (another ad, the film, the end screen).
   await veil.cover()
@@ -255,7 +257,7 @@ onBeforeUnmount(()=>{disposed=true;generation++;clearTimer();clearTimeout(warmTi
 /** Phones (manual host): a fresh plan for a new viewing on the same, already unlocked element. */
 function restart(){halt();initialReady=initialize()}
 /** Phones (manual host): the viewing stopped — nothing of it survives, nothing is prepared afterwards. */
-function halt(){generation++;preStarted=false;settledSent=false;clearTimer();const done=finish;finish=null;done?.();cues=[];token='';prepared=null;played=new Set();ad.value=null;active.value=false;loading.value=false;playing.value=false;blocked.value=false;adMuted.value=false;warmingPre=null;clearTimeout(warmTimer);preroll.value='pending';tailFade=false;try{media.value?.pause()}catch{/* jsdom */}}
+function halt(){generation++;preStarted=false;settledSent=false;clearTimer();const done=finish;finish=null;done?.();cues=[];token='';prepared=null;played=new Set();ad.value=null;active.value=false;loading.value=false;playing.value=false;blocked.value=false;adMuted.value=false;warmingPre=null;clearTimeout(warmTimer);preroll.value='pending';tailFade=false;try{media.value?.pause();if(media.value)media.value.currentTime=0}catch{/* jsdom */}}
 /**
  * Phones: the ad <video> exists from the mount on (source-less until /ads/prepare answers), so the
  * viewer's Play tap can unlock it: `load()` under a user gesture lifts the element's «gesture
@@ -279,7 +281,7 @@ defineExpose({busy,active,playing,blocked,adMuted,preroll,tick,end,unlock,restar
 </script>
 <template>
  <div class="ad-playback-container" :class="{visible:layerOn,'is-mobile':mobile}" :aria-hidden="!layerOn" @click.stop>
-  <video v-if="ad || mobile" ref="media" :src="ad?.media_url || undefined" :crossorigin="mobile ? 'anonymous' : undefined" preload="auto" playsinline :muted="adMuted" :volume="1" :class="{preload:!active}" data-testid="ad-media" @canplay="onCanPlay" @canplaythrough="onCanPlay" @playing="onPlaying" @timeupdate="progress" @waiting="arm" @error="onMediaError" @ended="complete('completion')"></video>
+  <video v-if="ad || mobile" ref="media" :src="ad?.media_url || undefined" :crossorigin="mobile ? 'anonymous' : undefined" preload="auto" playsinline :muted="adMuted" :volume="1" :class="{preload:!active}" data-testid="ad-media" @canplay="onCanPlay" @canplaythrough="onCanPlay" @playing="onPlaying" @timeupdate="progress" @waiting="() => arm()" @error="onMediaError" @ended="complete('completion')"></video>
   <div v-if="loading && !covered" class="ad-loading">Загрузка рекламы…</div>
   <div v-if="active" class="ad-label" role="status">Реклама · <span class="ad-wide">осталось </span>{{remaining}} сек</div>
   <button v-if="blocked" class="ad-play" @click="play">Продолжить просмотр рекламы</button>

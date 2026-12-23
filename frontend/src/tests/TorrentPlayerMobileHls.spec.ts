@@ -82,7 +82,7 @@ describe('TorrentPlayer mobile HLS', () => {
     expect(w.get('video.torrent-video').attributes('src')).toBeUndefined()
     expect(hlsState.instances).toHaveLength(1)
     const hls = hlsState.instances[0]
-    expect(hls.options).toEqual({ enableWorker: true, lowLatencyMode: false, backBufferLength: 60, maxBufferLength: 30, startPosition: -1 })
+    expect(hls.options).toEqual({ enableWorker: true, lowLatencyMode: false, backBufferLength: 60, maxBufferLength: 24, fragLoadingTimeOut: 36_000, fragLoadingMaxRetry: 2, startPosition: -1 })
     expect(hls.loadSource).toHaveBeenCalledWith(expect.stringContaining('/hls/token/main.m3u8?a=2&caps=ac3%2Ceac3'))
     expect(hls.attachMedia).toHaveBeenCalledWith(video)
     w.unmount()
