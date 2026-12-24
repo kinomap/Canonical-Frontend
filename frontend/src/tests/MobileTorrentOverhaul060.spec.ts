@@ -7,7 +7,7 @@
  * - createSeekGuard isolates HLS seeking from frozen-frame failover (10 s seekGrace + readyState < 3) and from
  *   ticket-killing StreamRecovery refreshes (at most 1 gentle in-place retry, then non-destructive seek-toast);
  * - AdPlaybackContainer manual mobile path resets currentTime=0 on halt/restart and uses 10 s start watchdog;
- * - Android hls.js config uses fragLoadingTimeOut: 36_000, fragLoadingMaxRetry: 2, maxBufferLength: 24.
+ * - Android hls.js config uses maxBufferLength: 24 (0.6.1: explicit fragLoadPolicy instead of fragLoading* knobs).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
@@ -81,7 +81,7 @@ describe('0.6.0 mobileStageFlow: intro pending cap & createSeekGuard', () => {
     t = 7000; expect(gate.decide(input)).toBe('to-film')
   })
 
-  it('createSeekGuard silences frozen detection during seeking, 10 s grace, and readyState < 3; allows 1 retry per target', () => {
+  it('createSeekGuard silences frozen detection during seeking, 10 s grace, and readyState < 3 (0.6.1: no retry budget of its own)', () => {
     let now = 1000
     const g = createSeekGuard(SEEK_GRACE_MS, () => now)
     expect(g.active).toBe(false)
@@ -92,9 +92,7 @@ describe('0.6.0 mobileStageFlow: intro pending cap & createSeekGuard', () => {
     g.start(120)
     expect(g.seeking).toBe(true)
     expect(g.suppressFrozen({ seeking: false, readyState: 2 })).toBe(true)
-    expect(g.allowRetry(120)).toBe(true)
-    expect(g.allowRetry(120.5)).toBe(false)        // second stall at same target -> toast, no retry
-    expect(g.allowRetry(300)).toBe(true)           // new seek target gets its own 1 gentle retry
+    expect('allowRetry' in g).toBe(false)          // 0.6.1 WEB-1f: the player's one owned recovery handles a slow seek
 
     g.landed()
     expect(g.seeking).toBe(false)
@@ -183,7 +181,7 @@ describe('0.6.0 TorrentPlayer mobile: no silent intro freeze & seek isolated fro
     await flushPromises()
     expect(api.playbackTicket).toHaveBeenCalledTimes(1)
 
-    // User seeks to 600 s: at 45 s recovery runs 1 gentle in-place retry (30 s load limit -> fails at ~76 s -> seek-toast)
+    // User seeks to 600 s: 0.6.0 ran 1 gentle in-place retry then a seek-toast; 0.6.1 ends at 65 s with a network notice
     cur = 600
     Object.defineProperty(v, 'readyState', { value: 1, configurable: true })
     await w.get('video[data-testid="stage-film"]').trigger('seeking')
@@ -196,12 +194,17 @@ describe('0.6.0 TorrentPlayer mobile: no silent intro freeze & seek isolated fro
     // Critical 0.6.0 invariants: STILL only 1 playbackTicket call (0 refresh, 0 failover_from, 0 session kill!)
     expect(api.playbackTicket).toHaveBeenCalledTimes(1)
     expect(w.find('[data-testid="playback-unavailable"]').exists()).toBe(false)
-    expect(w.find('[data-testid="seek-toast"]').exists()).toBe(true)
+    // 0.6.1 (TZ sections 2/5): a seek that never lands is no longer left frozen behind a toast. One final limit of
+    // 65 s from the gesture ends in an honest network notice with «Повторить» on the same source.
+    expect(w.text()).toContain('Воспроизведение прервалось')
+    expect(w.text()).toContain('Повторить')
   })
 
   it('Android hls.js timeouts and AdPlaybackContainer manual reset/watchdog are wired in source', () => {
-    expect(playerSource).toContain('fragLoadingTimeOut: 36_000')
-    expect(playerSource).toContain('fragLoadingMaxRetry: 2')
+    // 0.6.1 (TZ section 5): the legacy fragLoading* knobs gave way to an explicit fragLoadPolicy.
+    expect(playerSource).not.toContain('fragLoadingTimeOut')
+    expect(playerSource).toContain('maxTimeToFirstByteMs: 50_000')
+    expect(playerSource).toContain('maxLoadTimeMs: 65_000')
     expect(playerSource).toContain('maxBufferLength: 24')
     expect(adSource).toContain('START_WATCHDOG_MS=10000')
     expect(adSource).toContain('media.value.currentTime=0')

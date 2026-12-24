@@ -179,17 +179,22 @@ function destroyHls() {
 const HLS_LANDING_SLACK_S = 3
 let hlsLanding: { at: number; tries: number } | null = null
 /**
- * Phones (TZ «mobile Safari» Block 4 п.2): when the player itself last moved `currentTime` (landing, reopen,
- * nudge). A `seeking` outside this window is the viewer's own seek: the landing guard then stops pulling the
- * film back to the old second.
+ * Phones (TZ «mobile Safari» Block 4 п.2; 0.6.1 WEB-1f): the second the player itself last moved `currentTime` to
+ * (landing, reopen, nudge). Only the next `seeking` AT that second is the player's own; any other `seeking` is the
+ * viewer's, also within the same second (no blind time window): the landing guard then stops pulling the film back.
  */
-let ownSeekAt = -Infinity
-const OWN_SEEK_MS = 1000
-function markOwnSeek() { ownSeekAt = Date.now() }
+let ownSeekTo: number | null = null
+function markOwnSeek(at: number) { ownSeekTo = Number.isFinite(at) ? at : null }
+/** Consumes the mark: true only for the `seeking` the player's own `currentTime` set caused. */
+function isOwnSeeking(v: HTMLVideoElement): boolean {
+  const at = ownSeekTo
+  ownSeekTo = null
+  return at !== null && Number.isFinite(v.currentTime) && Math.abs(v.currentTime - at) <= 1
+}
 function resumeAfterSourceChange(el: HTMLVideoElement, at: number, wasPlaying: boolean) {
   hlsLanding = at > 0 ? { at, tries: 0 } : null
   const resume = () => {
-    if (at > 0) { markOwnSeek(); try { el.currentTime = at } catch { /* seek once metadata is available */ } }
+    if (at > 0) { markOwnSeek(at); try { el.currentTime = at } catch { /* seek once metadata is available */ } }
     if (wasPlaying) void el.play().catch(() => {})
   }
   el.addEventListener('loadedmetadata', resume, { once: true })
@@ -201,7 +206,7 @@ function checkHlsLanding(el: HTMLVideoElement) {
   if (el.seeking || el.readyState < 2) return
   if (Math.abs(el.currentTime - landing.at) <= HLS_LANDING_SLACK_S || landing.tries >= 2) { hlsLanding = null; return }
   landing.tries += 1
-  markOwnSeek()
+  markOwnSeek(landing.at)
   try { el.currentTime = landing.at } catch { hlsLanding = null }
 }
 /** The voice the props ask for: the HLS ordinal on the phone's HLS path, else the progressive `?a=N`. */
@@ -403,17 +408,6 @@ const seekLoading = ref(false)
 const seekIndicator = createSeekIndicator((on) => { seekLoading.value = on })
 /** 0.6.0 phones: isolates HLS seeking from frozen-frame failover and ticket-killing refreshes. */
 const seekGuard = createSeekGuard()
-const seekToast = ref('')
-let seekToastTimer: ReturnType<typeof setTimeout> | undefined
-function showSeekToast(message = 'Фрагмент загружается слишком долго — попробуйте перемотать ещё раз') {
-  clearTimeout(seekToastTimer)
-  seekToast.value = message
-  seekToastTimer = setTimeout(() => { seekToast.value = '' }, 6000)
-}
-function clearSeekToast() {
-  clearTimeout(seekToastTimer); seekToastTimer = undefined
-  seekToast.value = ''
-}
 /** 0.6.0 phones: bounded re-check after MIN_INTRO_MS if ad plan/prepare is still 'pending'. */
 let adPendingCap: ReturnType<typeof setTimeout> | undefined
 function onWaiting() { if (mobile && filmPlayed) seekIndicator.wait() }
@@ -525,8 +519,25 @@ async function loadAndroidHls(url: string, id: number, resume = 0): Promise<bool
       lowLatencyMode: false,
       backBufferLength: 60,
       maxBufferLength: 24,
-      fragLoadingTimeOut: 36_000,
-      fragLoadingMaxRetry: 2,
+      // 0.6.1 (WEB-1, TZ section 5): explicit modern load policies instead of the legacy fragLoading* knobs. A cold
+      // torrent segment may take up to 45 s at the node: TTFB 50 s, one request at most 65 s (the web final limit),
+      // and one bounded cycle of up to 4 requests (pauses 1/2/4 s) so 504,504,504,200 passes without a new Hls.
+      fragLoadPolicy: {
+        default: {
+          maxTimeToFirstByteMs: 50_000,
+          maxLoadTimeMs: 65_000,
+          timeoutRetry: { maxNumRetry: 1, retryDelayMs: 1_000, maxRetryDelayMs: 1_000 },
+          errorRetry: { maxNumRetry: 3, retryDelayMs: 1_000, maxRetryDelayMs: 4_000, backoff: 'exponential' },
+        },
+      },
+      manifestLoadPolicy: {
+        default: {
+          maxTimeToFirstByteMs: 20_000,
+          maxLoadTimeMs: 30_000,
+          timeoutRetry: { maxNumRetry: 1, retryDelayMs: 1_000, maxRetryDelayMs: 1_000 },
+          errorRetry: { maxNumRetry: 2, retryDelayMs: 1_000, maxRetryDelayMs: 4_000, backoff: 'exponential' },
+        },
+      },
       startPosition: resume > 0 ? resume : -1,
     })
     activeHls = hls as unknown as HlsInstanceLike
@@ -608,7 +619,8 @@ function iosProgressiveOk(): boolean {
 /** iOS (Блок Г п.2.3): after 422 / 503 / 504 (or no HLS slot) a progressive MKV / TS / AVI never goes into <video>. */
 function refuseProgressive(status: number, reason?: string | null) {
   stopPlayback()
-  if (status === 422) issue.value = { kind: 'format', stopped: true }
+  // 0.6.1 (WEB-2, TZ section 4): 422 = the node could not index / prepare this file, not an unsupported format.
+  if (status === 422) issue.value = { kind: phoneUi ? 'no-index' : 'format', stopped: true }
   // 0.5.7.12 phones: one honest screen inside the stage — a really loaded node (busy) vs a slow / failed start
   // (timeout), never the old «Режим для телефона сейчас занят» text over the poster.
   else if (phoneUi) issue.value = { kind: hlsStartIssue(status, reason), stopped: true }
@@ -623,7 +635,9 @@ function startHlsProbe(url: string, id: number) {
   const controller = new AbortController()
   hlsProbeAbort = controller
   void probeHlsStart(url, controller.signal).then((result) => {
-    if (id !== launchId || controller.signal.aborted) return
+    // 0.6.1 WEB-1d: the startup probe belongs to the start only — an answer that arrives after the first frame
+    // never stops, refuses or fails over a film that already played (TZ section 4: «стартовый probe»).
+    if (id !== launchId || controller.signal.aborted || filmPlayed) return
     if (result.state === 'ready') { flow.firstBytes('hls'); allowAdPrepare('hls-probe'); handoff(); return }
     if (result.state !== 'failed' || !result.status) return
     const progressiveOk = mobilePlatform.value !== 'ios' || iosProgressiveOk()
@@ -675,7 +689,8 @@ async function setTicketSource(ticket: PlaybackTicket, id: number, resume = 0, l
     hlsLanding = resume > 0 ? { at: resume, tries: 0 } : null
     usingHls.value = true
     streamUrl.value = url
-    if (mobile) startHlsProbe(url, id)
+    // 0.6.1 WEB-1d: no startup probe once the film played (a voice switch / fresh ticket mid-film is not a start).
+    if (mobile && !filmPlayed) startHlsProbe(url, id)
     if (loadAndroid && mobilePlatform.value === 'android') {
       await nextTick()
       const loaded = await loadAndroidHls(url, id, resume)
@@ -857,11 +872,14 @@ function showStartIssue(kind: 'busy' | 'timeout' | 'limit', message = '') {
   issueMessage.value = message
   issue.value = { kind, stopped: true }
 }
-const retryable = computed(() => phoneUi && !!issue.value && (issue.value.kind === 'busy' || issue.value.kind === 'timeout' || issue.value.kind === 'limit'))
-/** «Повторить» on that notice: the tap is a user gesture, the whole chain (intro, ticket, probe) runs again. */
+const retryable = computed(() => phoneUi && !!issue.value && ['busy', 'timeout', 'limit', 'network', 'no-index'].includes(issue.value.kind ?? ''))
+/** «Повторить» on that notice: the tap is a user gesture, the whole chain (intro, ticket, probe) runs again.
+ *  0.6.1: after the film was shown («network») it continues from that second on the same source, no intro. */
 function retryStart() {
+  const resumeHere = issue.value?.kind === 'network' && retryAt !== null && !!streamUrl.value
   issue.value = null
   issueMessage.value = ''
+  if (resumeHere) { retryNetwork(); return }
   void startPlayback()
 }
 function stopPlayback() {
@@ -901,7 +919,7 @@ function stopPlayback() {
   revealing = false
   clearTimeout(stageSafety)
   // Phones: nothing of this start survives the stop (warm-ups, watchers) — the next tap runs the whole chain again.
-  if (mobile) { releaseHold(); stopHlsPrewarm(); picture.reset(); clipEnded = false; introGate = null; phoneGate = null; hlsProbeAbort?.abort(); hlsProbeAbort = null; seekIndicator.clear(); seekGuard.reset(); clearSeekToast(); flow.end('stop'); adPrepareAllowed.value = false; adsRef.value?.halt?.() }
+  if (mobile) { releaseHold(); stopHlsPrewarm(); picture.reset(); clipEnded = false; introGate = null; phoneGate = null; hlsProbeAbort?.abort(); hlsProbeAbort = null; seekIndicator.clear(); seekGuard.reset(); flow.end('stop'); adPrepareAllowed.value = false; adsRef.value?.halt?.() }
   veil?.lift()
 }
 
@@ -936,6 +954,78 @@ const reconnecting = ref(false)
 /** The film really plays (intro / pre-roll handed over, frames moving): from now on it is recovered. */
 let filmPlayed = false
 let resumeAt: number | null = null
+/**
+ * 0.6.1 (WEB-1, TZ sections 2/4/5): a phone on HLS after the first frame owns every recovery IN PLACE.
+ * The viewer's explicit seek target is exact (−3 s only after a drop without a seek), a seek during a busy recovery
+ * wins at once, a paused viewer stays paused (frame only, no sound), no fresh ticket and no release switch happen
+ * on their own, and one final 65 s limit from the last gesture ends in an honest network notice with «Повторить».
+ */
+const OWNED_FINAL_MS = 65_000
+let ownedTarget: number | null = null
+let ownedSince = 0
+let ownedDeadline: ReturnType<typeof setTimeout> | undefined
+let resumePaused = false
+let retryAt: number | null = null
+function inPlaceHls(): boolean {
+  return phoneUi && usingHls.value && filmPlayed
+}
+function armOwnedDeadline() {
+  clearTimeout(ownedDeadline)
+  ownedSince = Date.now()
+  const id = launchId
+  ownedDeadline = setTimeout(() => {
+    ownedDeadline = undefined
+    if (id !== launchId || issue.value || (ownedTarget === null && !recovery.busy)) return
+    networkGiveUp(ownedTarget ?? recovery.position)
+  }, OWNED_FINAL_MS)
+}
+/** The viewer's own seek (also while a recovery is busy): exact target, new final limit, pause state kept. */
+function ownSeek(v: HTMLVideoElement, target: number) {
+  // no corrective seek to an older target survives the viewer's new one (P0.2 table: hlsLanding)
+  if (hlsLanding && Math.abs(hlsLanding.at - target) > 2) hlsLanding = null
+  ownedTarget = target
+  resumePaused = v.paused
+  armOwnedDeadline()
+  recovery.notePosition(target)
+  if (resumeAt !== null) resumeAt = target
+}
+const OWNED_LANDING_WINDOW_S = 30
+function ownedLanded(at: number, duration: number): boolean {
+  if (ownedTarget === null || !Number.isFinite(at)) return false
+  const end = Number.isFinite(duration) && duration > 0 ? duration : knownDuration
+  const pass = end > 0 ? Math.min(ownedTarget + 2, Math.max(ownedTarget, end - 0.5)) : ownedTarget + 2
+  return at >= pass && at <= ownedTarget + OWNED_LANDING_WINDOW_S
+}
+function releaseOwnership() {
+  ownedTarget = null
+  resumePaused = false
+  clearTimeout(ownedDeadline); ownedDeadline = undefined
+}
+/** Finite, honest outcome after the first frame: the same source stays, «Повторить» resumes from this second. */
+function networkGiveUp(at: number) {
+  logRecovery('hls recovery final', { position: Math.round(at) })
+  recovery.reset(at)
+  finishAttempt(false)
+  reconnecting.value = false
+  seekIndicator.clear()
+  hlsLanding = null
+  resumeAt = null
+  releaseOwnership()
+  retryAt = at
+  try { video.value?.pause() } catch { /* already stopped */ }
+  issueMessage.value = 'Не удалось загрузить видео с этой секунды: сеть или раздача не ответили вовремя. Нажмите «Повторить» — просмотр продолжится с того же места.'
+  issue.value = { kind: 'network', stopped: true }
+}
+function retryNetwork() {
+  const v = video.value
+  const at = retryAt ?? recovery.position
+  retryAt = null
+  if (!v) { void startPlayback(); return }
+  ownSeek(v, at)
+  resumePaused = false                         // the «Повторить» tap is a gesture: play with sound
+  if (recovery.trigger('error')) reconnecting.value = true
+  else networkGiveUp(at)
+}
 /** Longest duration the film announced: a browser shrinks it to the cut point on a dropped stream. */
 let knownDuration = 0
 let playingSourceId: string | null = null
@@ -957,32 +1047,21 @@ function logRecovery(event: string, detail: Record<string, unknown>) {
 async function runRecovery(attempt: RecoveryAttempt): Promise<RecoveryResult> {
   const id = launchId
   if (!streamUrl.value || !video.value || !props.tmdbId) return true
-  const target = resumeTarget(attempt)
-  // 0.6.0 phones on HLS: a slow seek NEVER requests a fresh ticket (that killed the live HLS session on the node
-  // via viewer_replaced and reset everything) and NEVER escalates into release failover. At most one gentle in-place
-  // retry at the same target, then a non-destructive toast leaving the film and session alive.
-  const seekActive = phoneUi && usingHls.value
-    && (attempt.reason === 'stall' || attempt.reason === 'seek_stall')
-    && (seekGuard.isSeeking(video.value) || attempt.reason === 'seek_stall')
-  if (seekActive) {
-    const v = video.value
-    if (!v || id !== launchId) return true
-    if (seekGuard.allowRetry(target)) {
-      reconnecting.value = true
-      logRecovery('hls seek gentle retry', { attempt: attempt.attempt, reason: attempt.reason, position: Math.round(target) })
-      const soft = await softHlsRecovery(v, { ...attempt, reason: 'stall' }, target, id)
-      reconnecting.value = false
-      if (soft === true || id !== launchId) return true
-    }
-    reconnecting.value = false
-    seekIndicator.clear()
-    showSeekToast()
-    return true
+  const inPlace = inPlaceHls()
+  const target = inPlace && ownedTarget !== null ? ownedTarget : resumeTarget(attempt)
+  if (inPlace) {
+    if (!ownedDeadline) armOwnedDeadline()
+    if (Date.now() - ownedSince >= OWNED_FINAL_MS) return 'final'
   }
+  // 0.6.1 WEB-1f (P0.2 table): one owner. The seekGuard only silences the frozen-frame detector while seeking; it
+  // has no retry budget and no «toast = done» outcome: a slow seek is recovered here like any drop (exact target,
+  // no fresh ticket after the first frame, the one 65 s final limit, then the honest network notice).
   reconnecting.value = true
   logRecovery('stream recovery', { attempt: attempt.attempt, reason: attempt.reason, position: Math.round(attempt.position), fresh: attempt.refresh })
   let freshTicket: PlaybackTicket | null = null
-  if (attempt.refresh) {
+  // 0.6.1: in place (phone HLS after the first frame) a fresh ticket is never taken on its own: only a confirmed
+  // lease / ticket loss would justify it, and the web player has no such signal; the same source is reattached.
+  if (attempt.refresh && !inPlace) {
     try {
       const choice = { ...(props.choice ?? {}), ...(playingSourceId ? { source_id: playingSourceId } : {}) }
       freshTicket = await requestPlaybackTicket(choice, target)
@@ -995,11 +1074,19 @@ async function runRecovery(attempt: RecoveryAttempt): Promise<RecoveryResult> {
   }
   const v = video.value
   if (!v || id !== launchId) return true
-  // Phones on HLS (TZ Block 4 п.2): a slow segment is never answered with v.load() (iOS) — that threw the film
-  // back to 0:00 and restarted the whole seek; the same element waits or is nudged instead.
-  if (mobile && usingHls.value && !freshTicket) {
-    const soft = await softHlsRecovery(v, attempt, target, id)
-    if (soft !== null) return soft
+  // Phones on iOS native HLS (TZ Block 4 п.2): a stall is never answered with v.load() — that threw the film back to
+  // 0:00 and restarted the whole seek; the same element is moved to the target instead and played again only when
+  // the viewer was playing. Everything else (a media error, an early end, an Android stall) reattaches the same
+  // source at the target below: one in-place path, no separate «still loading = done» outcome.
+  if (mobile && usingHls.value && !freshTicket && !usingAndroidHls.value && (attempt.reason === 'stall' || attempt.reason === 'seek_stall')) {
+    const settled = new Promise<boolean>((resolve) => { settleAttempt = resolve })
+    const limit = setTimeout(() => finishAttempt(false), RECOVERY_LOAD_LIMIT_MS)
+    markOwnSeek(target)
+    try { v.currentTime = target } catch { /* not seekable now */ }
+    if (!(inPlace && resumePaused)) { try { void (v.play() as Promise<void> | undefined)?.catch?.(() => {}) } catch { /* jsdom */ } }
+    const ok = await settled
+    clearTimeout(limit)
+    return id === launchId ? ok : true
   }
   resumeAt = target  // 0.4.10: a stuck seek reopens exactly at its target
   if (freshTicket) await setTicketSource(freshTicket, id, target, false)
@@ -1026,40 +1113,10 @@ async function runRecovery(attempt: RecoveryAttempt): Promise<RecoveryResult> {
   clearTimeout(limit)
   return ok
 }
-/**
- * Phones on HLS, without a reload (TZ «mobile Safari» Block 4 п.2):
- * - `seek_stall`: the node may need more than 20 s for a cold segment of a big release; the engine (AVPlayer /
- *   hls.js) is still fetching it, so the seek simply goes on (the general stall clock stays armed);
- * - `stall` on iOS native HLS: the same element is nudged at the last good second and played again.
- * null: not a soft case — the regular reopen runs (a media error, an early end, a fresh ticket, Android stall).
- */
-async function softHlsRecovery(v: HTMLVideoElement, attempt: RecoveryAttempt, target: number, id: number): Promise<RecoveryResult | null> {
-  if (attempt.reason === 'seek_stall') {
-    logRecovery('hls seek still loading', { attempt: attempt.attempt, position: Math.round(target), ready: v.readyState })
-    reconnecting.value = false
-    return true
-  }
-  if (attempt.reason !== 'stall' || usingAndroidHls.value) return null
-  const settled = new Promise<boolean>((resolve) => { settleAttempt = resolve })
-  const limit = setTimeout(() => finishAttempt(false), RECOVERY_LOAD_LIMIT_MS)
-  markOwnSeek()
-  try { v.currentTime = target } catch { /* not seekable now */ }
-  try { void (v.play() as Promise<void> | undefined)?.catch?.(() => {}) } catch { /* jsdom */ }
-  const ok = await settled
-  clearTimeout(limit)
-  return id === launchId ? ok : true
-}
 function giveUpRecovery(attempt: RecoveryAttempt) {
   logRecovery('stream recovery gave up', { attempts: attempt.attempt, reason: attempt.reason, position: Math.round(attempt.position) })
-  // 0.6.0 phones on HLS: a stuck seek never kills the playing session or triggers release failover.
-  if (phoneUi && usingHls.value
-    && (attempt.reason === 'stall' || attempt.reason === 'seek_stall')
-    && (seekGuard.isSeeking(video.value) || attempt.reason === 'seek_stall')) {
-    reconnecting.value = false
-    seekIndicator.clear()
-    showSeekToast()
-    return
-  }
+  // 0.6.1: after the first frame on HLS the release is never switched on its own: finite network notice instead.
+  if (inPlaceHls()) { networkGiveUp(ownedTarget ?? attempt.position); return }
   // 0.5.9 phones: this release is spent — the failover funnel tries another one (then the honest «unavailable»).
   if (phoneUi && playingSourceId && !failingOver) { void failover('recovery', attempt.position); return }
   // Explicit, never silent: the viewer sees why the film stopped and can start it again.
@@ -1076,9 +1133,10 @@ function resetRecovery() {
   reconnecting.value = false
   filmPlayed = false
   resumeAt = null
+  releaseOwnership()
+  retryAt = null
   knownDuration = 0
   seekGuard.reset()
-  clearSeekToast()
 }
 
 /**
@@ -1106,6 +1164,8 @@ function watchFrames(v: HTMLVideoElement) {
     onFrozen: () => {
       // 0.6.0: silence frozen-frame failover while seeking, during seekGrace (10 s) or while buffering (readyState < 3).
       if (id !== launchId || video.value !== v || launching.value || failingOver || seekGuard.suppressFrozen(v) || recovery.busy || adsRef.value?.busy || issue.value) return
+      // 0.6.1: a frozen picture after the first frame on HLS is recovered in place, never by a release switch.
+      if (inPlaceHls()) { if (recovery.trigger('stall')) reconnecting.value = true; return }
       void failover('frozen', Number.isFinite(v.currentTime) ? v.currentTime : 0)
     },
   })
@@ -1209,7 +1269,7 @@ function markFilmPlaying(v: HTMLVideoElement) {
 function onPlaying() {
   const v = video.value
   seekIndicator.clear()
-  if (phoneUi) { seekGuard.landed(); clearSeekToast() }
+  if (phoneUi) seekGuard.landed()
   onProgress()
   if (!v) return
   markFilmPlaying(v)
@@ -1221,14 +1281,16 @@ function onPause() {
 /** 0.4.10: a seek starts its own stall clock: one that never lands (cold torrent) reopens at the target. */
 function onSeeking() {
   const v = video.value
+  const viewers = !!v && !isOwnSeeking(v)
   // Phones on HLS: the viewer's own seek wins over the landing guard (it never pulls the film back).
-  if (mobile && usingHls.value && hlsLanding && Date.now() - ownSeekAt > OWN_SEEK_MS) hlsLanding = null
+  if (viewers && mobile && usingHls.value && hlsLanding) hlsLanding = null
+  // 0.6.1: the viewer's own seek is accepted at once, also during a busy recovery (TZ section 4).
+  if (v && viewers && inPlaceHls() && !issue.value && Number.isFinite(v.currentTime)) ownSeek(v, v.currentTime)
   if (!v || !filmPlayed || resumeAt !== null || recovery.busy) return
   // Phones on HLS: no 20 s seek clock (a cold segment of a big release may take longer on the node, and a
   // reopen would only restart the seek); the target becomes the resume point and seekGuard isolates the seek.
   if (mobile && usingHls.value) {
     seekGuard.start(v.currentTime)
-    clearSeekToast()
     recovery.notePosition(v.currentTime)
   } else recovery.noteSeeking(v.currentTime)
   if (mobile) seekIndicator.wait()
@@ -1236,7 +1298,11 @@ function onSeeking() {
 function onSeeked() {
   const v = video.value
   seekIndicator.clear()
-  if (phoneUi) { seekGuard.landed(); clearSeekToast() }
+  if (phoneUi) seekGuard.landed()
+  if (v && ownedTarget !== null && resumeAt === null && v.paused && v.readyState >= 2 && Math.abs(v.currentTime - ownedTarget) <= 2) {
+    if (settleAttempt) finishAttempt(true)
+    releaseOwnership()
+  }
   if (v && filmPlayed && resumeAt === null && !recovery.busy) recovery.noteSeeked(v.currentTime)
 }
 
@@ -1251,6 +1317,17 @@ function onVideoError() {
     // Native HLS that already played: reconnect below exactly like the progressive stream.
   }
   const code = video.value?.error?.code ?? 0
+  if (inPlaceHls()) {
+    // 0.6.1: after the first frame neither a decoder code nor a failed fallback is a format verdict, and the
+    // release is never switched on its own: the same source is reattached in place within the final limit.
+    if (settleAttempt) { finishAttempt(false); return }
+    if (recovery.busy) return
+    if (!ownedDeadline) { resumePaused = !!video.value?.paused; armOwnedDeadline() }
+    logRecovery('stream dropped', { reason: 'error', code, position: Math.round(ownedTarget ?? recovery.position) })
+    if (recovery.trigger('error')) { reconnecting.value = true; return }
+    networkGiveUp(ownedTarget ?? recovery.position)
+    return
+  }
   // A reopen in progress failed: the controller retries with backoff.
   if (settleAttempt) { finishAttempt(false); return }
   if (recovery.busy) return
@@ -1331,10 +1408,13 @@ function onMetadata() {
     // The reopened stream: back to the second the viewer was at, with sound (never through the intro).
     const at = resumeAt
     resumeAt = null
-    markOwnSeek()
-    try { v.currentTime = Number.isFinite(v.duration) && v.duration > 0 ? Math.min(at, Math.max(0, v.duration - 0.1)) : at } catch { /* not seekable yet */ }
+    const to = Number.isFinite(v.duration) && v.duration > 0 ? Math.min(at, Math.max(0, v.duration - 0.1)) : at
+    markOwnSeek(to)
+    try { v.currentTime = to } catch { /* not seekable yet */ }
     recovery.notePosition(at)
     if (adsRef.value?.busy) { finishAttempt(true); return }
+    // 0.6.1: a viewer who was paused gets the frame at the target and stays paused (no play(), no sound).
+    if (resumePaused && inPlaceHls()) { finishAttempt(true); return }
     playFilm(v, () => { v.muted = true; filmMuted.value = true; soundLocked.value = true; playFilm(v) })
     return
   }
@@ -1591,6 +1671,15 @@ function enableSound() {
 function onTime() {
   const v = video.value
   if (v && hlsLanding) checkHlsLanding(v)
+  // 0.6.1: the owned seek / recovery landed once the film moves from the target past target + 2 s (capped by the
+  // duration: a target in the last 2 s lands on the last frame). A stale old position reported before the new
+  // segment (600 s after a seek to 120 s) is not a landing.
+  if (v && ownedTarget !== null && !v.paused && v.readyState >= 3 && ownedLanded(v.currentTime, v.duration)) {
+    resumeAt = null
+    if (settleAttempt) finishAttempt(true)
+    releaseOwnership()
+    reconnecting.value = false
+  }
   onProgress()
   if (v) markFilmPlaying(v)
   // Phones: a seek / rebuffer that ended without «seeked» / «playing» (WebKit) is over when the element says so.
@@ -1617,7 +1706,11 @@ async function onEnded() {
   if (v && filmPlayed && !adsRef.value?.busy) {
     if (recovery.busy) return
     // «ended» long before the announced duration: the connection was cut, the film is not over.
-    const position = Math.max(recovery.position, Number.isFinite(v.currentTime) ? v.currentTime : 0)
+    // 0.6.1 WEB-1g: while the viewer's seek / recovery is owned its exact target is the position — a backward
+    // seek (600 -> 120) plus an early «ended» is never thrown forward to the old second nor taken as the end.
+    const position = inPlaceHls() && ownedTarget !== null
+      ? ownedTarget
+      : Math.max(recovery.position, Number.isFinite(v.currentTime) ? v.currentTime : 0)
     if (recovery.endedEarly(position, knownDuration)) {
       logRecovery('stream dropped', { reason: 'ended_early', position: Math.round(position), duration: Math.round(knownDuration) })
       if (recovery.trigger('ended_early')) { reconnecting.value = true; return }
@@ -1680,7 +1773,7 @@ function onStageTap() {
   if (!isPlayable.value) { emit('prestart'); return }
   void playInBrowser()
 }
-onBeforeUnmount(() => { veil?.dispose(); clearTimeout(veilGuard); clearTimeout(stageSafety); destroyHls(); clearTimeout(soundGuard); clearTimeout(adWait); clearTimeout(adReveal); clearTimeout(introHold); clearTimeout(adPendingCap); clearTimeout(seekToastTimer); releaseHold(); clearInterval(stallTimer); recovery.dispose(); finishAttempt(false) })
+onBeforeUnmount(() => { veil?.dispose(); clearTimeout(veilGuard); clearTimeout(stageSafety); destroyHls(); clearTimeout(soundGuard); clearTimeout(adWait); clearTimeout(adReveal); clearTimeout(introHold); clearTimeout(adPendingCap); releaseHold(); clearInterval(stallTimer); recovery.dispose(); finishAttempt(false) })
 onBeforeUnmount(() => { hlsProbeAbort?.abort(); seekIndicator.dispose(); stopFrames() })
 watch(pickedFatal, (on) => { if (on) stageLog('flow:fatal-on-pick', { surface: 'torrent', reason: phoneVerdict.value?.reason }) }, { immediate: true })
 /** 0.5.7.13: something runs on the stage (intro, ad or film) — the page's stage-nav guard is armed only then. */
@@ -1725,7 +1818,6 @@ defineExpose({ startPlayback, playInBrowser, stageActive })
           @timeupdate="onTime"
         />
         <div v-if="seekLoading && stage === 'film' && !issue" class="seek-wait" role="status" data-testid="seek-wait"><span class="launch-wait__dot"></span>Загрузка фрагмента…</div>
-        <div v-else-if="seekToast && stage === 'film' && !issue" class="seek-wait seek-toast" role="status" data-testid="seek-toast">{{ seekToast }}</div>
         <!-- 0.5.9 phones: the <video> is covered until its frames really move (never the raw crossed-out Play). -->
         <div v-if="phoneUi && stage === 'film' && !framesMoving" class="film-cover" role="status" aria-live="polite" data-testid="film-cover">
           <button v-if="tapToPlay" type="button" class="browser-play stage-play" data-testid="film-cover-play" aria-label="Смотреть" @click.stop="playTapped"><span class="stage-play__icon" aria-hidden="true"></span></button>

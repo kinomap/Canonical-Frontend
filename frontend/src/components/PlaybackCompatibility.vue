@@ -40,7 +40,9 @@ const props = withDefaults(defineProps<{
 }>(), { poster: undefined, codecs: '', voice: '', playing: '', issue: null, overlay: false, canBrowse: false, busy: false, status: '', error: '', pro: null, alternative: null, retry: false, message: '' })
 const emit = defineEmits<{ desktop: []; browser: []; close: []; retry: [] }>()
 /** 0.5.7.12 phones: a start that failed (load / timeout / account limit), not a format the phone cannot show. */
-const startIssue = computed(() => mobile && (props.issue === 'busy' || props.issue === 'timeout' || props.issue === 'limit'))
+// 0.6.1: «network» (the film was shown, then the next second never arrived) and «no-index» (422: the node could
+// not prepare this file) are temporary / preparation failures with «Повторить», never a format verdict.
+const startIssue = computed(() => mobile && ['busy', 'timeout', 'limit', 'network', 'no-index'].includes(props.issue ?? ''))
 
 /** Only the sound is named (AC-3, DTS…, no video codec): the browser shows the picture without sound. */
 const audioOnly = computed(() => !!props.codecs && /AC-3|DTS|TrueHD|PCM|FLAC|Layer II/.test(props.codecs) && !/HEVC|AV1|VC-1|MPEG-2|XviD|формат файла/.test(props.codecs))
@@ -50,6 +52,8 @@ const lead = computed(() => {
   if (mobile && props.issue === 'unavailable') return 'Эта раздача сейчас недоступна.'
   if (mobile && props.issue === 'busy') return 'Сервер для телефона сейчас перегружен — попробуйте через минуту.'
   if (mobile && props.issue === 'timeout') return props.message || 'Раздача слишком медленно отвечает — повторите попытку или выберите другое качество.'
+  if (mobile && props.issue === 'network') return props.message || 'Не удалось загрузить видео с этой секунды: сеть или раздача не ответили вовремя. Нажмите «Повторить» — просмотр продолжится с того же места.'
+  if (mobile && props.issue === 'no-index') return props.message || 'Эту раздачу не удалось подготовить для телефона. Повторите попытку позже или выберите другое качество.'
   if (mobile && props.issue === 'limit') return props.message || 'Превышен лимит одновременных просмотров на аккаунте. Остановите просмотр на другом устройстве.'
   if (audioOnly.value) return mobile
     ? `Аудиокодеки этого фильма не поддерживаются браузером телефона: ${props.codecs}. В браузере он пойдёт без звука — выберите другую раздачу или смотрите без звука.`
@@ -69,7 +73,7 @@ const lead = computed(() => {
 const voiceOnly = computed(() => !!props.voice && !props.codecs && !props.issue)
 const heading = computed(() => {
   if (voiceOnly.value) return 'Выбранная озвучка недоступна в браузере'
-  if (startIssue.value) return props.issue === 'limit' ? 'Слишком много одновременных просмотров' : props.issue === 'busy' ? 'Сервер для телефона занят' : 'Фильм не запустился'
+  if (startIssue.value) return props.issue === 'limit' ? 'Слишком много одновременных просмотров' : props.issue === 'busy' ? 'Сервер для телефона занят' : props.issue === 'network' ? 'Воспроизведение прервалось' : 'Фильм не запустился'
   return mobile ? 'Этот формат не воспроизводится в браузере телефона' : 'Фильм несовместим с вашим браузером'
 })
 /**
