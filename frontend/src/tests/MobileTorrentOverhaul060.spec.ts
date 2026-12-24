@@ -81,7 +81,7 @@ describe('0.6.0 mobileStageFlow: intro pending cap & createSeekGuard', () => {
     t = 7000; expect(gate.decide(input)).toBe('to-film')
   })
 
-  it('createSeekGuard silences frozen detection during seeking, 10 s grace, and readyState < 3; allows 1 retry per target', () => {
+  it('createSeekGuard silences frozen detection during seeking, 10 s grace, and readyState < 3 (0.6.1: no retry budget of its own)', () => {
     let now = 1000
     const g = createSeekGuard(SEEK_GRACE_MS, () => now)
     expect(g.active).toBe(false)
@@ -92,9 +92,7 @@ describe('0.6.0 mobileStageFlow: intro pending cap & createSeekGuard', () => {
     g.start(120)
     expect(g.seeking).toBe(true)
     expect(g.suppressFrozen({ seeking: false, readyState: 2 })).toBe(true)
-    expect(g.allowRetry(120)).toBe(true)
-    expect(g.allowRetry(120.5)).toBe(false)        // second stall at same target -> toast, no retry
-    expect(g.allowRetry(300)).toBe(true)           // new seek target gets its own 1 gentle retry
+    expect('allowRetry' in g).toBe(false)          // 0.6.1 WEB-1f: the player's one owned recovery handles a slow seek
 
     g.landed()
     expect(g.seeking).toBe(false)

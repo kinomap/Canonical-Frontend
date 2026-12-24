@@ -445,6 +445,7 @@ function onFilmError() {
   // A reopen in progress failed: the controller retries with backoff.
   if (settleAttempt) { lastErrorCode = code; finishAttempt(false); return }
   if (recovery.busy) return
+  if (filmPlayed && tgStuckAt.value !== null) return   // 0.6.1: the honest status with «Повторить» already stands
   if (recoverableMediaError(code, filmPlayed)) {
     lastErrorCode = code
     logRecovery('stream dropped', { reason: 'error', code, position: Math.round(recovery.position) })
@@ -516,7 +517,67 @@ let resumeAt: number | null = null
 let viewerPaused = false
 let resumePaused = false
 let seekTarget: number | null = null
-let ownSeekUntil = 0               // our own currentTime set on a reopen is not the viewer's seek
+// 0.6.1 WEB-1f: the second our own reopen moved currentTime to. Only the next `seeking` AT that second is ours; any
+// other one is the viewer's, also within the same second (no blind time window).
+let ownSeekTo: number | null = null
+function isOwnSeeking(v: HTMLVideoElement): boolean {
+  const at = ownSeekTo
+  ownSeekTo = null
+  return at !== null && Number.isFinite(v.currentTime) && Math.abs(v.currentTime - at) <= 1
+}
+/**
+ * 0.6.1 (TZ section 5, TG progressive): a separate, finite budget. From the viewer's seek or the start of a
+ * recovery the target frame has TG_TARGET_FRAME_MS to show up; without it the automatic wait ends — an honest
+ * status with «Повторить» at that very second (the pause kept, the intro never again).
+ */
+const TG_TARGET_FRAME_MS = 20_000
+const tgStuckAt = ref<number | null>(null)
+let tgBudget: { target: number; timer: ReturnType<typeof setTimeout> } | null = null
+function clearTargetBudget() {
+  if (tgBudget) clearTimeout(tgBudget.timer)
+  tgBudget = null
+}
+/** restart: a new command of the viewer (seek / «Повторить»); a system reopen inherits the running budget. */
+function armTargetBudget(target: number, restart: boolean) {
+  if (!filmPlayed || !Number.isFinite(target)) return
+  if (tgBudget && !restart) return
+  clearTargetBudget()
+  tgStuckAt.value = null
+  tgBudget = { target, timer: setTimeout(targetBudgetSpent, TG_TARGET_FRAME_MS) }
+}
+function targetFrameShown(v: HTMLVideoElement, target: number): boolean {
+  return !v.seeking && v.readyState >= 2 && resumeAt === null && Number.isFinite(v.currentTime)
+    && v.currentTime >= target - 2 && v.currentTime <= target + 30
+}
+function checkTargetBudget() {
+  const v = videoRef.value
+  if (tgBudget && v && targetFrameShown(v, tgBudget.target)) clearTargetBudget()
+}
+function targetBudgetSpent() {
+  const budget = tgBudget
+  tgBudget = null
+  const v = videoRef.value
+  if (!budget || !filmPlayed || !props.src || !v || targetFrameShown(v, budget.target)) return
+  logRecovery('target frame budget spent', { position: Math.round(budget.target), ready: v.readyState })
+  stageLog('film:tg-budget', { position: Math.round(budget.target), ready: v.readyState })
+  recovery.reset(budget.target)          // the pending / running attempt never reports back: no endless reconnect
+  recovery.setExpectPlaying(false)
+  finishAttempt(false)
+  reconnecting.value = false
+  resumeAt = null
+  seekIndicator.clear()
+  tgStuckAt.value = budget.target
+}
+/** «Повторить»: the same second, the same source, the viewer's pause kept (no intro, no new ticket by itself). */
+function retryTarget() {
+  const at = tgStuckAt.value
+  if (at === null || !props.src) return
+  tgStuckAt.value = null
+  seekTarget = at
+  recovery.reset(at)
+  armTargetBudget(at, true)
+  if (recovery.trigger('stall')) reconnecting.value = true
+}
 let lastErrorCode = 0
 /** Longest duration the film announced: a browser shrinks it to the cut point on a dropped stream. */
 let knownDuration = 0
@@ -536,6 +597,8 @@ function logRecovery(event: string, detail: Record<string, unknown>) {
 async function runRecovery(attempt: RecoveryAttempt): Promise<RecoveryResult> {
   const source = props.src
   if (!source || props.requested !== true || !videoRef.value) return true
+  // 0.6.1 TG budget spent: no automatic attempt until the viewer asks again («Повторить» / a new seek).
+  if (tgStuckAt.value !== null) { reconnecting.value = false; return true }
   reconnecting.value = true
   logRecovery('stream recovery', { attempt: attempt.attempt, reason: attempt.reason, position: Math.round(attempt.position), fresh: attempt.refresh })
   if (attempt.refresh && props.refreshStream) {
@@ -553,6 +616,7 @@ async function runRecovery(attempt: RecoveryAttempt): Promise<RecoveryResult> {
   if (!v || props.src !== source) return true
   resumeAt = seekTarget ?? resumeTarget(attempt)  // 0.4.10 / 0.6.1: the viewer's seek target is exact (no -3)
   resumePaused = viewerPaused
+  armTargetBudget(resumeAt, false)
   // Phones: the reason of every reopen is recorded (webkit-tg-seek-real-fix2 left 6 `ft: 0` samples with no trace).
   stageLog('film:recovery', { attempt: attempt.attempt, reason: attempt.reason, position: Math.round(attempt.position), resumeAt: Math.round(resumeAt), fresh: attempt.refresh })
   const settled = new Promise<boolean>((resolve) => { settleAttempt = resolve })
@@ -575,6 +639,9 @@ recovery.onGiveUp = giveUpRecovery
 function resetRecovery() {
   recovery.reset(0)
   finishAttempt(false)
+  clearTargetBudget()
+  tgStuckAt.value = null
+  ownSeekTo = null
   recoverySrc.value = null
   reconnecting.value = false
   filmPlayed = false
@@ -592,7 +659,7 @@ function leaseLost(): boolean {
   if (recovery.trigger('lease_lost')) reconnecting.value = true
   return true
 }
-onBeforeUnmount(() => { recovery.dispose(); finishAttempt(false) })
+onBeforeUnmount(() => { recovery.dispose(); finishAttempt(false); clearTargetBudget() })
 const isPlaying = ref(false)
 const currentTime = ref(0)
 const duration = ref(0)
@@ -678,6 +745,7 @@ function handleTimeUpdate() {
   }
   if (filmPlayed && resumeAt === null && !recovery.busy && !adsRef.value?.busy) recovery.noteProgress(videoRef.value.currentTime)
   if (settleAttempt && resumeAt === null && !videoRef.value.paused && videoRef.value.readyState >= 3) finishAttempt(true)
+  checkTargetBudget()
   if (!silentReported && !adsRef.value?.busy && sound.check(videoRef.value)) { silentReported = true; emit('codec-issue', 'audio') }
   // Phones: no picture only after 2.5 s of real playback on screen (never at loadedmetadata, TZ Block 2 п.3).
   if (phone && !silentReported && props.src && !adsRef.value?.busy && !introPlaying.value && !introShown.value && picture.check(videoRef.value)) { silentReported = true; emit('codec-issue', 'video') }
@@ -726,7 +794,7 @@ function unlockMedia(){
 // it, so the next viewing starts with a fresh context exactly like a cold page load (owner: SPA start crackled).
 if(mobileUi){onMounted(retainStageAudio);onBeforeUnmount(releaseStageAudio)}
 defineExpose({pause,resume,primeIntro,cancelPrimedIntro,leaseLost,unlockMedia})
-function handleSeeked(){seekIndicator.clear();if(videoRef.value&&!videoRef.value.ended)historyEnded=false;if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy)recovery.noteSeeked(videoRef.value.currentTime);void saveHistory()}
+function handleSeeked(){seekIndicator.clear();checkTargetBudget();if(videoRef.value&&!videoRef.value.ended)historyEnded=false;if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy)recovery.noteSeeked(videoRef.value.currentTime);void saveHistory()}
 // 0.4.10: a seek starts its own stall clock: one that never lands reopens the stream at the target.
 // Phones (0.5.7.9, same as TorrentPlayer on HLS): NO 20 s seek clock — a finger on the native scrubber fires many
 // seeks and a slow / paused landing is not a broken stream; the reopen (`v.load()` from byte 0) pulled the viewer back.
@@ -734,7 +802,10 @@ function handleSeeked(){seekIndicator.clear();if(videoRef.value&&!videoRef.value
 function handleSeeking(){
   // 0.6.1 (section 4): the viewer's own seek during a busy recovery / pending reopen wins at once.
   const sv=videoRef.value
-  if(sv&&filmPlayed&&Date.now()>=ownSeekUntil&&(recovery.busy||resumeAt!==null)&&Number.isFinite(sv.currentTime)&&(resumeAt===null||Math.abs(sv.currentTime-resumeAt)>0.5)){seekTarget=sv.currentTime;if(resumeAt!==null)resumeAt=seekTarget;recovery.notePosition(seekTarget)}
+  const viewers=!!sv&&!isOwnSeeking(sv)
+  // 0.6.1 TG budget: every seek of the viewer is a new command with its own 20 s for the target frame.
+  if(sv&&viewers&&filmPlayed&&Number.isFinite(sv.currentTime))armTargetBudget(sv.currentTime,true)
+  if(sv&&viewers&&filmPlayed&&(recovery.busy||resumeAt!==null)&&Number.isFinite(sv.currentTime)&&(resumeAt===null||Math.abs(sv.currentTime-resumeAt)>0.5)){seekTarget=sv.currentTime;if(resumeAt!==null)resumeAt=seekTarget;recovery.notePosition(seekTarget)}
   if(mobileUi&&filmPlayed&&!videoRef.value?.paused)seekIndicator.wait();adsRef.value?.tick();if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy){if(mobileUi)recovery.notePosition(videoRef.value.currentTime);else recovery.noteSeeking(videoRef.value.currentTime)}}
 function handleLoadedMetadata() {
   if (!videoRef.value) return
@@ -744,8 +815,9 @@ function handleLoadedMetadata() {
     // The reopened stream: back to the second the viewer was at, playing again (never through the intro).
     const v = videoRef.value, at = resumeAt
     resumeAt = null
-    ownSeekUntil = Date.now() + 1000
-    try { v.currentTime = Number.isFinite(v.duration) && v.duration > 0 ? Math.min(at, Math.max(0, v.duration - 0.1)) : at } catch { /* not seekable yet */ }
+    const to = Number.isFinite(v.duration) && v.duration > 0 ? Math.min(at, Math.max(0, v.duration - 0.1)) : at
+    ownSeekTo = to
+    try { v.currentTime = to } catch { /* not seekable yet */ }
     currentTime.value = v.currentTime
     recovery.notePosition(at)
     seekTarget = null
@@ -829,6 +901,7 @@ async function handleEnded() {
     if (recovery.busy) return
     if (recovery.endedEarly(position, knownDuration)) {
       logRecovery('stream dropped', { reason: 'ended_early', position: Math.round(position), duration: Math.round(knownDuration) })
+      if (tgStuckAt.value !== null) return             // 0.6.1: waiting for the viewer's «Повторить»
       if (recovery.trigger('ended_early')) { reconnecting.value = true; return }
       giveUpRecovery({ attempt: recovery.attemptsInWindow, reason: 'ended_early', position, refresh: false })
       return
@@ -1032,6 +1105,7 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="seekLoading && filmStage && !reconnecting" class="vp-seek-wait" role="status" data-testid="seek-wait"><span class="spinner"></span>{{ tr('Загрузка фрагмента…', 'Loading this part…') }}</div>
       <button v-if="soundBlocked && !introShown && !adsRef?.busy" type="button" class="vp-sound-chip" data-testid="film-sound-chip" @click.stop="restoreFilmSound">{{ tr('Звук выключен — нажмите', 'Sound is off — tap') }}</button>
+      <div v-if="tgStuckAt !== null && !reconnecting && !introShown && !introPlaying && !adsRef?.busy" class="vp-target-stuck" role="alert" data-testid="tg-target-stuck"><span>{{ tr('Этот фрагмент пока не загрузился', 'This part has not loaded yet') }}</span><button type="button" class="vp-target-retry" data-testid="tg-target-retry" @click.stop="retryTarget">{{ tr('Повторить', 'Retry') }}</button></div>
       <p v-if="reconnecting" class="reconnect-notice" role="status" data-testid="player-reconnecting">{{ tr('Связь прервалась — восстанавливаем воспроизведение…', 'Connection lost — resuming playback…') }}</p>
 
       <!-- Top gradient & title -->
@@ -1321,4 +1395,4 @@ input[type="range"].vol-slider::-webkit-slider-thumb {
 .vp-veil{position:absolute;inset:0;z-index:45;background:#000;opacity:0;pointer-events:none;transition-property:opacity;transition-timing-function:ease}
 .vp-veil.on{opacity:1}
 @media (prefers-reduced-motion:reduce){.vp-veil{transition:none}}
-.vp-sound-chip{position:absolute;top:12px;right:12px;z-index:31;display:inline-flex;align-items:center;gap:6px;border:1px solid #ffffff59;border-radius:999px;background:#111c;color:#fff;padding:7px 12px;font-family:inherit;font-weight:600;font-size:13px;line-height:1.2;cursor:pointer;max-width:calc(100% - 24px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.vp-sound-chip:before{content:'🔇';font-size:14px}.reconnect-notice{position:absolute;left:50%;bottom:96px;transform:translateX(-50%);z-index:31;background:#181818e6;color:#fff;padding:8px 14px;font-size:13px;border:1px solid #313131;border-radius:8px;pointer-events:none;white-space:nowrap;max-width:calc(100% - 24px);overflow:hidden;text-overflow:ellipsis}.history-save-notice{position:absolute;top:8px;left:8px;right:8px;z-index:30;background:#181818e6;color:#fff;padding:8px 12px;font-size:12px;border:1px solid #313131;border-radius:8px;pointer-events:none}.video-player-container.is-mobile-stage{max-width:none;border-radius:0;background:#000}.vp-seek-wait{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:33;display:flex;align-items:center;gap:8px;max-width:calc(100% - 24px);box-sizing:border-box;padding:6px 12px;border-radius:999px;background:rgba(7,11,14,.72);color:#fff;font-size:13px;line-height:1.3;pointer-events:none;white-space:nowrap}.vp-seek-wait .spinner{width:14px;height:14px;border-width:2px}</style>
+.vp-sound-chip{position:absolute;top:12px;right:12px;z-index:31;display:inline-flex;align-items:center;gap:6px;border:1px solid #ffffff59;border-radius:999px;background:#111c;color:#fff;padding:7px 12px;font-family:inherit;font-weight:600;font-size:13px;line-height:1.2;cursor:pointer;max-width:calc(100% - 24px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.vp-sound-chip:before{content:'🔇';font-size:14px}.reconnect-notice{position:absolute;left:50%;bottom:96px;transform:translateX(-50%);z-index:31;background:#181818e6;color:#fff;padding:8px 14px;font-size:13px;border:1px solid #313131;border-radius:8px;pointer-events:none;white-space:nowrap;max-width:calc(100% - 24px);overflow:hidden;text-overflow:ellipsis}.history-save-notice{position:absolute;top:8px;left:8px;right:8px;z-index:30;background:#181818e6;color:#fff;padding:8px 12px;font-size:12px;border:1px solid #313131;border-radius:8px;pointer-events:none}.video-player-container.is-mobile-stage{max-width:none;border-radius:0;background:#000}.vp-seek-wait{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:33;display:flex;align-items:center;gap:8px;max-width:calc(100% - 24px);box-sizing:border-box;padding:6px 12px;border-radius:999px;background:rgba(7,11,14,.72);color:#fff;font-size:13px;line-height:1.3;pointer-events:none;white-space:nowrap}.vp-seek-wait .spinner{width:14px;height:14px;border-width:2px}.vp-target-stuck{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:34;display:flex;align-items:center;gap:10px;max-width:calc(100% - 24px);box-sizing:border-box;padding:8px 12px;border-radius:12px;background:rgba(7,11,14,.86);color:#fff;font-size:13px;line-height:1.3}.vp-target-retry{border:1px solid #ffffff59;border-radius:999px;background:#fff;color:#111;padding:6px 12px;font-family:inherit;font-weight:600;font-size:13px;cursor:pointer;white-space:nowrap}</style>

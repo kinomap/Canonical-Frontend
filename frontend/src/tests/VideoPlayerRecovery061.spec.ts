@@ -30,12 +30,14 @@ async function playing() {
   wrappers.push(w)
   await vi.advanceTimersByTimeAsync(0)
   const el = w.get('video').element as HTMLVideoElement
-  const state = { time: 0, error: 0, paused: false, sets: [] as number[] }
+  const state = { time: 0, error: 0, paused: false, ready: 4, sets: [] as number[] }
   const load = vi.fn()
   const play = vi.fn(() => { state.paused = false; return Promise.resolve() })
   Object.defineProperties(el, {
     duration: { configurable: true, get: () => 5400 },
     paused: { configurable: true, get: () => state.paused },
+    readyState: { configurable: true, get: () => state.ready },
+    seeking: { configurable: true, get: () => state.ready < 2 },
     currentTime: { configurable: true, get: () => state.time, set: (v: number) => { state.time = v; state.sets.push(v) } },
     error: { configurable: true, get: () => (state.error ? { code: state.error } : null) },
     load: { configurable: true, value: load },
@@ -89,5 +91,65 @@ describe('TG VideoPlayer (0.6.1): reopen rules of section 4', () => {
     play.mockClear()
     await w.get('video').trigger('loadedmetadata')
     expect(play).toHaveBeenCalled()
+  })
+})
+
+
+// 0.6.1 TZ section 5 (STAGE-1-CONTINUE-TZ 2.2): a separate TG budget. Without the target frame 20 s after the viewer's
+// seek / the start of a recovery the automatic wait ends: an honest status with «Повторить» at the same second,
+// the pause kept, no intro again.
+describe('TG VideoPlayer (0.6.1): 20 s target-frame budget', () => {
+  const stuck = (w: any) => w.find('[data-testid="tg-target-stuck"]')
+
+  it('a paused seek without its frame for 20 s: honest status + «Повторить» at the same second, pause kept', async () => {
+    const { w, state, load, play } = await playing()
+    state.paused = true
+    await w.get('video').trigger('pause')
+    state.time = 1800
+    state.ready = 1
+    await w.get('video').trigger('seeking')
+    await vi.advanceTimersByTimeAsync(19_000)
+    expect(stuck(w).exists()).toBe(false)
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(stuck(w).exists()).toBe(true)
+    expect(stuck(w).find('[data-testid="tg-target-retry"]').exists()).toBe(true)
+    expect(w.findComponent({ name: 'CinemaIntro' }).exists()).toBe(false)
+    load.mockClear(); play.mockClear(); state.sets.length = 0
+    await stuck(w).get('button').trigger('click')
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(load).toHaveBeenCalledTimes(1)
+    state.ready = 2
+    await w.get('video').trigger('loadedmetadata')
+    expect(state.sets).toEqual([1800])
+    expect(play).not.toHaveBeenCalled()
+    expect(stuck(w).exists()).toBe(false)
+    expect(w.emitted('media-error')).toBeUndefined()
+  })
+
+  it('a reopen that brings no frame for 20 s stops the automatic attempts (no endless reconnect)', async () => {
+    const { w, state, load } = await playing()
+    state.error = 2
+    await w.get('video').trigger('error')
+    await vi.advanceTimersByTimeAsync(22_500)          // backoff 1 s + 20 s from the start of the reopen
+    expect(stuck(w).exists()).toBe(true)
+    expect(w.find('[data-testid="player-reconnecting"]').exists()).toBe(false)
+    const calls = load.mock.calls.length
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(load.mock.calls.length).toBe(calls)
+    expect(w.emitted('media-error')).toBeUndefined()
+  })
+
+  it('a frame that arrives within 20 s keeps the film going (guard)', async () => {
+    const { w, state } = await playing()
+    state.time = 1800
+    state.ready = 1
+    await w.get('video').trigger('seeking')
+    await vi.advanceTimersByTimeAsync(8_000)
+    state.ready = 4
+    await w.get('video').trigger('seeked')
+    state.time = 1801
+    await w.get('video').trigger('timeupdate')
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(stuck(w).exists()).toBe(false)
   })
 })

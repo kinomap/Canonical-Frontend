@@ -550,13 +550,13 @@ export function createFailoverFunnel(max = FAILOVER_ATTEMPTS) {
 /**
  * 0.6.0 (TZ torrent-player-overhaul-060): isolates mobile HLS seeking from startup failover and ticket-killing
  * session refreshes (`viewer_replaced`). While seeking or within `graceMs` after landing (or while `readyState < 3`),
- * frozen-frame failover is silenced and recovery performs at most one gentle in-place retry at the same position.
+ * frozen-frame failover is silenced. 0.6.1 WEB-1f: no retry budget of its own — after the first frame the player's
+ * single owned recovery context (exact target, one final limit) handles a slow seek.
  */
 export function createSeekGuard(graceMs = SEEK_GRACE_MS, now: () => number = () => Date.now()) {
   let seeking = false
   let postSeekBuffer = false
   let graceUntil = 0
-  let retriedAt: number | null = null
   return {
     get seeking() { return seeking },
     get active() { return seeking || postSeekBuffer || now() < graceUntil },
@@ -564,7 +564,6 @@ export function createSeekGuard(graceMs = SEEK_GRACE_MS, now: () => number = () 
       seeking = true
       postSeekBuffer = true
       graceUntil = now() + graceMs
-      if (retriedAt !== null && Math.abs(retriedAt - target) >= 2) retriedAt = null
       stageLog('seek:guard-start', { at: Math.round(target) })
     },
     landed() {
@@ -580,12 +579,6 @@ export function createSeekGuard(graceMs = SEEK_GRACE_MS, now: () => number = () 
       if (postSeekBuffer && (v?.readyState ?? 0) >= 3) postSeekBuffer = false
       return seeking || postSeekBuffer || now() < graceUntil
     },
-    allowRetry(target: number): boolean {
-      if (retriedAt !== null && Math.abs(retriedAt - target) < 2) return false
-      retriedAt = target
-      graceUntil = now() + graceMs
-      return true
-    },
-    reset() { seeking = false; postSeekBuffer = false; graceUntil = 0; retriedAt = null },
+    reset() { seeking = false; postSeekBuffer = false; graceUntil = 0 },
   }
 }

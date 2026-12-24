@@ -285,13 +285,15 @@ describe('VideoPlayer (0.4.9): a broken stream reopens at the same second, never
     expect(load).toHaveBeenCalledTimes(1)
   })
 
-  it('when the budget is spent the owner gets media-error, never a silent ended', async () => {
+  it('a reopen that never brings the frame ends in an honest status with «Повторить», never a silent ended', async () => {
+    // 0.6.1 (TZ section 5): TG has its own finite budget — 20 s from the start of the reopen — instead of six
+    // 30-second reopen attempts; the viewer sees the reason and retries at the same second.
     const { w, state } = await playing()
     state.error = 2
     await w.get('video').trigger('error')
-    // six reopen attempts, each failing again: then (and only then) the owner hears about it
     for (let i = 0; i < 6; i++) { await vi.advanceTimersByTimeAsync(30_000); await w.get('video').trigger('error') }
-    expect(w.emitted('media-error')).toHaveLength(1)
+    expect(w.find('[data-testid="tg-target-stuck"]').exists()).toBe(true)
+    expect(w.find('[data-testid="tg-target-retry"]').exists()).toBe(true)
     expect(w.emitted('ended')).toBeUndefined()
   })
 

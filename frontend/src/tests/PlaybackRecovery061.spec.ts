@@ -91,7 +91,7 @@ function issues(w: any): string[] {
 }
 
 /** Mounts the phone player, passes intro, presents the film at 10 -> 11 s. */
-async function presentFilm(ua = IPHONE) {
+async function presentFilm(ua = IPHONE, opts: { ticket?: Record<string, unknown> } = {}) {
   vi.useFakeTimers()
   device(ua)
   adRestarts.mockReset()
@@ -101,6 +101,7 @@ async function presentFilm(ua = IPHONE) {
     hls_available: true,
     source_id: 'src-a',
     expires_at: '2026-12-24T00:00:00Z',
+    ...(opts.ticket ?? {}),
   })
   const w = keep(mount(Player, {
     props: { access: true, accessError: false, kind: 'tv', tmdbId: 30877, ready: true, mobilePlaybackPath: hlsPath, sourceTitle: 'Brigada.S01E01.1080p.mkv' },
@@ -278,5 +279,110 @@ describe('T05 / WEB-1, WEB-2: reasons follow section 4', () => {
     const shown = issues(w)
     expect(shown.length).toBeGreaterThan(0)
     expect(shown.filter((k) => FORMAT_KINDS.includes(k))).toEqual([])
+  })
+})
+
+
+// ── Architect review gaps of 50de7bb (STAGE-1-CONTINUE-TZ section 2.2): WEB-1d, WEB-1g, WEB-1f ──────────────────────
+const stage = (ctx: { w: any }) => ctx.w.get('[data-testid="torrent-video-wrap"]').attributes('data-stage')
+async function frameAt(ctx: Awaited<ReturnType<typeof presentFilm>>, at: number, events = ['seeked', 'playing', 'timeupdate']) {
+  ctx.state.error = null
+  ctx.state.ready = 4
+  ctx.state.cur = at
+  for (const ev of events) await ctx.el.trigger(ev)
+  await flushPromises()
+}
+
+describe('T05 / WEB-1d: the startup probe never stops a film that already played', () => {
+  // A mid-film fresh HLS ticket (voice switch of a launch that started progressive) cannot be presented as a played
+  // film in jsdom (the progressive intro hand-over needs real media), so the guard is pinned on the source: the
+  // startup probe neither starts after the first frame nor acts on an answer that arrives after it.
+  it('the startup probe is guarded by the first frame at the call site and in its answer', async () => {
+    const player = (await import('@/components/TorrentPlayer.vue?raw')).default as string
+    expect(player).toMatch(/if \(mobile && !filmPlayed\) startHlsProbe\(url, id\)/)
+    const probe = player.slice(player.indexOf('function startHlsProbe('), player.indexOf('function startHlsProbe(') + 900)
+    expect(probe).toMatch(/if \(id !== launchId \|\| controller\.signal\.aborted \|\| filmPlayed\) return/)
+  })
+})
+
+describe('T04 / WEB-1g: a backward seek is never thrown forward again', () => {
+  it('600 -> 120 and a stale timeupdate / early ended: recovery at 120, never 597 / 600', async () => {
+    const ctx = await presentFilm()
+    ctx.state.cur = 600
+    await ctx.el.trigger('timeupdate')
+    await userSeek(ctx, 120)
+    // WebKit reports the old position once more before the new segment is there: that is not a landing at 120
+    ctx.state.cur = 600
+    ctx.state.ready = 4
+    await ctx.el.trigger('timeupdate')
+    await ctx.el.trigger('ended')
+    for (let i = 0; i < 4; i++) {
+      await vi.advanceTimersByTimeAsync(2_000)
+      await ctx.el.trigger('loadedmetadata')
+      await flushPromises()
+    }
+    expect(ctx.state.sets.filter((t) => Math.abs(t - 120) > 2)).toEqual([])
+    expect(stage(ctx)).toBe('film')
+    expect(api.playbackTicket).toHaveBeenCalledTimes(1)
+  })
+
+  it('a backward seek from the last minute plus an early ended is recovered at the target, not taken as the end', async () => {
+    const ctx = await presentFilm()
+    await ctx.el.trigger('loadedmetadata')        // duration 3000 known
+    ctx.state.cur = 2990
+    await ctx.el.trigger('timeupdate')
+    await userSeek(ctx, 120)
+    ctx.state.cur = 2990                         // the cut stream reports its old end
+    await ctx.el.trigger('ended')
+    await vi.advanceTimersByTimeAsync(2_000)
+    await flushPromises()
+    expect(stage(ctx)).toBe('film')
+    expect(ctx.w.find('video[data-testid="stage-film"]').exists()).toBe(true)
+    expect(ctx.state.sets.filter((t) => Math.abs(t - 120) > 2)).toEqual([])
+  })
+})
+
+describe('WEB-1f: one owner of the recovery after the first frame', () => {
+  it('a seek into the last 2 s lands on the last frame: no network notice 65 s later (target + 2 capped by duration)', async () => {
+    const ctx = await presentFilm()
+    await userSeek(ctx, 2999)
+    await frameAt(ctx, 2999)
+    ctx.state.cur = 2999.6
+    await ctx.el.trigger('timeupdate')
+    ctx.state.paused = true
+    await ctx.el.trigger('pause')
+    await vi.advanceTimersByTimeAsync(70_000)
+    await flushPromises()
+    expect(issues(ctx.w)).toEqual([])
+    expect(ctx.state.sets).toEqual([])
+  })
+
+  it('the player own currentTime set never swallows the viewer seek in the same second (no blind 1000 ms window)', async () => {
+    const ctx = await presentFilm()
+    await segmentError(ctx)                     // a drop at 11 s: reopen in place
+    await vi.advanceTimersByTimeAsync(1_000)
+    await flushPromises()
+    ctx.state.error = null
+    await ctx.el.trigger('loadedmetadata')      // the player sets currentTime back to its resume point itself
+    await flushPromises()
+    ctx.state.sets.length = 0
+    await vi.advanceTimersByTimeAsync(300)
+    await userSeek(ctx, 300)                    // the viewer, 300 ms later
+    await frameAt(ctx, 300, ['timeupdate', 'playing', 'timeupdate'])
+    await vi.advanceTimersByTimeAsync(1_000)
+    await ctx.el.trigger('timeupdate')
+    await flushPromises()
+    expect(ctx.state.sets.filter((t) => Math.abs(t - 300) > 2)).toEqual([])
+  })
+
+  it('the competing seek mechanisms are gone (simplification, not layering)', async () => {
+    const player = (await import('@/components/TorrentPlayer.vue?raw')).default as string
+    const tg = (await import('@/components/VideoPlayer.vue?raw')).default as string
+    const flow = (await import('@/lib/mobileStageFlow.ts?raw')).default as string
+    for (const gone of ['allowRetry', 'showSeekToast', 'seek-toast', 'softHlsRecovery', 'OWN_SEEK_MS', 'ownSeekAt', 'seekGuard.isSeeking']) {
+      expect(player.includes(gone), `TorrentPlayer.vue still has ${gone}`).toBe(false)
+    }
+    expect(tg.includes('ownSeekUntil'), 'VideoPlayer.vue still has the blind own-seek window').toBe(false)
+    expect(flow.includes('allowRetry'), 'createSeekGuard still has its own retry budget').toBe(false)
   })
 })
