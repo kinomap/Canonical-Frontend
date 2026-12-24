@@ -21,7 +21,7 @@ export type SilentIssue = CodecKind
  * hls_reason capacity / transcode_busy); 'timeout' = the release / node did not answer in time (504, 502, a network
  * drop, hls_reason stale_heartbeat / disabled); 'limit' = 409 CONCURRENT_STREAM_LIMIT.
  */
-export type CompatibilityIssue = 'container' | 'codec' | 'pixel' | 'video' | 'audio' | 'hls-video' | 'format' | 'unavailable' | 'busy' | 'timeout' | 'limit' | null
+export type CompatibilityIssue = 'container' | 'codec' | 'pixel' | 'video' | 'audio' | 'hls-video' | 'format' | 'unavailable' | 'busy' | 'timeout' | 'limit' | 'network' | 'no-index' | null
 
 type Hint = { re: RegExp; label: string; kind: CodecKind; mime: readonly string[]; audio?: string }
 

@@ -298,7 +298,9 @@ describe('0.5.9 phone stage, behaviour', () => {
     expect(film.attributes('controls')).toBeDefined()
   }, 15_000)
 
-  it('a frozen picture asks a new ticket with failover_from (mobile branch) and covers the stage again', async () => {
+  it('0.6.1: a frozen picture AFTER the first frame is recovered in place: no new ticket, no failover_from, same source', async () => {
+    // TZ playback-recovery-061 sections 2/4: after the first frame the release is never switched on its own
+    // (0.5.9 asked a failover ticket here); a picture that stays frozen ends in a network notice on the same source.
     const { w, film, engine } = await phoneStart([
       { stream_url: 'x', expires_at: 'x', hls_url: HLS_A, hls_available: true, source_id: 'src-a' },
       { stream_url: 'y', expires_at: 'y', hls_url: HLS_B, hls_available: true, source_id: 'src-b' },
@@ -306,16 +308,11 @@ describe('0.5.9 phone stage, behaviour', () => {
     await engineStarts(film, engine)
     await run(w, film, engine, 6000, true, () => film.attributes('controls') !== undefined)
     expect(film.attributes('controls')).toBeDefined()
-    await run(w, film, engine, 6000, false, () => api.playbackTicket.mock.calls.length >= 2)
-    expect(api.playbackTicket).toHaveBeenCalledTimes(2)
-    const [kind, tmdb, choice, , mobileOptions] = api.playbackTicket.mock.calls[1]
-    expect([kind, tmdb, choice]).toEqual(['movie', 87739, { source_id: 'src-a' }])
-    expect(mobileOptions).toMatchObject({ mobile_hls: true, failover_from: ['src-a'] })
-    expect(api.playbackTicket.mock.calls[0][4]?.failover_from).toBeUndefined()
-    await flushPromises()
-    expect(film.attributes('src')).toContain('token-b')
-    expect(w.find('[data-testid="film-cover"]').exists()).toBe(true)
-    expect(film.attributes('controls')).toBeUndefined()
+    await run(w, film, engine, 6000, false)
+    expect(api.playbackTicket).toHaveBeenCalledTimes(1)
+    expect(api.playbackTicket.mock.calls.every((call: any[]) => call[4]?.failover_from === undefined)).toBe(true)
+    expect(film.attributes('src') ?? '').not.toContain('token-b')
+    expect(w.find('[data-testid="playback-unavailable"]').exists()).toBe(false)
   }, 20_000)
 
   it('no live alternative (409) → the honest PlaybackUnavailable; «Повторить» runs a fresh start without failover_from', async () => {
@@ -326,8 +323,9 @@ describe('0.5.9 phone stage, behaviour', () => {
       { stream_url: 'x', expires_at: 'x', hls_url: HLS_A, hls_available: true, source_id: 'src-a' },
     ])
     await engineStarts(film, engine)
-    await run(w, film, engine, 6000, true, () => film.attributes('controls') !== undefined)
-    await run(w, film, engine, 6000, false, () => w.find('[data-testid="playback-unavailable"]').exists())
+    // 0.6.1: the funnel runs BEFORE the first frame (no moving frames within the 15 s film start limit); after the
+    // first frame a frozen picture is recovered in place and never reaches the failover funnel.
+    await run(w, film, engine, 18_000, false, () => w.find('[data-testid="playback-unavailable"]').exists())
     const notice = w.get('[data-testid="playback-unavailable"]')
     expect(notice.text()).toContain('Фильм сейчас не запускается')
     expect(notice.text()).toContain('других живых версий нет')
@@ -338,5 +336,5 @@ describe('0.5.9 phone stage, behaviour', () => {
     expect(w.find('[data-testid="playback-unavailable"]').exists()).toBe(false)
     expect(api.playbackTicket).toHaveBeenCalledTimes(3)
     expect(api.playbackTicket.mock.calls[2][4]?.failover_from).toBeUndefined()
-  }, 20_000)
+  }, 30_000)
 })

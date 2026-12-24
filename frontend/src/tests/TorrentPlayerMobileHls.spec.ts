@@ -82,7 +82,10 @@ describe('TorrentPlayer mobile HLS', () => {
     expect(w.get('video.torrent-video').attributes('src')).toBeUndefined()
     expect(hlsState.instances).toHaveLength(1)
     const hls = hlsState.instances[0]
-    expect(hls.options).toEqual({ enableWorker: true, lowLatencyMode: false, backBufferLength: 60, maxBufferLength: 24, fragLoadingTimeOut: 36_000, fragLoadingMaxRetry: 2, startPosition: -1 })
+    // 0.6.1 (TZ section 5): explicit fragLoadPolicy / manifestLoadPolicy replace the legacy fragLoading* knobs.
+    expect(hls.options).toMatchObject({ enableWorker: true, lowLatencyMode: false, backBufferLength: 60, maxBufferLength: 24, startPosition: -1 })
+    expect(hls.options.fragLoadingTimeOut).toBeUndefined()
+    expect(hls.options.fragLoadPolicy.default).toMatchObject({ maxTimeToFirstByteMs: 50_000, maxLoadTimeMs: 65_000, errorRetry: { maxNumRetry: 3, retryDelayMs: 1_000, maxRetryDelayMs: 4_000, backoff: 'exponential' } })
     expect(hls.loadSource).toHaveBeenCalledWith(expect.stringContaining('/hls/token/main.m3u8?a=2&caps=ac3%2Ceac3'))
     expect(hls.attachMedia).toHaveBeenCalledWith(video)
     w.unmount()
@@ -148,7 +151,7 @@ describe('TorrentPlayer mobile HLS', () => {
     w.unmount()
   })
 
-  it('a fresh recovery ticket keeps HLS and includes the resume second', async () => {
+  it('a repeated early EOF after the first frame reattaches the same HLS source at the resume second (0.6.1: no fresh ticket)', async () => {
     const w = await player()
     const video = w.get('video.torrent-video').element as HTMLVideoElement
     let time = 0
@@ -185,10 +188,10 @@ describe('TorrentPlayer mobile HLS', () => {
     await w.get('video.torrent-video').trigger('ended')
     await vi.advanceTimersByTimeAsync(2000)
     await flushPromises()
-    expect(api.playbackTicket).toHaveBeenLastCalledWith('movie', 42, { source_id: 'source' }, undefined, {
-      mobile_hls: true, needs_transcode: true, start_seconds: 117,
-    })
-    expect(hlsState.instances.at(-1).loadSource).toHaveBeenLastCalledWith(expect.stringContaining('/hls/fresh/main.m3u8?a=2&caps=ac3%2Ceac3&start=117'))
+    // 0.6.1 (TZ sections 2/4): after the first frame a fresh ticket is taken only for a confirmed lease / ticket loss;
+    // an early EOF is recovered in place on the same source, at position - 3 (no explicit seek here).
+    expect(api.playbackTicket).toHaveBeenCalledTimes(1)
+    expect(hlsState.instances.at(-1).loadSource).toHaveBeenLastCalledWith(expect.stringContaining('/hls/token/main.m3u8?a=2&caps=ac3%2Ceac3&start=117'))
     expect(hlsState.instances.at(-1).options.startPosition).toBe(117)
     expect(hlsState.instances.slice(0, -1).every((instance) => instance.destroy.mock.calls.length === 1)).toBe(true)
     w.unmount()

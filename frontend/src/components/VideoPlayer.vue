@@ -511,6 +511,12 @@ const reconnecting = ref(false)
 let filmPlayed = false
 /** Position to restore once the reopened stream has its metadata. */
 let resumeAt: number | null = null
+// 0.6.1 (TZ P0.1 item 5 / section 4): a reopen never plays unconditionally. The viewer's pause intent and own seek
+// target (also one made while a recovery is busy) are kept apart from the element state our reload changes.
+let viewerPaused = false
+let resumePaused = false
+let seekTarget: number | null = null
+let ownSeekUntil = 0               // our own currentTime set on a reopen is not the viewer's seek
 let lastErrorCode = 0
 /** Longest duration the film announced: a browser shrinks it to the cut point on a dropped stream. */
 let knownDuration = 0
@@ -545,7 +551,8 @@ async function runRecovery(attempt: RecoveryAttempt): Promise<RecoveryResult> {
   }
   const v = videoRef.value
   if (!v || props.src !== source) return true
-  resumeAt = resumeTarget(attempt)  // 0.4.10: a stuck seek reopens exactly at its target
+  resumeAt = seekTarget ?? resumeTarget(attempt)  // 0.4.10 / 0.6.1: the viewer's seek target is exact (no -3)
+  resumePaused = viewerPaused
   // Phones: the reason of every reopen is recorded (webkit-tg-seek-real-fix2 left 6 `ft: 0` samples with no trace).
   stageLog('film:recovery', { attempt: attempt.attempt, reason: attempt.reason, position: Math.round(attempt.position), resumeAt: Math.round(resumeAt), fresh: attempt.refresh })
   const settled = new Promise<boolean>((resolve) => { settleAttempt = resolve })
@@ -572,6 +579,9 @@ function resetRecovery() {
   reconnecting.value = false
   filmPlayed = false
   resumeAt = null
+  viewerPaused = false
+  resumePaused = false
+  seekTarget = null
   lastErrorCode = 0
   knownDuration = 0
 }
@@ -721,7 +731,11 @@ function handleSeeked(){seekIndicator.clear();if(videoRef.value&&!videoRef.value
 // Phones (0.5.7.9, same as TorrentPlayer on HLS): NO 20 s seek clock — a finger on the native scrubber fires many
 // seeks and a slow / paused landing is not a broken stream; the reopen (`v.load()` from byte 0) pulled the viewer back.
 // The target only becomes the resume point; the regular watchdog (45 s of a PLAYING film without progress) remains.
-function handleSeeking(){if(mobileUi&&filmPlayed&&!videoRef.value?.paused)seekIndicator.wait();adsRef.value?.tick();if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy){if(mobileUi)recovery.notePosition(videoRef.value.currentTime);else recovery.noteSeeking(videoRef.value.currentTime)}}
+function handleSeeking(){
+  // 0.6.1 (section 4): the viewer's own seek during a busy recovery / pending reopen wins at once.
+  const sv=videoRef.value
+  if(sv&&filmPlayed&&Date.now()>=ownSeekUntil&&(recovery.busy||resumeAt!==null)&&Number.isFinite(sv.currentTime)&&(resumeAt===null||Math.abs(sv.currentTime-resumeAt)>0.5)){seekTarget=sv.currentTime;if(resumeAt!==null)resumeAt=seekTarget;recovery.notePosition(seekTarget)}
+  if(mobileUi&&filmPlayed&&!videoRef.value?.paused)seekIndicator.wait();adsRef.value?.tick();if(videoRef.value&&filmPlayed&&resumeAt===null&&!recovery.busy){if(mobileUi)recovery.notePosition(videoRef.value.currentTime);else recovery.noteSeeking(videoRef.value.currentTime)}}
 function handleLoadedMetadata() {
   if (!videoRef.value) return
   duration.value = videoRef.value.duration
@@ -730,10 +744,13 @@ function handleLoadedMetadata() {
     // The reopened stream: back to the second the viewer was at, playing again (never through the intro).
     const v = videoRef.value, at = resumeAt
     resumeAt = null
+    ownSeekUntil = Date.now() + 1000
     try { v.currentTime = Number.isFinite(v.duration) && v.duration > 0 ? Math.min(at, Math.max(0, v.duration - 0.1)) : at } catch { /* not seekable yet */ }
     currentTime.value = v.currentTime
     recovery.notePosition(at)
-    if (adsRef.value?.busy) finishAttempt(true)
+    seekTarget = null
+    // 0.6.1: a paused viewer gets the frame at the second and stays paused (no play(), no sound).
+    if (adsRef.value?.busy || resumePaused) finishAttempt(true)
     else resilientPlay(v)
     return
   }
@@ -781,6 +798,7 @@ function handlePlaying() {
   // Phones: the film came up under the veil of the tap / episode switch (no intro, no ad): it lifts now.
   if (stagePrimed) liftForFilm()
   if (!introPlaying.value) filmPlayed = true
+  viewerPaused = false
   recovery.setExpectPlaying(true)
   if (settleAttempt && resumeAt === null) finishAttempt(true)
   mainPlayed=true;historyEnded=false;void saveHistory()
@@ -792,6 +810,8 @@ function handleCanPlay() {
 }
 
 function handlePause() {
+  // 0.6.1: only the viewer's pause counts as intent; the pause our own reload causes does not.
+  if (filmPlayed && !recovery.busy && resumeAt === null && !videoRef.value?.ended) viewerPaused = true
   void saveHistory()
   isPlaying.value = false
   recovery.setExpectPlaying(false)

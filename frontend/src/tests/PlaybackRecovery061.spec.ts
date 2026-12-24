@@ -129,6 +129,7 @@ async function presentFilm(ua = IPHONE) {
   await flushPromises()
   expect(api.playbackTicket).toHaveBeenCalledTimes(1)
   state.sets.length = 0
+  adRestarts.mockClear()                    // the start tap itself (re)plans the ads once; recoveries never may
   return { w, el, v, state }
 }
 
