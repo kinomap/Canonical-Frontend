@@ -253,7 +253,7 @@ class PlaybackMonitor:
 
     def update(self, values):
         now = self.clock()
-        self._last_sample = now
+        previous_sample, self._last_sample = self._last_sample, now
         old = self.snapshot
         pos, duration = _number(values.get('time-pos')), _number(values.get('duration'))
         aid, sid, volume = values.get('aid'), values.get('sid'), _number(values.get('volume'))
@@ -272,7 +272,10 @@ class PlaybackMonitor:
         if snap.seeking:
             target = snap.position if snap.position is not None else (op.target if op else None)
             if target is not None and (op is None or abs(target - op.target) > SEEK_NEW_TARGET_S):
-                op = SeekOperation(target=target, started_at=now, deadline=now + self.seek_limit_s)  # The command.
+                # The command came after the previous sample: count from there, so the managed exit is at most
+                # seek_limit_s after the command (never seek_limit_s plus a sampling interval).
+                started = previous_sample if 0.0 <= now - previous_sample <= 2 * self.sample_s else now
+                op = SeekOperation(target=target, started_at=started, deadline=started + self.seek_limit_s)
         elif op is not None and not snap.buffering:
             op = None  # Landed: playing on at the new second, or paused there with its frame decoded.
         # A time-pos change while the seek still waits (seeking, or the cache not yet filled) never moves the deadline.
