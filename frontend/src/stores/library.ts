@@ -1,6 +1,6 @@
 import { reactive, ref, watch, effectScope } from 'vue'
 import { useAuthStore } from './auth'
-import { libraryApi } from '@/api/library'
+import { libraryApi, type LibraryClient } from '@/api/library'
 import type { TorrentItem } from '@/api/torrents'
 import { ApiError } from '@/api/client'
 type Entry = {saved:boolean;loading:boolean;known:boolean;error:string}
@@ -36,12 +36,13 @@ export function useLibrary(){
     if(signedOut)return}
   }
  }
- async function toggle(item:TorrentItem):Promise<ToggleResult>{
+ /** `client` (0.6.3): `mobile` when a phone opens a title first (useTorrentWatch.addToLibrary); otherwise the 0.5.8 request. */
+ async function toggle(item:TorrentItem,client?:LibraryClient):Promise<ToggleResult>{
   if(guest.value)return 'login'
   const row=entry(item);if(row.loading)return 'ok'
   if(!row.known){ensure(item);return 'ok'}
   const version=epoch;row.loading=true;row.error=''
-  try{const result=await libraryApi.set(item.kind,item.tmdb_id,!row.saved);if(version!==epoch)return 'ok';row.saved=result.saved;revision.value++;return 'ok'}
+  try{const result=await (client&&!row.saved?libraryApi.set(item.kind,item.tmdb_id,true,'torrent',client):libraryApi.set(item.kind,item.tmdb_id,!row.saved));if(version!==epoch)return 'ok';row.saved=result.saved;revision.value++;return 'ok'}
   catch(error){if(version!==epoch)return 'ok'
    if(unauthorized(error)){guest.value=true;row.error='';return 'login'}
    row.error=error instanceof ApiError&&error.status===409?error.message:'Не удалось сохранить изменение. Попробуйте ещё раз.';return 'error'}

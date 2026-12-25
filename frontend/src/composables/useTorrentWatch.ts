@@ -309,6 +309,15 @@ export function sourceTracks(s: TorrentSource): SourceTrack[] {
   return tracks
 }
 
+/**
+ * 0.6.3 paired sources: «Смотреть» on a phone browser (never a Smart TV, a PC or the desktop player) tells the server
+ * `client: 'mobile'`, so the first preparation of a new title loads the light phone release first and the rich PC / TV
+ * release next in the background. PC / TV send nothing: the rich release first, its light phone pair next.
+ */
+export function libraryClientHint(mobile = isMobileBrowser(), tv = isSmartTvClient()): 'mobile' | undefined {
+  return mobile && !tv ? 'mobile' : undefined
+}
+
 /** The voice key of the track the browser sounds in this release (browserTrack; null: none / unknown). */
 export function leadVoiceKey(s: TorrentSource): string | null {
   const t = browserTrack(s)
@@ -1360,7 +1369,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     if (version === generation) schedule()
   }
 
-  /** «Смотреть» on a title nobody asked for yet: save it, the server starts the search. */
+  /** «Смотреть» on a title nobody asked for yet: save it, the server starts the search (0.6.3: a phone says so — libraryClientHint). */
   async function addToLibrary() {
     const target = item.value
     if (!target || busy.value) return
@@ -1370,7 +1379,8 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     busy.value = 'library'
     error.value = ''
     try {
-      await library.toggle(target)
+      const client = libraryClientHint()
+      await (client ? library.toggle(target, client) : library.toggle(target))
       const after = library.entry(target)
       if (after.saved) message.value = 'Добавлено в кинотеку — ищем раздачи'
       else if (after.error) error.value = after.error
