@@ -10,10 +10,14 @@ import { handleChunkLoadError } from './router/chunkReload'
 import { installTvDebugConsole } from './views/tv/tvDebugConsole'
 import { installScrollbarGutterVar } from './lib/scrollbarGutter'
 import { installMobileCompat } from './lib/mobileCompat'
+import { upgradeToHttps } from './lib/httpsUpgrade'
 import './style.css'
 import './styles/pageFrame.css'
 import './styles/showcase.css'
 import './styles/cinema-interior.css'
+
+// A public page opened over http leaves for https and never mounts (Secure cookies). /tv stays on http.
+const leavingForHttps = upgradeToHttps()
 
 // Vite reports failed preloads of lazy chunks/CSS here (stale build after redeploy).
 // During a route navigation the error is left to propagate to router.onError, which
@@ -37,7 +41,7 @@ if (window.location.pathname === '/tv' || window.location.pathname.startsWith('/
 
 // frontend/index.html flags TVs that cannot run this bundle (Orsay / NetCast / no ES modules or Proxy / Chrome < 64):
 // they keep the static "use the KINOSOTA Player TV bridge" notice and never mount the SPA.
-if (!(window as unknown as { __KINOSOTA_TV_LEGACY__?: boolean }).__KINOSOTA_TV_LEGACY__) {
+if (!leavingForHttps && !(window as unknown as { __KINOSOTA_TV_LEGACY__?: boolean }).__KINOSOTA_TV_LEGACY__) {
   const app = createApp(App)
   app.use(router)
   app.mount('#app')

@@ -56,6 +56,26 @@ class PublicEdgeZeroMedia(unittest.TestCase):
         self.assertEqual(self.config.count('__PUBLIC_HOST__'), 3)
         self.assertEqual(self.config.count('__BACKEND_WG_ADDRESS__'), 1)
 
+    def test_plain_http_redirects_viewers_but_keeps_tv_and_certbot(self):
+        http, https = servers(self.config)
+        redirect = 'location / { return 301 https://__PUBLIC_HOST__$request_uri; }'
+        self.assertEqual(http.count(redirect), 1)
+        self.assertEqual(http.count('return 301'), 1)
+        self.assertNotIn('return 301', https)
+        for kept in ('/.well-known/acme-challenge/ {', '= /tv {', '^~ /tv/ {', '/api/ {', '^~ /assets/ {',
+                     '^~ /cinema/ {', '/media/ {', '= /favicon.ico {', '= /favicon.svg {', '^~ /brand/ {'):
+            with self.subTest(kept=kept):
+                self.assertNotIn('return', block(http, http.index('location ' + kept)))
+        # HSTS would pin a TV browser to https and break the http://<host>/tv entry.
+        self.assertNotIn('strict-transport-security', self.config.lower())
+
+    def test_both_servers_deny_admin_and_internal(self):
+        for server in servers(self.config):
+            for path in ('= /admin', '^~ /admin/', '= /api/v1/admin', '^~ /api/v1/admin/',
+                         '= /api/v1/internal', '^~ /api/v1/internal/'):
+                with self.subTest(server=server[:40], path=path):
+                    self.assertEqual(server.count('location ' + path + ' { return 403; }'), 1)
+
     def test_there_is_no_media_cache_at_all(self):
         for forbidden in ('proxy_cache', 'intro_cache', 'slice', '$slice_range', '/var/cache/nginx'):
             with self.subTest(forbidden=forbidden):
