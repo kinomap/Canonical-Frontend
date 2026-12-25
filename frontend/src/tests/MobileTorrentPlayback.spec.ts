@@ -117,7 +117,7 @@ describe('torrent «Смотреть» on a phone',()=>{
   const w=await at([{...dtsSecond,file_name:'Film.2026.mkv'}])
   await pickVoice(w,'LeDoyen')
   await w.find('[data-testid="stage-play"]').trigger('click');await flushPromises()
-  expect(torrentPlaybackApi.playbackTicket).toHaveBeenCalledWith('movie',1,{source_id:'s-dts',season:null,episode:null},undefined,{mobile_hls:true,needs_transcode:true})
+  expect(torrentPlaybackApi.playbackTicket).toHaveBeenCalledWith('movie',1,{source_id:'s-dts',season:null,episode:null},undefined,{mobile_hls:true,needs_transcode:true,selection:'manual'})  // 0.6.1 SEL-1a: the viewer picked the voice
  })
 })
 
@@ -185,7 +185,7 @@ describe('Release 2: phones count the node\'s HLS as browser playback (TZ §1.B)
   expect(voiceItem('Дубляж')?.querySelector('[data-testid="audio-browser-badge"]')).toBeTruthy()
   expect(document.body.querySelector('[data-testid="audio-browser-silent"]')).toBeNull()
   await w.find('[data-testid="stage-play"]').trigger('click');await flushPromises()
-  expect(torrentPlaybackApi.playbackTicket).toHaveBeenCalledWith('movie',1,{source_id:'s-ac3',season:null,episode:null},undefined,{mobile_hls:true,needs_transcode:true})
+  expect(torrentPlaybackApi.playbackTicket).toHaveBeenCalledWith('movie',1,{source_id:'s-ac3',season:null,episode:null},undefined,{mobile_hls:true,needs_transcode:true,selection:'auto',audio_ordinal:1})  // 0.6.1 SEL-1a: nothing picked, the server decides
  })
  it('picking the AC-3 dub over the AAC lead takes HLS with that very track',async()=>{
   phone(ANDROID);mse()
@@ -194,7 +194,7 @@ describe('Release 2: phones count the node\'s HLS as browser playback (TZ §1.B)
   await pickVoice(w,'Дубляж')
   expect(document.body.querySelector('[data-testid="audio-browser-mismatch"]')).toBeNull()
   await w.find('[data-testid="stage-play"]').trigger('click');await flushPromises()
-  expect(torrentPlaybackApi.playbackTicket).toHaveBeenCalledWith('movie',1,{source_id:'s-ac3-aac',season:null,episode:null},undefined,{mobile_hls:true,needs_transcode:true})
+  expect(torrentPlaybackApi.playbackTicket).toHaveBeenCalledWith('movie',1,{source_id:'s-ac3-aac',season:null,episode:null},undefined,{mobile_hls:true,needs_transcode:true,selection:'manual'})  // 0.6.1 SEL-1a: the viewer picked the voice
  })
  it('the AAC voice of the same release stays progressive (no HLS slot spent)',async()=>{
   phone(ANDROID);mse()

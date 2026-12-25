@@ -92,6 +92,11 @@ export type PlaybackTicket = {
   episode?: number | null
   hls_url?: string | null
   hls_available?: boolean
+  /** 0.6.1 SEL-1a: only on an automatic phone start (`selection: 'auto'`): why the server kept / changed the release. */
+  selection?: 'auto'
+  selection_reason?: string
+  /** 0.6.1: the 1-based track of the planned voice in the release the server picked (`?a=N` of its HLS URL). */
+  audio_ordinal?: number | null
   /** 0.5.7.12 phones: why HLS is unavailable (capacity | transcode_busy | stale_heartbeat | disabled). */
   hls_reason?: 'capacity' | 'transcode_busy' | 'stale_heartbeat' | 'disabled' | string | null
 }
@@ -99,7 +104,11 @@ export type PlaybackTicket = {
  * Phones only (TorrentPlayer's mobile branch). 0.5.9 `failover_from`: at most 2 releases of this title that did not
  * move on this phone; the backend leaves them out of this ticket and only asks for their background re-check.
  */
-export type MobilePlaybackTicketOptions = { mobile_hls?: boolean; needs_transcode?: boolean; start_seconds?: number; failover_from?: string[] }
+export type MobilePlaybackTicketOptions = {
+  mobile_hls?: boolean; needs_transcode?: boolean; start_seconds?: number; failover_from?: string[]
+  /** 0.6.1 SEL-1a (phones + HLS only): 'auto' = the server picks; 'manual' = the viewer's own `source_id`. */
+  selection?: 'auto' | 'manual'; audio_ordinal?: number
+}
 export type DesktopLaunch = { launch_id: string; deep_link: string; expires_at: string }
 /** GET /torrents/desktop-launch/{id}: 0.5.0 adds contacted / attempts / error / terminal. */
 export type LaunchState = { opened: boolean; expired: boolean; contacted?: boolean; attempts?: number; error?: string | null; terminal?: boolean }

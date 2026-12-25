@@ -339,6 +339,21 @@ export function phonePlayablePick(
   const pick = phoneDecodablePick(auto, list, prefs)
   return lighterPhoneRelease(pick, list, prefs) ?? pick
 }
+/**
+ * 0.6.1 SEL-1a: a phone start the viewer did not choose goes to the server as `selection: 'auto'` and the SERVER
+ * picks the compatible release with the fastest first frame (one ranker: torrent_mobile_select). The page keeps only
+ * what the device alone knows: a video this phone decodes (phoneDecodablePick) and a release it can never open (a
+ * dead end: .ts / .avi …). The weight / speed re-sort of phonePlayablePick is no longer repeated here — except where
+ * the node's HLS does not serve the release on this phone: no `mobile_hls`, no server pick, the old rule stays.
+ */
+export function phoneAutoAnchor(
+  auto: TorrentSource | null, list: TorrentSource[], prefs: Prefs = {}, mobile = isMobileBrowser(),
+): TorrentSource | null {
+  if (!auto || !mobile) return auto
+  const pick = phoneDecodablePick(auto, list, prefs)
+  if (phoneNoIndex(pick) || !hlsSounds(pick)) return lighterPhoneRelease(pick, list, prefs) ?? pick
+  return pick
+}
 const videoRisk = (s: TorrentSource) => unsupportedCodecs(releaseName(s)).some((r) => r.kind === 'video')
 function phoneDecodablePick(auto: TorrentSource, list: TorrentSource[], prefs: Prefs): TorrentSource {
   // TZ «mobile player redesign» Block Б: a video codec this phone cannot decode (e.g. HEVC without a decoder)
@@ -576,6 +591,8 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
   const view = ref<TorrentSourcesView | null>(null)
   const loadError = ref(false)
   const selectedId = ref<string | null | undefined>(undefined)
+  /** 0.6.1 SEL-1a: the release the page itself re-picked for the episode (not the viewer's choice). */
+  const autoSelectedId = ref<string | null>(null)
   /** 0.5.7.12: the phone stage (never desktop, never the Smart TV portal) — the rules below apply only there. */
   const phone = mobile && !isSmartTvClient()
   /**
@@ -636,8 +653,15 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     const auto = (recommended ? list.find((s) => s.source_id === recommended) : undefined) ?? list.find((s) => s.default) ?? bestSource(list)
     if (!mobile) return auto
     const ep = season.value !== null && episode.value !== null ? { season: season.value, episode: episode.value } : null
-    return phonePlayablePick(auto, list, { language: language.value, episode: ep, episodeBytes: episodeBytesOf(ep) }, mobile)
+    return phoneAutoAnchor(auto, list, { language: language.value, episode: ep, episodeBytes: episodeBytesOf(ep) }, mobile)
   })
+  /**
+   * 0.6.1 SEL-1a: 'manual' once the viewer picked a release, a quality or a voice; 'auto' otherwise (the page
+   * recommendation, also when the page itself re-picked a release holding the episode).
+   */
+  const selection = computed<'auto' | 'manual'>(() =>
+    (selectedId.value !== undefined && selectedId.value !== autoSelectedId.value) || selectedQuality.value !== null || voicePicked.value
+      ? 'manual' : 'auto')
   /** Voice sent to the player: the user's pick when the source has it, Russian first otherwise. */
   const audioLanguage = computed<TorrentLanguage | null>(() => {
     const langs = selected.value?.languages ?? []
@@ -989,6 +1013,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     const alt = bestSource(offered.value.filter((s) => hasEpisode(s, e)), { quality: cur.quality, language: language.value, episode: e })
     if (alt && alt.source_id !== cur.source_id) {
       selectedId.value = alt.source_id
+      autoSelectedId.value = alt.source_id
       syncVoice(alt)
     }
   })
@@ -1096,6 +1121,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
   function choose(source: TorrentSource | null) {
     if (!source) return
     selectedId.value = source.source_id
+    autoSelectedId.value = null
     error.value = ''
     syncVoice(source)
     if (source.source_id && (source.state === 'candidate' || source.state === 'failed')) void prepare(source)
@@ -1500,7 +1526,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
 
   return reactive({
     view, loadError, selected, sources, stage, audioLanguage, activeLanguage, language, season, episode,
-    qualityOptions, languageOptions, voiceOptions, seasonOptions, episodeOptions, showEpisodes, currentEpisode, progress, action, choice, browserPlan, browserChoice, mobilePlaybackPath,
+    qualityOptions, languageOptions, voiceOptions, seasonOptions, episodeOptions, showEpisodes, currentEpisode, progress, action, choice, browserPlan, browserChoice, mobilePlaybackPath, selection,
     busy, message, error, installPrompt, playerSilent, selectedVoice, audioButtonLabel, proRequired, rebuildPending, toast, clearToast, mobile,
     phone, selectedQuality, phoneAlternative, readyAlternative, switchToReady,
     refresh, pickQuality, pickLanguage, pickVoice, pickSeason, pickEpisode, prepare, discover, restart, rebuild, addToLibrary, launch, retryLaunch, closeInstall, cancelLaunch,

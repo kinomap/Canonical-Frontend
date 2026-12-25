@@ -75,6 +75,11 @@ const props = withDefaults(defineProps<{
   audioOrdinal?: number | null
   /** R2 mobile-only path from useTorrentWatch; null for desktop and Smart TV clients. */
   mobilePlaybackPath?: MobilePlaybackSelection | null
+  /**
+   * 0.6.1 SEL-1a (phones on the node's HLS only): 'auto' = the viewer chose nothing, the server picks the compatible
+   * release with the fastest first frame; 'manual' = the viewer's own pick, never replaced. Desktop / TV: unused.
+   */
+  selection?: 'auto' | 'manual' | null
   /** Release name of the selected source: the codecs it names are checked against this browser. */
   sourceTitle?: string
   /**
@@ -211,7 +216,15 @@ function checkHlsLanding(el: HTMLVideoElement) {
 }
 /** The voice the props ask for: the HLS ordinal on the phone's HLS path, else the progressive `?a=N`. */
 function wantedOrdinal(): number | null | undefined {
-  return mobileHlsAllowed.value && props.mobilePlaybackPath?.mode === 'hls' ? props.mobilePlaybackPath.audioOrdinal : props.audioOrdinal
+  return mobileHlsAllowed.value && props.mobilePlaybackPath?.mode === 'hls' ? hlsOrdinal() : props.audioOrdinal
+}
+/**
+ * 0.6.1 SEL-1b: the ordinal of the planned voice in the release the server picked on an automatic start (its track
+ * order may differ from the page's release); null = the page's own plan. Kept for the re-tickets of that release.
+ */
+let ticketOrdinal: number | null = null
+function hlsOrdinal(): number | undefined {
+  return ticketOrdinal ?? props.mobilePlaybackPath?.audioOrdinal
 }
 /** The phone should be on HLS for the current voice (and this launch has not fallen back already). */
 function hlsWanted(): boolean {
@@ -257,6 +270,7 @@ async function switchMobileSource(el: HTMLVideoElement, at: number, wasPlaying: 
   if (id === launchId) { try { el.load() } catch { /* jsdom */ } }
 }
 watch(() => [props.audioOrdinal ?? null, props.mobilePlaybackPath?.mode ?? null, props.mobilePlaybackPath?.audioOrdinal ?? null, props.mobilePlaybackPath?.caps ?? null] as const, () => {
+  ticketOrdinal = null   // the viewer changed the voice: the page's plan again
   const el = video.value
   const current = streamUrl.value
   if (!el || !current) return
@@ -487,21 +501,30 @@ function validStartSeconds(seconds?: number | null): number | undefined {
   if (!Number.isFinite(seconds) || !seconds || seconds <= 0) return undefined
   return Math.min(86400, Math.max(1, Math.floor(seconds)))
 }
-function ticketMobileOptions(seconds?: number | null, failoverFrom?: string[] | null): MobilePlaybackTicketOptions | undefined {
+function ticketMobileOptions(seconds?: number | null, failoverFrom?: string[] | null, launch = false): MobilePlaybackTicketOptions | undefined {
   // 0.5.9: `failover_from` exists only in this mobile branch (phones; never desktop, TV or the Telegram player).
   const failover = phoneUi && failoverFrom?.length ? { failover_from: failoverFrom.slice(0, 2) } : {}
   if (!mobileHlsAllowed.value) return failover.failover_from ? failover : undefined
   const start = validStartSeconds(seconds)
   if (!hlsFallbackUsed.value && props.mobilePlaybackPath?.mode === 'hls') {
-    return { mobile_hls: true, needs_transcode: props.mobilePlaybackPath.needsTranscode, ...(start ? { start_seconds: start } : {}), ...failover }
+    // 0.6.1 SEL-1a: only a start / failover ticket says how the release was chosen; the re-tickets of the release
+    // already playing (reconnect, seek) pin it by its id, exactly as before.
+    const selection = launch && props.selection
+      ? { selection: props.selection, ...(props.selection === 'auto' ? { audio_ordinal: props.mobilePlaybackPath.audioOrdinal } : {}) }
+      : {}
+    return { mobile_hls: true, needs_transcode: props.mobilePlaybackPath.needsTranscode, ...(start ? { start_seconds: start } : {}), ...failover, ...selection }
   }
   return start || failover.failover_from ? { ...(start ? { start_seconds: start } : {}), ...failover } : undefined
 }
-function requestPlaybackTicket(choice: StreamChoice, seconds?: number | null, failoverFrom?: string[] | null): Promise<PlaybackTicket> {
-  const mobileOptions = ticketMobileOptions(seconds, failoverFrom)
+function requestPlaybackTicket(choice: StreamChoice, seconds?: number | null, failoverFrom?: string[] | null, launch = false): Promise<PlaybackTicket> {
+  const mobileOptions = ticketMobileOptions(seconds, failoverFrom, launch)
   return mobileOptions
     ? torrentPlaybackApi.playbackTicket(props.kind, props.tmdbId!, choice, undefined, mobileOptions)
     : torrentPlaybackApi.playbackTicket(props.kind, props.tmdbId!, choice)
+}
+/** 0.6.1 SEL-1b: the server's ordinal for the release it picked on an automatic start; null keeps the page's plan. */
+function autoTicketOrdinal(ticket: PlaybackTicket): number | null {
+  return ticket.selection === 'auto' && typeof ticket.audio_ordinal === 'number' && ticket.audio_ordinal > 0 ? ticket.audio_ordinal : null
 }
 async function loadAndroidHls(url: string, id: number, resume = 0): Promise<boolean> {
   const el = video.value
@@ -668,7 +691,7 @@ async function fallbackHlsToProgressive(id = launchId, status = 0): Promise<bool
   resumeAt = at > 0 ? at : null
   destroyHls()
   usingHls.value = false
-  const ordinal = props.mobilePlaybackPath?.audioOrdinal ?? props.audioOrdinal
+  const ordinal = hlsOrdinal() ?? props.audioOrdinal
   streamUrl.value = withAudio(ticket.stream_url, ordinal)
   await nextTick()
   if (id === launchId && el) { try { el.load() } catch { /* jsdom */ } }
@@ -684,7 +707,7 @@ async function setTicketSource(ticket: PlaybackTicket, id: number, resume = 0, l
     return
   }
   if (wantsHls && ticket.hls_available && ticket.hls_url) {
-    const url = withHlsOptions(ticket.hls_url, props.mobilePlaybackPath?.audioOrdinal, props.mobilePlaybackPath?.caps ?? '', resume)
+    const url = withHlsOptions(ticket.hls_url, hlsOrdinal(), props.mobilePlaybackPath?.caps ?? '', resume)
     resumeAt = resume > 0 ? resume : null
     hlsLanding = resume > 0 ? { at: resume, tries: 0 } : null
     usingHls.value = true
@@ -705,7 +728,7 @@ async function setTicketSource(ticket: PlaybackTicket, id: number, resume = 0, l
   destroyHls()
   usingHls.value = false
   if (resume > 0) resumeAt = resume
-  const ordinal = wantsHls ? props.mobilePlaybackPath?.audioOrdinal : props.audioOrdinal
+  const ordinal = wantsHls ? hlsOrdinal() : props.audioOrdinal
   streamUrl.value = withAudio(ticket.stream_url, ordinal)
 }
 /** Phones: the background HLS warm-up of this start (hlsPrewarm, autoplay refused), aborted by any stop. */
@@ -832,9 +855,10 @@ async function startPlayback(force = false) {
     streamError.value = 'Не удалось начать воспроизведение. Повторите попытку.'
   }, FILM_WAIT_LIMIT_MS)
   try {
-    const ticket = await requestPlaybackTicket(props.choice ?? {})
+    const ticket = await requestPlaybackTicket(props.choice ?? {}, undefined, undefined, true)
     // Closed, or another quality / voice / episode was picked meanwhile.
     if (id !== launchId) return
+    ticketOrdinal = autoTicketOrdinal(ticket)
     sound.reset()
     picture.reset()
     frames.reset()
@@ -1229,8 +1253,9 @@ async function failover(reason: string, at = 0): Promise<void> {
     hlsNotice.value = ''
     hlsLanding = null
     seekIndicator.clear()
-    const ticket = await requestPlaybackTicket(props.choice ?? {}, resume || null, from)
+    const ticket = await requestPlaybackTicket(props.choice ?? {}, resume || null, from, true)
     if (id !== launchId) return
+    ticketOrdinal = autoTicketOrdinal(ticket)
     sound.reset()
     picture.reset()
     ignoreSilent = false
