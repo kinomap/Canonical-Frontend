@@ -176,7 +176,7 @@ FILM_LOAD_DEFAULTS = (('start', 'none'), ('aid', 'auto'), ('sid', 'auto'))
 # prestart and the resync read the last pushed value, so no synchronous mpv_get_property (which waits for the core's
 # lock, tens of ms during a seek or a 60 fps decode) ever runs on the UI thread that also paints the picture.
 FILM_OBSERVED = ('time-pos', 'duration', 'pause', 'paused-for-cache', 'aid', 'sid', 'idle-active', 'seeking',
-                 'demuxer-cache-duration', 'demuxer-cache-idle')
+                 'demuxer-cache-duration', 'demuxer-cache-idle', 'volume')
 
 _GL_ORPHANS = []  # See CinemaView._orphan_gl.
 
@@ -926,6 +926,12 @@ class CinemaSurface(QObject):
         self._ad = None                 # Pre-roll of the launch on screen (expect_preroll / queue_preroll).
         self._ad_token = 0
         self._loaded_core = None
+        # 0.4.11 (DESK-1b): set by load_film(resume=...) for a reconnect of the film on screen. While set, present()
+        # never (re)opens the intro, no Pre-roll is asked for, and the film comes back with the viewer's pause and volume.
+        self.resume_point = None
+        # 0.4.11 (T11): this launch's intro / Pre-roll / film reached the screen. Survives _fail()/reset() so the launch
+        # continued elsewhere (external window, rebuilt surface) never replays a prestart the viewer already saw.
+        self.prestart_seen = False
         self._film_fade_from = FILM_VOLUME
         self.started = threading.Event()  # Set when the film plays or ends (CinemaEngine waits on it).
         self.dissolve = QVariantAnimation(self)
@@ -1108,6 +1114,7 @@ class CinemaSurface(QObject):
         self._close('ad')
         try:
             core = self._open('ad', AD_OPTIONS)
+            self.prestart_seen = True
             core.command('loadfile', ad['url'])
         except libmpv.MpvError as error:
             log.info('Pre-roll could not be prepared: %s', error)
@@ -1378,11 +1385,14 @@ class CinemaSurface(QObject):
         """Start (or keep) the intro; idempotent while a launch is on screen."""
         if self.phase == 'unavailable':
             return False
+        if self.resume_point is not None:
+            return True  # 0.4.11: a reconnect of the film is not a new launch: never the intro again.
         if self.phase in self.PLAYING or (self.phase != 'idle' and self._prestart_on_screen()):
             return True
         self.intro_choice = self._resolve_intro()
         self.presented_at = time.monotonic()
         self.intro_frame_at = None
+        self.prestart_seen = False  # A new launch.
         self._arm_intro_gate()
         choice = self.intro_choice
         self.view.set_poster(choice.first_frame if choice.enabled else None)
@@ -1397,13 +1407,18 @@ class CinemaSurface(QObject):
         self._watch_frames()
         return True
 
-    def load_film(self, url, options=()):
-        """Load the film paused and muted under the intro; the dissolve starts once it is ready."""
+    def load_film(self, url, options=(), *, resume=None):
+        """Load the film paused and muted under the intro; the dissolve starts once it is ready.
+
+        ``resume`` (0.4.11, DESK-1b): the explicit reconnect mode (a ``ResumePoint``). The film reloads in place at its
+        point: no ``present()``, so no intro and no Pre-roll come back (an intro still on screen before the first film
+        frame simply continues), and the dissolve keeps the viewer's pause and volume (``_begin_dissolve``)."""
         if self.phase == 'unavailable':
             raise RuntimeError(self.failure or 'Видеоповерхность недоступна')
         self.dissolve.stop()
         self.ready_timer.stop()
-        if 'intro' not in self.handles and self.phase not in self.PLAYING:
+        self.resume_point = resume
+        if resume is None and 'intro' not in self.handles and self.phase not in self.PLAYING:
             self.present()
             if self.phase == 'unavailable':  # present() failed (libmpv): never load a film on a dead surface.
                 raise RuntimeError(self.failure or 'Видеоповерхность недоступна')
@@ -1439,6 +1454,12 @@ class CinemaSurface(QObject):
         self._stage('load_film')
         film.command('loadfile', url, 'replace')
 
+    def begin_resume(self, point):
+        """0.4.11 (DESK-1b): a reconnect of this launch starts: from now on present() never reopens the intro (the
+        reconnect status may show the splash again before load_film(resume=...) runs)."""
+        if self.phase != 'unavailable':
+            self.resume_point = point
+
     def stop_film(self):
         """Stop the film (engine.stop); the intro, if still there, keeps playing."""
         self.dissolve.stop()
@@ -1450,6 +1471,7 @@ class CinemaSurface(QObject):
             except libmpv.MpvError:
                 pass
         self._film_alive, self._film_exit, self._film_reason = False, None, None
+        self.resume_point = None  # The next load is a new launch unless it says otherwise.
         self._set_menu_open(False)
         self.started.set()
         self.view.disarm('film')
@@ -1472,6 +1494,7 @@ class CinemaSurface(QObject):
         self.frame_watch.stop()
         self.ad_timer.stop()
         self._ad = None
+        self.resume_point = None
         for name in list(self.handles):
             self._close(name)
         self._film_alive, self._film_exit, self._film_reason = False, None, None
@@ -1709,6 +1732,7 @@ class CinemaSurface(QObject):
         now = time.monotonic()
         if name == 'intro' and self.intro_frame_at is None:
             self.intro_frame_at = now
+            self.prestart_seen = True
             self.watchdog.stop()
             if self.presented_at is not None:
                 log.info('Intro first frame after %.0f ms', (now - self.presented_at) * 1000)
@@ -1731,6 +1755,15 @@ class CinemaSurface(QObject):
         now = time.monotonic()
         if self._film_buffered():
             self._stage('buffered')
+        resuming = self.resume_point is not None and 'intro' not in self.handles and 'ad' not in self.handles
+        if resuming:
+            cached = self.film_prop('demuxer-cache-duration')
+            idle = self.film_prop('demuxer-cache-idle')
+            held = (now - self.film_frame_at) * 1000
+            if (isinstance(cached, (int, float)) and cached >= PRESTART_CACHE_SECONDS) or idle is True \
+                    or held >= NO_INTRO_MAX_HOLD_MS:
+                self._begin_dissolve()  # 0.4.11: a reconnect: no intro gate, no Pre-roll hold.
+            return
         if self._ad_holds(now):
             return  # Intro -> Pre-roll -> film: the warmed-up film waits for the ad.
         with_intro = self.intro_choice.enabled
@@ -1749,12 +1782,14 @@ class CinemaSurface(QObject):
             return
         self.ready_timer.stop()
         self.phase = 'dissolve'
+        self.prestart_seen = True
         self.film_started_at = time.monotonic()
         self._stage('dissolve')
         self.timeline = Timeline()
         if self._fullscreen is not None:
             film.try_set('fullscreen', self._fullscreen)
-        film.set('pause', False)
+        # 0.4.11 (DESK-1c): a reconnect of a paused film stays paused: never «play, then a late pause».
+        film.set('pause', bool(self.resume_point is not None and self.resume_point.paused))
         self.started.set()
         self.filmStarted.emit()
         if 'intro' in self.handles or 'ad' in self.handles:
@@ -1775,7 +1810,14 @@ class CinemaSurface(QObject):
         if ad is not None:
             ad.try_set('volume', round(INTRO_VOLUME * self.timeline.intro_volume, 1))
         if film is not None:
-            film.try_set('volume', round(FILM_VOLUME * self.timeline.film_volume, 1))
+            film.try_set('volume', round(self._film_target_volume() * self.timeline.film_volume, 1))
+
+    def _film_target_volume(self):
+        """FILM_VOLUME for a new film; the viewer's own level for a reconnect (0.4.11)."""
+        level = getattr(self.resume_point, 'volume', None)
+        if isinstance(level, bool) or not isinstance(level, (int, float)):
+            return FILM_VOLUME
+        return max(0.0, float(level))
 
     def _dissolve_done(self):
         if self.phase not in self.PLAYING:
@@ -1787,8 +1829,9 @@ class CinemaSurface(QObject):
         self.view.set_poster(self._rest_poster())
         film = self.handles.get('film')
         if film is not None:
-            film.try_set('volume', FILM_VOLUME)
+            film.try_set('volume', self._film_target_volume())
             film.try_set('osd-level', 1)
+        self.resume_point = None  # The reconnect is complete: the film plays on (or stays paused) as before.
         self._osc_visibility('auto')  # mpv's own controls appear on the film only, never over the intro.
         if self.phase == 'dissolve':
             self.phase = 'film'
@@ -1993,6 +2036,42 @@ class CinemaEngine:
                 return self._start_external(url, extra_args, error)
             raise
         self._external = None
+
+    def resume(self, url, *, extra_args=(), point=None):
+        """0.4.11 (DESK-1b): the one reconnect path of Window and Direct. The film core reloads in place at ``point``
+        (``--start``/``--aid``/``--sid``/``--pause``/``--volume`` in ``extra_args``) with the explicit resume mode set
+        before ``load_film``: no stop_film(), no present(), so the intro and the Pre-roll never come back."""
+        parts = urlsplit(url)
+        if parts.scheme != 'https' or not parts.netloc or parts.username or parts.password:
+            raise ValueError('Only HTTPS media URLs are supported')
+        if self._external is not None or (self.fallback is not None and self._surface_failed()):
+            external = self._external or self.fallback
+            external.stop()
+            if self._external is None:
+                return self._start_external(url, extra_args, self.surface.failure)
+            return external.start(url, extra_args=extra_args)
+        options = options_from_args(extra_args)
+        try:
+            self._ui(lambda: self.surface.load_film(url, options, resume=point))
+        except libmpv.MpvError as error:
+            raise RuntimeError(f'Не удалось возобновить воспроизведение ({error}).') from error
+        except RuntimeError as error:
+            if self.fallback is not None and self._surface_failed():
+                return self._start_external(url, extra_args, error)
+            raise
+
+    def resumes_in_place(self):
+        """0.4.11: the film core of the surface reloads in place (no stop before the reconnect)."""
+        return self._external is None and not self._surface_failed()
+
+    def begin_resume(self, point):
+        """0.4.11: the explicit resume mode is set at the start of a reconnect, before any status or splash."""
+        if not self.resumes_in_place():
+            return
+        try:
+            self._ui(lambda: self.surface.begin_resume(point))
+        except TimeoutError:
+            pass
 
     def warm_in_surface(self, attempt):
         """0.2.9: the first start of a launch under the cinema surface hands the stream to libmpv at once.

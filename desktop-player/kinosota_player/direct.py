@@ -19,8 +19,9 @@ from .cinema import CHROME_HIDE_MS, INTRO_STILL, CinemaEngine, CinemaRecovery, c
 from .deeplink import parse_launch, parse_mode
 from .engine import FIRST_FRAME_TIMEOUT, Mpv
 from .fallback import FallbackResult, play_with_fallback_prestart
-from .resilience import (NORMAL_ENDS, PlaybackMonitor, RecoveryBudget, ResumePoint, Snapshot, end_kind,
-                         engine_end_reason, log_close, read_engine, recovery_retryable, resume_args, stream_expired)
+from .resilience import (NORMAL_ENDS, SEEK_LIMIT_S, SEEK_TIMEOUT, PlaybackMonitor, RecoveryBudget, ResumePoint,
+                         Snapshot, begin_resume, end_kind, engine_end_reason, log_close, read_engine,
+                         recovery_retryable, resume_args, resume_engine, resumes_in_place, stream_expired)
 from .torrents import audio_args, media_title_args
 from .ads import fetch_preroll, report as report_ad
 from .power import SleepInhibitor
@@ -1178,7 +1179,10 @@ class DirectPlayer(QObject):
         self.attempt = attempt
         self.playing = False
         self.monitor.reset()
+        if attempt and self.resume is not None:
+            self.monitor.carry(self.resume.operation)
         meta, url, api = dict(self.meta), self.url, self.api
+        resume = self.resume if attempt else None
         film_args = [*launch_args(meta), *resume_args(self.resume if attempt else None)]
         self._status(RECONNECTING if attempt else CONNECTING)
         # The splash geometry is read on the UI thread; the worker only reads the ready list.
@@ -1230,7 +1234,10 @@ class DirectPlayer(QObject):
                 api.warm_stream(url, lambda: generation != self.generation)
             if generation != self.generation:
                 return False
-            self.engine.start(url, extra_args=[*film_args, *self.window])
+            if resume is not None:
+                resume_engine(self.engine, url, [*film_args, *self.window], resume)  # 0.4.11: never stop -> present
+            else:
+                self.engine.start(url, extra_args=[*film_args, *self.window])
             if generation != self.generation:  # Cancelled while mpv was spawning: do not leave it behind.
                 self.engine.stop()
                 return False
@@ -1333,16 +1340,18 @@ class DirectPlayer(QObject):
         self.resume = None
 
     def _arm_monitor(self):
-        """The film is on screen: watch it for a stall; a reconnect restores the viewer's pause."""
+        """The film is on screen: watch it for a stall. 0.4.11 (DESK-1c): a reconnect's pause, tracks and volume were
+        set before the film played (resume flags / the surface's resume mode): no late pause command here."""
         resume = self.resume if self.attempt else None
-        self.monitor.arm(resumed_from=resume.position if resume is not None else None)
-        command = getattr(self.engine, 'command', None)
-        if resume is not None and resume.paused and callable(command) and self.engine.alive():
-            self.work(lambda: command(['set_property', 'pause', True]), lambda _value: None, lambda _error: None)
+        self.monitor.arm(resumed_from=resume.position if resume is not None else None,
+                         operation=resume.operation if resume is not None else None)
 
     def _watch_playback(self):
         """While the film plays: sample the engine, reconnect a stalled stream, notice an idle external window."""
         monitor = self.monitor
+        if monitor.seek_expired():  # 0.4.11: also while a reconnect inside the seek still opens the stream.
+            self._ended(None, None, forced=SEEK_TIMEOUT)
+            return
         if not monitor.armed:
             return
         self.budget.healthy(monitor.played_for())
@@ -1378,14 +1387,18 @@ class DirectPlayer(QObject):
         """The film stopped (or stalled): a real end closes, a broken stream reconnects at the same second."""
         monitor, budget = self.monitor, self.budget
         snapshot = monitor.snapshot
-        kind = end_kind(code, reason, snapshot, progress=monitor.progress(), stalled=forced == 'stall')
+        kind = end_kind(code, reason, snapshot, progress=monitor.progress(), stalled=forced == 'stall',
+                        operation=monitor.operation)
         if forced == 'idle' and kind == 'early_eof':
             kind = 'idle'
         if forced == 'lease':
             kind = 'lease_lost'
+        if forced == SEEK_TIMEOUT or (kind not in NORMAL_ENDS and monitor.seek_expired()):
+            kind = SEEK_TIMEOUT  # 0.4.11: the seek did not land within SEEK_LIMIT_S of the command: managed exit.
         self.timer.stop()
         self.frame_token += 1  # A pending first-frame wait belongs to the closed stream.
-        recoverable = kind not in NORMAL_ENDS and bool(self.meta) and self.api is not None and not self.retired
+        recoverable = (kind not in NORMAL_ENDS and kind != SEEK_TIMEOUT and bool(self.meta) and self.api is not None
+                       and not self.retired)
         delay = budget.next_delay() if recoverable else None
         if kind in NORMAL_ENDS:
             log_close(self._mode(), kind, code=code, reason=reason, snapshot=snapshot, attempt=budget.used,
@@ -1404,17 +1417,28 @@ class DirectPlayer(QObject):
             if self.engine.alive():
                 self.engine.stop()
             self.monitor.reset()
-            self._error('Не удалось воспроизвести видео. Проверьте соединение и нажмите ✕.')
+            self.recovery_timer.stop()
+            self._recovery_job = None
+            if kind == SEEK_TIMEOUT:
+                self._error('Не удалось перемотать: источник не ответил за %d с. Проверьте соединение и нажмите ✕.'
+                            % int(SEEK_LIMIT_S))
+            else:
+                self._error('Не удалось воспроизвести видео. Проверьте соединение и нажмите ✕.')
             return
-        resume = ResumePoint.after(snapshot, self.resume)
+        resume = ResumePoint.after(snapshot, self.resume, operation=monitor.operation)
         log_close(self._mode(), kind, code=code, reason=reason, snapshot=snapshot, attempt=budget.used,
                   limit=budget.max_attempts, action='reconnect')
         self._schedule_recovery(resume, delay, refresh=budget.refresh() or kind == 'lease_lost')
 
     def _schedule_recovery(self, resume, delay, *, refresh=False):
-        if self.engine.alive():
-            self.engine.stop()  # A stalled / idle window goes; the reconnect opens the film again.
+        """0.4.11 (DESK-1b): the one resume path. The explicit resume mode is set first (no intro / Pre-roll can come
+        back, not even through the reconnect status); the cinema film core is not stopped: it reloads in place at
+        ``resume`` (``_start_attempt`` -> ``resume_engine``). Only an external window is closed here."""
+        begin_resume(self.engine, resume)
+        if self.engine.alive() and not resumes_in_place(self.engine):
+            self.engine.stop()  # A stalled / idle external window goes; the reconnect opens the film again.
         self.monitor.reset()
+        self.monitor.carry(resume.operation)  # A seek keeps its deadline across the reconnect.
         self.playing = False
         self.resume = resume
         self._status(RECONNECTING)
@@ -1422,6 +1446,9 @@ class DirectPlayer(QObject):
 
         def fire():
             if generation != self.generation or self.api is None or not self.meta or self.retired:
+                return
+            if self.monitor.seek_expired():
+                self._ended(None, None, forced=SEEK_TIMEOUT)
                 return
             if refresh or stream_expired(self.meta):
                 self._refresh_source(generation, attempt)
@@ -1610,7 +1637,10 @@ class DirectPlayer(QObject):
         log.warning('Cinema surface failed: %s. This launch continues in the external mpv window; '
                     'the next link rebuilds the surface.', reason or 'unknown')
         if self.cinema is not None:
-            self._skip_fallback_commercial = self.cinema.phase == 'film'
+            # 0.4.11 (T11): _fail() already reset the phase; the surface remembers whether this launch's intro, Pre-roll
+            # or film reached the screen, and a continued launch never replays that prestart.
+            self._skip_fallback_commercial = self.cinema.phase == 'film' or bool(getattr(self.cinema, 'prestart_seen',
+                                                                                        False))
             self.cinema_recovery.failed(reason)
             self._retired_cinemas.append(self.cinema)
         self.cinema = None

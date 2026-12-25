@@ -13,6 +13,9 @@ external mpv window):
   and a fresh budget once the film played ``HEALTHY_S`` without trouble, so a long film survives every drop.
 - ``ResumePoint`` reopens the film at the same second with the same audio and subtitle track. A damaged spot
   (the same second fails again and again, e.g. a broken ``.ts`` packet) is stepped over instead of looping on it.
+- 0.4.11 (playback-recovery-061, DESK-1a/1c): a seek is one ``SeekOperation`` bounded by ``SEEK_LIMIT_S`` from the
+  command (no separate 22 s kill, a single ``time-pos`` change never moves the deadline, no endless wait); its
+  target is reopened exactly (no -3 s / +10 s) and the viewer's pause and volume come back before the film plays.
 - ``log_close`` writes why playback closed at WARNING level; never a URL, a token or a stream id.
 """
 import logging
@@ -30,10 +33,13 @@ EARLY_EOF_MARGIN_S = 45.0   # An end-of-file earlier than this before the known 
 MIN_PLAYED_S = 1.0          # Unknown duration: a stream that played at least this long and stops was cut.
 RESUME_PROGRESS_S = 3.0     # Unknown duration: a reopened stream that ends again without this progress has ended.
 STALL_S = 75.0              # Not paused, clock frozen this long -> reconnect (beyond mpv's own 60 s network timeout).
-# 0.4.10: a seek that never lands (mpv «seeking» stays True, or the cache never fills at the new second) used to be
-# exempt from stall detection, so a torrent seek could hang forever. After SEEK_STALL_S the stream is reopened right
-# at the seek target (no RESUME_REWIND_S: the viewer chose that second).
-SEEK_STALL_S = 22.0
+# 0.4.11 (DESK-1a): 0.4.10 reopened a seek that had not landed after 22 s, earlier than the 40 s of the stream node
+# and the 60 s of mpv, and so cut seeks the server would still have delivered (26/39/41 s); 0.4.9 waited forever. A
+# seek is now one operation from the viewer's command: it ends when it lands, when an answer is final, or at
+# SEEK_LIMIT_S with a managed exit. Reconnects inside it (mpv's own 60 s network timeout, a cut stream) keep its
+# original deadline; only a new viewer target (a jump of more than SEEK_NEW_TARGET_S while seeking) is a new command.
+SEEK_LIMIT_S = 75.0
+SEEK_NEW_TARGET_S = 2.0
 SAMPLE_S = 2.0              # How often the monitor reads the engine while a film plays.
 MAX_ATTEMPTS = 6            # Reconnects inside WINDOW_S before the viewer gets an error.
 WINDOW_S = 900.0
@@ -45,8 +51,9 @@ SKIP_STEP_S = 10.0          # ...after two such failures the film continues this
 VIEWER_QUIT_EXIT_CODE = 10  # External mpv: «q» / window ✕ quit with this code, never mistaken for an end-of-file.
 REFRESH_FROM_ATTEMPT = 2    # A reused stream URL failed once: later reconnects ask for a fresh ticket / lease.
 
-PROPERTIES = ('time-pos', 'duration', 'pause', 'paused-for-cache', 'aid', 'sid', 'idle-active', 'seeking')
+PROPERTIES = ('time-pos', 'duration', 'pause', 'paused-for-cache', 'aid', 'sid', 'idle-active', 'seeking', 'volume')
 NORMAL_ENDS = frozenset({'finished', 'quit', 'stopped', 'signal'})
+SEEK_TIMEOUT = 'seek_timeout'  # 0.4.11: a seek without a result after SEEK_LIMIT_S: managed exit, never a silent loop.
 RECOVERABLE = frozenset({'early_eof', 'error', 'stall', 'idle', 'lease_lost'})
 # A reconnect attempt that could not start (network, node, 5xx, 429, a slot still held: 409) counts and the next
 # one follows; these answers end it at once (bad request, signed out, no PRO, the title / link is gone).
@@ -141,6 +148,7 @@ class Snapshot:
     seeking: bool = False
     sampled_at: float = 0.0
     seek_target: float | None = None  # 0.4.10: a seek is still waiting to land at this second.
+    volume: float | None = None       # 0.4.11: the viewer's volume, restored by a reconnect.
 
     def ended_early(self, margin=EARLY_EOF_MARGIN_S):
         """True when the film stopped well before its end (or played without a known length and stopped)."""
@@ -151,12 +159,14 @@ class Snapshot:
         return self.position >= MIN_PLAYED_S
 
 
-def end_kind(code, reason, snapshot, *, progress=None, stalled=False, margin=EARLY_EOF_MARGIN_S):
+def end_kind(code, reason, snapshot, *, progress=None, stalled=False, margin=EARLY_EOF_MARGIN_S, operation=None):
     """How playback ended: 'finished', 'quit', 'stopped', 'signal' (normal) or 'early_eof', 'error', 'stall'.
 
     ``code``: the engine exit code (None: stopped by the app / the viewer's ✕; 0: end-of-file or quit).
     ``reason``: the engine's end reason ('eof', 'quit', 'error', 'signal' or None).
-    ``progress``: seconds played since the last reconnect armed the monitor (None when unknown)."""
+    ``progress``: seconds played since the last reconnect armed the monitor (None when unknown).
+    ``operation``: 0.4.11, a seek still waiting (``PlaybackMonitor.operation``): an EOF before it landed is early,
+    even when the reopened stream died before it reported a position."""
     if stalled:
         return 'stall'
     if reason == 'quit':
@@ -166,6 +176,9 @@ def end_kind(code, reason, snapshot, *, progress=None, stalled=False, margin=EAR
     if code == 4 or reason == 'signal':
         return 'signal'
     if code == 0:
+        target = getattr(operation, 'target', None)
+        if target is not None and (not snapshot.duration or target < snapshot.duration - margin):
+            return 'early_eof'
         if not snapshot.ended_early(margin):
             return 'finished'
         if not snapshot.duration and progress is not None and progress < RESUME_PROGRESS_S:
@@ -174,12 +187,24 @@ def end_kind(code, reason, snapshot, *, progress=None, stalled=False, margin=EAR
     return 'error'
 
 
-class PlaybackMonitor:
-    """Samples a playing engine; ``stalled()`` once the film clock stands still while not paused."""
+@dataclass(frozen=True)
+class SeekOperation:
+    """0.4.11 (DESK-1a): one viewer seek, from the command to its landing; bounded by ``deadline`` (monotonic)."""
+    target: float
+    started_at: float
+    deadline: float
 
-    def __init__(self, *, stall_s=STALL_S, sample_s=SAMPLE_S, clock=time.monotonic, seek_stall_s=SEEK_STALL_S):
+    def expired(self, now):
+        return now >= self.deadline
+
+
+class PlaybackMonitor:
+    """Samples a playing engine; ``stalled()`` once the film clock stands still while not paused, ``seek_expired()``
+    once a seek did not land within ``seek_limit_s`` of the viewer's command."""
+
+    def __init__(self, *, stall_s=STALL_S, sample_s=SAMPLE_S, clock=time.monotonic, seek_limit_s=SEEK_LIMIT_S):
         self.stall_s, self.sample_s, self.clock = float(stall_s), float(sample_s), clock
-        self.seek_stall_s = float(seek_stall_s)
+        self.seek_limit_s = float(seek_limit_s)
         self.busy = False
         self.reset()
 
@@ -190,15 +215,21 @@ class PlaybackMonitor:
         self.armed_at = None
         self._moved_at = None
         self._last_pos = None
-        self._last_pos_before = None
-        self._seek_since = None
+        self.operation = None
         self._last_sample = -math.inf
 
-    def arm(self, resumed_from=None):
-        """The film is on screen (first frame): stall detection starts. ``resumed_from``: a reconnect's start second."""
+    def carry(self, operation):
+        """0.4.11: a reconnect inside a seek keeps the operation (and its deadline) while the stream reopens."""
+        self.operation = operation if isinstance(operation, SeekOperation) else None
+
+    def arm(self, resumed_from=None, operation=None):
+        """The film is on screen (first frame): stall detection starts. ``resumed_from``: a reconnect's start second;
+        ``operation``: a seek still waiting from before the reconnect (its deadline does not move)."""
         now = self.clock()
         self.armed, self.armed_at, self._moved_at = True, now, now
         self.resumed_from = _number(resumed_from)
+        if operation is not None:
+            self.carry(operation)
 
     def disarm(self):
         self.armed = False
@@ -225,40 +256,43 @@ class PlaybackMonitor:
         self._last_sample = now
         old = self.snapshot
         pos, duration = _number(values.get('time-pos')), _number(values.get('duration'))
-        aid, sid = values.get('aid'), values.get('sid')
-        self._last_pos_before = self._last_pos
+        aid, sid, volume = values.get('aid'), values.get('sid'), _number(values.get('volume'))
         snap = Snapshot(position=pos if pos is not None else old.position,
                         duration=duration if duration else old.duration,
                         paused=values.get('pause') is True, buffering=values.get('paused-for-cache') is True,
                         aid=_track(aid) if aid is not None else old.aid,
                         sid=_track(sid) if sid is not None else old.sid,
                         idle=values.get('idle-active') is True, seeking=values.get('seeking') is True,
-                        sampled_at=now)
+                        sampled_at=now, volume=volume if volume is not None else old.volume)
         if pos is not None and (self._last_pos is None or abs(pos - self._last_pos) > 0.5):
             self._moved_at = now  # Played on (or the viewer seeked).
         if pos is not None:
             self._last_pos = pos
-        moved = pos is not None and self._last_pos_before is not None and abs(pos - self._last_pos_before) > 0.5
+        op = self.operation
         if snap.seeking:
-            if self._seek_since is None or moved:
-                self._seek_since = now  # A seek (or a new target while it waits) starts the seek clock.
-        elif not (snap.buffering and self._seek_since is not None and not moved):
-            self._seek_since = None  # Landed (played on, or paused there): no seek is waiting any more.
-        if self._seek_since is not None:
-            self._moved_at = now  # A waiting seek has its own, shorter clock (seek_stall_s).
-            snap = replace(snap, seek_target=snap.position)
+            target = snap.position if snap.position is not None else (op.target if op else None)
+            if target is not None and (op is None or abs(target - op.target) > SEEK_NEW_TARGET_S):
+                op = SeekOperation(target=target, started_at=now, deadline=now + self.seek_limit_s)  # The command.
+        elif op is not None and not snap.buffering:
+            op = None  # Landed: playing on at the new second, or paused there with its frame decoded.
+        # A time-pos change while the seek still waits (seeking, or the cache not yet filled) never moves the deadline.
+        self.operation = op
+        if op is not None:
+            self._moved_at = now  # A waiting seek is bounded by its own deadline, not by the frozen-clock rule.
+            snap = replace(snap, seek_target=op.target)
         elif snap.paused:
             self._moved_at = now  # The viewer paused: never a stall.
         self.snapshot = snap
         return snap
 
-    def seek_stalled(self):
-        """0.4.10: a seek has been waiting to land for ``seek_stall_s``."""
-        return bool(self.armed and self._seek_since is not None and self.clock() - self._seek_since >= self.seek_stall_s)
+    def seek_expired(self):
+        """0.4.11: the seek did not land within ``seek_limit_s`` of the viewer's command: managed exit."""
+        return bool(self.operation is not None and self.operation.expired(self.clock()))
 
     def stalled(self):
-        if self.seek_stalled():
-            return True
+        """Frozen clock while playing (no seek waiting: a waiting seek ends by ``seek_expired`` instead)."""
+        if self.operation is not None:
+            return False
         return bool(self.armed and self._moved_at is not None and self.clock() - self._moved_at >= self.stall_s)
 
     def progress(self):
@@ -308,6 +342,10 @@ class RecoveryBudget:
         return len(self.attempts) >= REFRESH_FROM_ATTEMPT
 
 
+def _volume_flag(volume):
+    return ('%.1f' % volume).rstrip('0').rstrip('.')
+
+
 @dataclass(frozen=True)
 class ResumePoint:
     """Where and how a reconnect reopens the film."""
@@ -316,30 +354,49 @@ class ResumePoint:
     sid: object = None
     paused: bool = False
     stuck: int = 0
+    volume: float | None = None
+    operation: SeekOperation | None = None  # 0.4.11: the seek this reconnect still serves (its deadline holds).
+    exact: bool = False                     # 0.4.11: an explicit seek target: reopened exactly, never moved.
 
     @classmethod
-    def after(cls, snapshot, previous=None):
+    def after(cls, snapshot, previous=None, *, operation=None):
+        """``operation``: the monitor's waiting seek (``PlaybackMonitor.operation``), if any."""
+        operation = operation if isinstance(operation, SeekOperation) else None
+        seek_target = operation.target if operation is not None else _number(getattr(snapshot, 'seek_target', None))
+        sampled = snapshot.position is not None
+        if seek_target is None and not sampled and previous is not None and previous.exact:
+            # The reopened stream died before it said anything: the same explicit target again.
+            seek_target, operation = previous.position, operation or previous.operation
         position = snapshot.position
         if position is None:
             position = previous.position if previous is not None else 0.0
         stuck = 0
-        if previous is not None and previous.position > 0 and abs(position - previous.position) <= STUCK_TOLERANCE_S:
-            stuck = previous.stuck + 1  # The last reconnect did not get past this spot.
-        seek_target = _number(getattr(snapshot, 'seek_target', None))
-        if stuck >= 2:
-            target = previous.position + SKIP_STEP_S  # A damaged spot: step over it instead of looping.
-        elif seek_target is not None:
-            target = max(0.0, seek_target)  # 0.4.10: a seek that never landed reopens exactly at its target.
+        if seek_target is not None:
+            target, exact = max(0.0, seek_target), True  # DESK-1c: the viewer chose that second: no -3 s, no +10 s.
         else:
-            target = max(0.0, position - RESUME_REWIND_S)
+            exact = False
+            if previous is not None and previous.position > 0 and abs(position - previous.position) <= STUCK_TOLERANCE_S:
+                stuck = previous.stuck + 1  # The last reconnect did not get past this spot.
+            if stuck >= 2:
+                target = previous.position + SKIP_STEP_S  # A damaged spot: step over it instead of looping.
+            elif sampled:
+                target = max(0.0, position - RESUME_REWIND_S)
+            else:
+                target = max(0.0, position)  # Nothing new was played: never drift back by another rewind.
         if snapshot.duration and snapshot.duration > 0:
             target = min(target, max(0.0, snapshot.duration - 1.0))
         aid = snapshot.aid if snapshot.aid is not None else (previous.aid if previous is not None else None)
         sid = snapshot.sid if snapshot.sid is not None else (previous.sid if previous is not None else None)
-        return cls(position=round(target, 1), aid=aid, sid=sid, paused=bool(snapshot.paused), stuck=stuck)
+        paused = bool(snapshot.paused) if sampled or previous is None else previous.paused
+        volume = _number(getattr(snapshot, 'volume', None))
+        if volume is None and previous is not None:
+            volume = previous.volume
+        return cls(position=round(target, 1), aid=aid, sid=sid, paused=paused, stuck=stuck, volume=volume,
+                   operation=operation, exact=exact)
 
     def args(self):
-        """mpv start flags: position and the viewer's audio / subtitle choice (they come after the launch flags)."""
+        """mpv start flags: position, the viewer's audio / subtitle choice, then pause and volume (0.4.11: set before
+        the film plays, never «play, then a late pause»). They come after the launch flags."""
         args = []
         if self.position >= 1.0:
             args.append('--start=%.1f' % self.position)
@@ -349,11 +406,41 @@ class ResumePoint:
             args.append('--sid=%d' % self.sid)
         elif self.sid == 'no':
             args.append('--sid=no')
+        if self.paused:
+            args.append('--pause=yes')
+        if self.volume is not None:
+            args.append('--volume=' + _volume_flag(self.volume))
         return args
 
 
 def resume_args(resume):
     return resume.args() if isinstance(resume, ResumePoint) else []
+
+
+def begin_resume(engine, point):
+    """0.4.11 (DESK-1b): mark the start of a reconnect on the engine (the cinema surface then never reopens the intro,
+    even when the reconnect status shows the splash again)."""
+    begin = getattr(engine, 'begin_resume', None)
+    if callable(begin):
+        begin(point)
+
+
+def resumes_in_place(engine):
+    """0.4.11: the engine reloads the film in place, so a stalled film is not stopped before the reconnect."""
+    check = getattr(engine, 'resumes_in_place', None)
+    return bool(callable(check) and check())
+
+
+def resume_engine(engine, url, extra_args, point):
+    """0.4.11 (DESK-1b): the one reconnect entry of Window and Direct. An engine with ``resume`` (the cinema surface)
+    reloads in place in its explicit resume mode; an external window is restarted with the resume flags (position,
+    tracks, pause, volume: set before the film plays)."""
+    resume = getattr(engine, 'resume', None)
+    if callable(resume):
+        return resume(url, extra_args=list(extra_args), point=point)
+    if engine.alive():
+        engine.stop()
+    return engine.start(url, extra_args=list(extra_args))
 
 
 _SECRET = re.compile(r'[a-z][a-z0-9+.-]*://\S+'

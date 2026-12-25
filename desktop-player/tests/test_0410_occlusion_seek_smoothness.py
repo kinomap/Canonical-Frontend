@@ -269,7 +269,8 @@ def test_film_core_pushes_monitored_properties_and_the_monitor_never_blocks():
     film = playing_film(surface)
     assert set(resilience.PROPERTIES) <= set(cinema.FILM_OBSERVED) <= set(film.observed)
     for name, value in {'time-pos': 61.5, 'duration': 5400.0, 'pause': False, 'paused-for-cache': False,
-                        'aid': 2, 'sid': False, 'idle-active': False, 'seeking': False}.items():
+                        'aid': 2, 'sid': False, 'idle-active': False, 'seeking': False,
+                        'volume': 100.0}.items():  # 0.4.11: the volume is monitored (a reconnect keeps it)
         push(surface, 'film', libmpv.EVENT_PROPERTY_CHANGE, name=name, value=value)
     calls = []
     film.get = lambda name: calls.append(name)
@@ -297,13 +298,15 @@ def test_prestart_buffer_checks_read_the_pushed_cache():
 # 2. seek stall ---------------------------------------------------------------------------------------------------
 def sample(monitor, clock, **values):
     base = {'time-pos': 600.0, 'duration': 5400.0, 'pause': False, 'paused-for-cache': False,
-            'aid': 1, 'sid': False, 'idle-active': False, 'seeking': False}
+            'aid': 1, 'sid': False, 'idle-active': False, 'seeking': False, 'volume': 100.0}
     base.update(values)
     clock.now += monitor.sample_s
     return monitor.update(base)
 
 
-def test_a_seek_that_never_lands_stalls_after_seek_stall_s_and_resumes_at_its_target():
+def test_a_seek_that_never_lands_ends_at_seek_limit_s_and_resumes_at_its_target():
+    # 0.4.11 (DESK-1a): the 0.4.10 SEEK_STALL_S (22 s) cut seeks the server still delivered; one operation of
+    # SEEK_LIMIT_S (75 s) from the command replaces it, never a frozen-clock stall while the seek waits.
     clock = Clock()
     monitor = PlaybackMonitor(clock=clock)
     monitor.arm()
@@ -312,14 +315,14 @@ def test_a_seek_that_never_lands_stalls_after_seek_stall_s_and_resumes_at_its_ta
     assert not monitor.stalled()
     sample(monitor, clock, **{'time-pos': 3000.0, 'seeking': True})   # time-pos is the target while seeking
     started = clock.now
-    while clock.now - started < resilience.SEEK_STALL_S - monitor.sample_s:
+    for _ in range(int(resilience.SEEK_LIMIT_S / monitor.sample_s) - 1):
         sample(monitor, clock, **{'time-pos': 3000.0, 'seeking': True})
-        assert not monitor.stalled()
-    sample(monitor, clock, **{'time-pos': 3000.0, 'seeking': True})
-    assert monitor.stalled() and monitor.seek_stalled()
-    assert resilience.SEEK_STALL_S < resilience.STALL_S
+        assert not monitor.stalled() and not monitor.seek_expired()
+    clock.now = started + resilience.SEEK_LIMIT_S
+    assert monitor.seek_expired() and not monitor.stalled()
+    assert resilience.SEEK_LIMIT_S == resilience.STALL_S == 75.0
     assert monitor.snapshot.seek_target == 3000.0
-    point = ResumePoint.after(monitor.snapshot, None)
+    point = ResumePoint.after(monitor.snapshot, None, operation=monitor.operation)
     assert point.position == 3000.0                            # exactly the target, no RESUME_REWIND_S
 
 
@@ -333,9 +336,9 @@ def test_a_seek_that_lands_or_a_new_target_never_stalls():
     sample(monitor, clock, **{'time-pos': 3000.0, 'paused-for-cache': True})  # landed, filling the cache
     sample(monitor, clock, **{'time-pos': 3001.0})                            # plays on
     assert monitor.snapshot.seek_target is None
-    for _ in range(int(resilience.SEEK_STALL_S / monitor.sample_s) + 2):
+    for _ in range(int(resilience.SEEK_LIMIT_S / monitor.sample_s) + 2):
         sample(monitor, clock, **{'time-pos': monitor.snapshot.position + 2})
-    assert not monitor.stalled()
+    assert not monitor.stalled() and not monitor.seek_expired()
     for target in (100.0, 900.0, 2000.0, 4000.0, 4500.0, 4900.0, 5000.0, 5100.0, 5200.0, 5300.0, 5350.0, 5390.0):
         sample(monitor, clock, **{'time-pos': target, 'seeking': True})        # a long drag: each move restarts
         assert not monitor.stalled()
@@ -345,14 +348,14 @@ def test_a_seek_that_lands_or_a_new_target_never_stalls():
     assert not monitor.stalled()
 
 
-def test_a_cache_that_never_fills_after_a_seek_counts_on_the_seek_clock():
+def test_a_cache_that_never_fills_after_a_seek_counts_on_the_seek_operation():
     clock = Clock()
     monitor = PlaybackMonitor(clock=clock)
     monitor.arm()
     sample(monitor, clock, **{'time-pos': 2500.0, 'seeking': True})
-    for _ in range(int(resilience.SEEK_STALL_S / monitor.sample_s) + 1):
+    for _ in range(int(resilience.SEEK_LIMIT_S / monitor.sample_s) + 1):
         sample(monitor, clock, **{'time-pos': 2500.0, 'paused-for-cache': True})
-    assert monitor.seek_stalled() and monitor.stalled()
+    assert monitor.seek_expired() and not monitor.stalled()
     assert monitor.snapshot.seek_target == 2500.0
 
 
@@ -364,7 +367,7 @@ def test_monitor_reset_forgets_a_waiting_seek():
     monitor.reset()
     monitor.arm()
     clock.now += 60
-    assert not monitor.stalled()
+    assert not monitor.stalled() and not monitor.seek_expired()
 
 
 # 2. OSC seekbar ---------------------------------------------------------------------------------------------------

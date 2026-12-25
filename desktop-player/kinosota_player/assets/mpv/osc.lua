@@ -80,11 +80,37 @@ local user_opts = {
 opt.read_options(user_opts, "osc", function(list) update_options(list) end)
 
 -- KINOSOTA 0.4.10: seekbar drag coalescing (see the seekbar responders).
+-- KINOSOTA 0.4.11 (DESK-2): the latest drag position is recorded before it is compared with the last sent one, so a
+-- drag 25 -> 70 -> 25 ends on 25 (0.4.10 returned early on 25 and a timer then sent the stale 70). The timer and the
+-- release give the same result, and nothing is sent once the drag was released or the OSC closed (hidden, rebuilt,
+-- shut down): a pending position of a closed OSC is stale.
 kinosota_seek_coalesce_s = 0.25
+kinosota_seek_pending = {}
+
+function kinosota_cancel_seek(element)
+    local timer = element.state.seek_timer
+    element.state.seek_timer = nil
+    element.state.pendingseek = nil
+    kinosota_seek_pending[element] = nil
+    if timer then
+        timer:kill()
+    end
+end
+
+function kinosota_close_seeks()
+    local elements = {}
+    for element, _ in pairs(kinosota_seek_pending) do
+        table.insert(elements, element)
+    end
+    for _, element in ipairs(elements) do
+        kinosota_cancel_seek(element)
+    end
+end
 
 function kinosota_flush_seek(element)
     local seekto = element.state.pendingseek
     element.state.pendingseek = nil
+    kinosota_seek_pending[element] = nil
     if seekto == nil or element.state.lastseek == seekto then
         return
     end
@@ -1786,6 +1812,7 @@ local UNICODE_MINUS = string.char(0xe2, 0x88, 0x92)  -- UTF-8 for U+2212 MINUS S
 -- OSC INIT
 function osc_init()
     msg.debug("osc_init")
+    kinosota_close_seeks() -- KINOSOTA 0.4.11: the elements are rebuilt: a pending drag position is stale
 
     -- set canvas resolution according to display aspect and scaling setting
     local baseResY = 720
@@ -2078,10 +2105,13 @@ function osc_init()
             -- sent when the user is done seeking, so we need to throw away
             -- identical seeks
             local seekto = get_slider_value(element)
+            element.state.pendingseek = seekto -- 0.4.11: the latest position first
             if element.state.lastseek == seekto then
+                -- back on the position already sent: nothing is left to send (no stale timer)
+                kinosota_cancel_seek(element)
                 return
             end
-            element.state.pendingseek = seekto
+            kinosota_seek_pending[element] = true
             local waited = mp.get_time() - (element.state.lastseek_at or 0)
             if waited >= kinosota_seek_coalesce_s then
                 kinosota_flush_seek(element)
@@ -2089,7 +2119,9 @@ function osc_init()
                 element.state.seek_timer = mp.add_timeout(
                     kinosota_seek_coalesce_s - waited, function ()
                         element.state.seek_timer = nil
-                        kinosota_flush_seek(element)
+                        if kinosota_seek_pending[element] then
+                            kinosota_flush_seek(element)
+                        end
                     end)
             end
         end
@@ -2106,7 +2138,7 @@ function osc_init()
                 element.state.seek_timer:kill()
                 element.state.seek_timer = nil
             end
-            kinosota_flush_seek(element) -- the last drag position always lands
+            kinosota_flush_seek(element) -- the last drag position always lands, then nothing more
             element.state.lastseek = nil
             element.state.lastseek_at = nil
         end
@@ -2261,6 +2293,7 @@ function update_margins()
 end
 
 function shutdown()
+    kinosota_close_seeks() -- KINOSOTA 0.4.11
     reset_margins()
     utils.shared_script_property_set("osc-margins", nil)
 end
@@ -2287,6 +2320,7 @@ end
 
 function hide_osc()
     msg.trace("hide_osc")
+    kinosota_close_seeks() -- KINOSOTA 0.4.11: a closed OSC sends nothing later
     if not state.enabled then
         -- typically hide happens at render() from tick(), but now tick() is
         -- no-op and won't render again to remove the osc, so do that manually.
@@ -2912,6 +2946,7 @@ function visibility_mode(mode, no_osd)
         enable_osc(true)
         always_on(true)
     elseif mode == "never" then
+        kinosota_close_seeks() -- KINOSOTA 0.4.11: the OSC closes (e.g. a reconnect hides it)
         enable_osc(false)
     else
         msg.warn("Ignoring unknown visibility mode '" .. mode .. "'")

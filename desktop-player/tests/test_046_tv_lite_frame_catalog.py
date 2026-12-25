@@ -24,7 +24,7 @@ def _api_method(name):
 
 
 def test_version_is_046_and_the_ceiling_is_full_hd():
-    assert __version__ == '0.4.10'
+    assert __version__ == '0.4.11'
     assert (TV_MAX_WIDTH, TV_MAX_HEIGHT) == (1920, 1080)
     assert "var LITE_FRAME_QUERY = 'max_width=' + LITE_MAX_WIDTH + '&max_height=' + LITE_MAX_HEIGHT;" in JS
     assert 'var LITE_MAX_WIDTH = 1920;' in JS and 'var LITE_MAX_HEIGHT = 1080;' in JS
