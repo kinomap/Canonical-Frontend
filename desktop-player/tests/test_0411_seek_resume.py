@@ -123,17 +123,6 @@ def test_t06_on_the_1s_watch_tick_the_managed_exit_is_never_after_75s_from_the_c
     assert min(exits) >= resilience.SEEK_LIMIT_S - 2 * resilience.SAMPLE_S - resilience.WATCH_S
 
 
-def test_t06_window_and_direct_ask_the_monitor_on_the_watch_tick():
-    api, engine = LeaseApi(), TrackingEngine()
-    app, w = _window(api, engine)
-    assert w.process_timer.interval() == int(resilience.WATCH_S * 1000)
-    w.close()
-    app.processEvents()
-    direct, surface, worker, api, codes = cinema_player()
-    assert direct.timer.interval() == int(resilience.WATCH_S * 1000)
-    direct.shutdown()
-
-
 def test_t06_a_single_time_pos_change_never_moves_the_deadline():
     clock = Clock()
     monitor = PlaybackMonitor(clock=clock)
@@ -270,6 +259,7 @@ def test_t06_direct_seek_hold_of_26s_lands_without_a_reconnect():
 
 def test_t06_direct_seek_without_a_result_exits_visibly_at_75s():
     direct, surface, worker, api, codes = cinema_player()
+    assert direct.timer.interval() == int(resilience.WATCH_S * 1000)  # the tick seek_expired() looks ahead by
     _playing_cinema_film(direct, surface, worker)
     clock = Clock(time.monotonic() + 1.0)  # continues the real clock the monitor sampled with
     direct.monitor.clock = clock
@@ -361,6 +351,7 @@ def _torrent_choice():
 def test_t06_window_reconnect_goes_through_the_resume_path_not_stop_and_present():
     api, engine = LeaseApi(), ResumingEngine()
     app, w = _window(api, engine)
+    assert w.process_timer.interval() == int(resilience.WATCH_S * 1000)  # the tick seek_expired() looks ahead by
     w.play_torrent(_torrent_choice())
     _play_to_middle(w, engine, position=3600.0)
     engine.props.update({'time-pos': 4000.0, 'seeking': True, 'pause': True, 'volume': 55.0})
