@@ -42,7 +42,12 @@ server {
     listen 80;
     server_name __PUBLIC_HOST__;
     location /.well-known/acme-challenge/ { root /var/www/certbot; }
-    location = /admin { return 301 https://__PUBLIC_HOST__$request_uri; }
+    location = /admin { return 403; }
+    location ^~ /admin/ { return 403; }
+    location = /api/v1/admin { return 403; }
+    location ^~ /api/v1/admin/ { return 403; }
+    location = /api/v1/internal { return 403; }
+    location ^~ /api/v1/internal/ { return 403; }
     location /api/ {
         proxy_pass http://control_pool;
         proxy_http_version 1.1;
@@ -82,8 +87,14 @@ server {
     location ^~ /assets/ { root /usr/share/nginx/html/public; try_files $uri =404; add_header Cache-Control "public, max-age=31536000, immutable"; add_header X-Content-Type-Options nosniff always; }
     location = /tv { root /usr/share/nginx/html/public; try_files /index.html =404; add_header Cache-Control "no-cache" always; add_header X-Content-Type-Options nosniff always; add_header Referrer-Policy strict-origin-when-cross-origin always; }
     location ^~ /tv/ { root /usr/share/nginx/html/public; try_files $uri /index.html =404; add_header Cache-Control "no-cache" always; add_header X-Content-Type-Options nosniff always; add_header Referrer-Policy strict-origin-when-cross-origin always; }
-    # SPA routes (no "$uri/" so static artwork folders cannot shadow /genres).
-    location / { root /usr/share/nginx/html/public; try_files $uri /index.html; add_header Cache-Control "no-cache" always; add_header X-Content-Type-Options nosniff always; add_header Referrer-Policy strict-origin-when-cross-origin always; }
+    # Files the http /tv shell loads from outside /assets/.
+    location = /favicon.ico { root /usr/share/nginx/html/public; try_files $uri =404; add_header X-Content-Type-Options nosniff always; }
+    location = /favicon.svg { root /usr/share/nginx/html/public; try_files $uri =404; add_header X-Content-Type-Options nosniff always; }
+    location ^~ /brand/ { root /usr/share/nginx/html/public; try_files $uri =404; add_header X-Content-Type-Options nosniff always; }
+    location ~* \.(?:woff2?|ttf|otf)$ { root /usr/share/nginx/html/public; try_files $uri =404; add_header X-Content-Type-Options nosniff always; }
+    # Session cookies are Secure: every viewer page moves to https before any HTML loads.
+    # Smart TV, Launcher and Certbot keep http through the locations above; no HSTS for the same reason.
+    location / { return 301 https://__PUBLIC_HOST__$request_uri; }
 }
 server {
     listen 443 ssl;
