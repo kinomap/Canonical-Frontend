@@ -623,7 +623,8 @@ def test_cold_stream_is_warmed_and_reconnected_with_backoff_until_the_budget_is_
         assert len(engine.started) == attempt + 1 and w.torrent_attempt == attempt and w.torrent_playing
     assert [text for _, text in api.warmed] == ['Открываем фильм…'] + ['Переподключаемся…'] * MAX_ATTEMPTS
     assert all(url == STREAM for url, _ in api.warmed)
-    assert api.calls.count(('ticket', 'movie', 155, A, None, None)) == MAX_ATTEMPTS + 1  # A fresh ticket each time.
+    # 0.4.11 (P0.3): the first reconnect keeps the valid ticket; from attempt 2 a fresh ticket each time.
+    assert api.calls.count(('ticket', 'movie', 155, A, None, None)) == MAX_ATTEMPTS
     w.check_process()
     assert len(engine.started) == MAX_ATTEMPTS + 1 and not w.torrent_playing and not w.recovery_timer.isActive()
     assert w.message.text().startswith('Не удалось воспроизвести видео')

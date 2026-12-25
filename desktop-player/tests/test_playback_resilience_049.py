@@ -101,7 +101,9 @@ def test_budget_backs_off_exponentially_resets_after_healthy_play_and_forgets_ol
 def test_resume_point_keeps_second_and_tracks_and_steps_over_a_damaged_spot():
     snap = Snapshot(position=1800.0, duration=7200.0, aid=2, sid='no', paused=True)
     first = ResumePoint.after(snap)
-    assert first.position == 1797.0 and first.args() == ['--start=1797.0', '--aid=2', '--sid=no'] and first.paused
+    # 0.4.11 (DESK-1c): the viewer's pause is a start flag (set before the film plays).
+    assert first.position == 1797.0 and first.args() == ['--start=1797.0', '--aid=2', '--sid=no', '--pause=yes']
+    assert first.paused
     second = ResumePoint.after(Snapshot(position=1799.0, duration=7200.0), first)  # Failed at the same spot again.
     assert second.stuck == 1 and second.position == 1796.0 and second.aid == 2 and second.sid == 'no'
     third = ResumePoint.after(Snapshot(position=1797.0, duration=7200.0), second)
@@ -331,7 +333,8 @@ def test_app_torrent_film_breaking_after_an_hour_reconnects_at_the_same_second_w
     assert url == STREAM and w.torrent_playing and w.torrent_attempt == 1
     resume = args[args.index('--start=3597.0'):][:3]
     assert resume == ['--start=3597.0', '--aid=2', '--sid=no']  # Same second, same audio, subtitles stay off.
-    assert api.calls.count(('ticket', 'movie', 155, None, None, None)) == 2
+    # 0.4.11 (P0.3): the first reconnect keeps the valid ticket; a fresh one is asked for from attempt 2.
+    assert api.calls.count(('ticket', 'movie', 155, None, None, None)) == 1
     w.close()
     app.processEvents()
 
@@ -397,7 +400,14 @@ def test_app_reconnect_that_cannot_start_counts_and_retries_but_final_answers_st
     api.torrent_ticket = lambda *a, **k: (_ for _ in ()).throw(ApiError(503))
     w.recovery_timer.stop()
     w._run_recovery()
-    assert w.recovery_timer.isActive() and w.recovery_budget.used == 2  # Counted, next attempt scheduled.
+    # 0.4.11 (P0.3): the first reconnect keeps the valid ticket and starts; the stream breaks again later.
+    assert w.torrent_playing and not w.recovery_timer.isActive()
+    _play_to_middle(w, engine)
+    engine.die(0, 'eof')
+    w.check_process()
+    w.recovery_timer.stop()
+    w._run_recovery()  # From attempt 2 a fresh ticket is asked for: 503.
+    assert w.recovery_timer.isActive() and w.recovery_budget.used >= 2  # Counted, next attempt scheduled.
     api.torrent_ticket = lambda *a, **k: (_ for _ in ()).throw(ApiError(401))
     w.recovery_timer.stop()
     w._run_recovery()
