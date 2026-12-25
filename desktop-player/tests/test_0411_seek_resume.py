@@ -86,12 +86,52 @@ def test_t06_a_seek_without_a_result_has_a_managed_exit_at_75s_and_not_before():
     for _ in range(73):
         sample(monitor, clock, step=1.0, **{'time-pos': 3000.0, 'seeking': True})
         assert not monitor.seek_expired()
-    clock.now = started + 74.0
+    clock.now = started + 73.8
     assert not monitor.seek_expired()
-    clock.now = started + 75.0
+    clock.now = started + 74.0  # the last 1 s watch tick before the deadline exits, never the tick after it
     assert monitor.seek_expired() and monitor.operation.target == 3000.0
     # Counted from the sample before the command: never later than 75 s after it.
     assert started + 75.0 - monitor.sample_s <= monitor.operation.deadline <= started + 75.0
+
+
+@pytest.mark.parametrize('read_s', (0.0, 0.02, 0.2))
+def test_t06_on_the_1s_watch_tick_the_managed_exit_is_never_after_75s_from_the_command(read_s):
+    # Window (check_process) and Direct (_watch) ask seek_expired() first on every 1 s QTimer tick and sample the
+    # engine after reading its properties (read_s later). 5c9d63f exited up to one tick after the deadline: 75.23 s
+    # and 75.55 s after the command in the real libmpv matrix (evidence 06b, Window, hold 76 s).
+    exits = []
+    for k in range(31):
+        clock = Clock()
+        monitor = PlaybackMonitor(clock=clock)
+        monitor.arm()
+        command = clock.now + 10.0 + k / 10.0
+        tick, exit_at = clock.now, None
+        while exit_at is None and tick < command + 90.0:
+            clock.now = tick
+            if monitor.seek_expired():
+                exit_at = tick
+            elif monitor.due():
+                clock.now = tick + read_s
+                seeking = clock.now >= command
+                monitor.update({'time-pos': 3000.0 if seeking else 600.0, 'pause': False, 'seeking': seeking,
+                                'paused-for-cache': False})
+            tick += resilience.WATCH_S
+        assert exit_at is not None
+        exits.append(exit_at - command)
+    assert resilience.WATCH_S == 1.0
+    assert max(exits) <= resilience.SEEK_LIMIT_S
+    assert min(exits) >= resilience.SEEK_LIMIT_S - 2 * resilience.SAMPLE_S - resilience.WATCH_S
+
+
+def test_t06_window_and_direct_ask_the_monitor_on_the_watch_tick():
+    api, engine = LeaseApi(), TrackingEngine()
+    app, w = _window(api, engine)
+    assert w.process_timer.interval() == int(resilience.WATCH_S * 1000)
+    w.close()
+    app.processEvents()
+    direct, surface, worker, api, codes = cinema_player()
+    assert direct.timer.interval() == int(resilience.WATCH_S * 1000)
+    direct.shutdown()
 
 
 def test_t06_a_single_time_pos_change_never_moves_the_deadline():
@@ -103,10 +143,10 @@ def test_t06_a_single_time_pos_change_never_moves_the_deadline():
     sample(monitor, clock, step=30.0, **{'time-pos': 3001.0, 'seeking': True})         # one jitter of time-pos
     sample(monitor, clock, step=10.0, **{'time-pos': 3001.0, 'paused-for-cache': True})  # demuxer done, no data
     sample(monitor, clock, step=10.0, **{'time-pos': 3001.6, 'paused-for-cache': True})  # one frame, underrun again
-    sample(monitor, clock, step=24.0, **{'time-pos': 3001.6, 'paused-for-cache': True})
-    assert clock.now - started == pytest.approx(74.0)
+    sample(monitor, clock, step=23.5, **{'time-pos': 3001.6, 'paused-for-cache': True})
+    assert clock.now - started == pytest.approx(73.5)
     assert not monitor.seek_expired()
-    clock.now = started + 75.0
+    clock.now = started + 74.0  # the last 1 s watch tick before the deadline
     assert monitor.seek_expired()
 
 
@@ -117,9 +157,9 @@ def test_t06_a_new_viewer_target_is_a_new_command_and_a_pause_alone_never_stalls
     sample(monitor, clock, step=0.1, **{'time-pos': 3000.0, 'seeking': True})
     sample(monitor, clock, step=50.0, **{'time-pos': 5000.0, 'seeking': True})  # the viewer seeks elsewhere
     second = clock.now
-    clock.now = second + 74.0
+    clock.now = second + 73.5
     assert not monitor.seek_expired() and monitor.operation.target == 5000.0
-    clock.now = second + 75.0
+    clock.now = second + 74.0  # the last 1 s watch tick before the deadline
     assert monitor.seek_expired()
     paused = PlaybackMonitor(clock=clock)
     paused.arm()
@@ -233,7 +273,7 @@ def test_t06_direct_seek_without_a_result_exits_visibly_at_75s():
     _playing_cinema_film(direct, surface, worker)
     clock = Clock(time.monotonic() + 1.0)  # continues the real clock the monitor sampled with
     direct.monitor.clock = clock
-    _watch_n(direct, clock, 73.0, **{'time-pos': 3000.0, 'seeking': True})  # deadline: <= 75 s from the command
+    _watch_n(direct, clock, 72.0, **{'time-pos': 3000.0, 'seeking': True})  # deadline: <= 75 s from the command
     assert not direct.recovery_timer.isActive() and not direct.splash.error
     _watch_n(direct, clock, 3.0, **{'time-pos': 3000.0, 'seeking': True})
     assert not direct.recovery_timer.isActive() and codes == []

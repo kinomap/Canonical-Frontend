@@ -41,6 +41,10 @@ STALL_S = 75.0              # Not paused, clock frozen this long -> reconnect (b
 SEEK_LIMIT_S = 75.0
 SEEK_NEW_TARGET_S = 2.0
 SAMPLE_S = 2.0              # How often the monitor reads the engine while a film plays.
+# 0.4.11: Window (check_process) and Direct (_watch) ask the monitor on a 1 s QTimer tick. seek_expired() answers on
+# the last tick before the deadline, so the managed exit is never up to a tick after it (06b on 5c9d63f: 75.23 s and
+# 75.55 s after the command).
+WATCH_S = 1.0
 MAX_ATTEMPTS = 6            # Reconnects inside WINDOW_S before the viewer gets an error.
 WINDOW_S = 900.0
 HEALTHY_S = 120.0           # Played this long after a reconnect: earlier failures are forgotten.
@@ -202,9 +206,10 @@ class PlaybackMonitor:
     """Samples a playing engine; ``stalled()`` once the film clock stands still while not paused, ``seek_expired()``
     once a seek did not land within ``seek_limit_s`` of the viewer's command."""
 
-    def __init__(self, *, stall_s=STALL_S, sample_s=SAMPLE_S, clock=time.monotonic, seek_limit_s=SEEK_LIMIT_S):
+    def __init__(self, *, stall_s=STALL_S, sample_s=SAMPLE_S, clock=time.monotonic, seek_limit_s=SEEK_LIMIT_S,
+                 watch_s=WATCH_S):
         self.stall_s, self.sample_s, self.clock = float(stall_s), float(sample_s), clock
-        self.seek_limit_s = float(seek_limit_s)
+        self.seek_limit_s, self.watch_s = float(seek_limit_s), float(watch_s)
         self.busy = False
         self.reset()
 
@@ -289,8 +294,9 @@ class PlaybackMonitor:
         return snap
 
     def seek_expired(self):
-        """0.4.11: the seek did not land within ``seek_limit_s`` of the viewer's command: managed exit."""
-        return bool(self.operation is not None and self.operation.expired(self.clock()))
+        """0.4.11: the seek did not land within ``seek_limit_s`` of the viewer's command: managed exit. The UIs ask
+        once per watch tick (``watch_s``): the deadline falls before the next tick, so this tick already exits."""
+        return bool(self.operation is not None and self.operation.expired(self.clock() + self.watch_s))
 
     def stalled(self):
         """Frozen clock while playing (no seek waiting: a waiting seek ends by ``seek_expired`` instead)."""

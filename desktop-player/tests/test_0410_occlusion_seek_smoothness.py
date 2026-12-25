@@ -315,7 +315,8 @@ def test_a_seek_that_never_lands_ends_at_seek_limit_s_and_resumes_at_its_target(
     assert not monitor.stalled()
     sample(monitor, clock, **{'time-pos': 3000.0, 'seeking': True})   # time-pos is the target while seeking
     started = clock.now
-    for _ in range(int(resilience.SEEK_LIMIT_S / monitor.sample_s) - 1):
+    # Counted from the sample before the command; the last 1 s watch tick before the deadline already exits.
+    for _ in range(int(resilience.SEEK_LIMIT_S / monitor.sample_s) - 2):
         sample(monitor, clock, **{'time-pos': 3000.0, 'seeking': True})
         assert not monitor.stalled() and not monitor.seek_expired()
     clock.now = started + resilience.SEEK_LIMIT_S
