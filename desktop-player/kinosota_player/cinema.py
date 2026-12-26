@@ -33,6 +33,7 @@ from PySide6.QtOpenGL import QOpenGLFramebufferObject, QOpenGLTexture, QOpenGLTe
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 from . import libmpv
+from .film_input import FilmInput
 from . import intro_source
 from .engine import WHEEL_VOLUME_STEP
 from .intro_source import BUNDLED, BUNDLED_FIRST_FRAME, BUNDLED_STILL, BUNDLED_VIDEO, DISABLED, PLAYER_TARGETS, IntroChoice
@@ -165,6 +166,9 @@ FILM_OPTIONS = [*COMMON_OPTIONS, ('keep-open', 'no'), ('pause', 'yes'), ('volume
                 ('input-default-bindings', 'yes'), ('cache', 'yes'), ('demuxer-max-bytes', FILM_CACHE_AHEAD),
                 ('demuxer-max-back-bytes', FILM_CACHE_BACK), ('demuxer-readahead-secs', FILM_READAHEAD_S),
                 ('cache-secs', FILM_READAHEAD_S), ('cache-pause-wait', '1'), ('cache-pause-initial', 'no'),
+                # 0.4.12: Qt owns the cursor. mpv's own auto-hide only made its core wait for the video output (vo_control)
+                # on the first pointer move after a pause.
+                ('cursor-autohide', 'no'),
                 ('network-timeout', '60'), ('stream-lavf-o', 'reconnect=1,reconnect_streamed=1,reconnect_delay_max=3'),
                 ('scripts', FILM_SCRIPTS), ('script-opts', FILM_SCRIPT_OPTS)]
 # engine.Mpv window flags have no meaning here: the surface is the window.
@@ -357,7 +361,7 @@ def wheel_volume_notches(angle_delta, inverted=False):
 
 # View -----------------------------------------------------------------------------------------------------------
 class _Layer:
-    __slots__ = ('name', 'player', 'fbo', 'alpha', 'armed', 'armed_at', 'has_frame', 'stale')
+    __slots__ = ('name', 'player', 'fbo', 'alpha', 'armed', 'armed_at', 'has_frame', 'stale', 'swap_due')
 
     def __init__(self, name, player, alpha):
         self.name, self.player, self.alpha = name, player, alpha
@@ -366,6 +370,7 @@ class _Layer:
         self.armed_at = None    # 0.2.5: monotonic time of arm(), for the composited-frame watch.
         self.has_frame = False
         self.stale = False      # 0.4.10: the drain consumed frames the FBO never got: redraw on the next paint.
+        self.swap_due = False   # 0.4.12: rendered since the last swap: the next frameSwapped is this layer's.
 
 
 class CinemaView(QOpenGLWidget):
@@ -413,6 +418,7 @@ class CinemaView(QOpenGLWidget):
         self.paced_paints = 0      # Paints deferred to their frame's display time.
         self._wake_at = None       # When the paint for the first unanswered mpv wake was due (monotonic).
         self._last_wake = None
+        self._frame_requested = False  # 0.4.12: the coming paint is for a due video frame, not a Qt repaint.
         self._drain_started = None
         self._drain_blind = False  # This drain episode could not consume frames (context not current).
         self.drain_timer = QTimer(self)
@@ -422,7 +428,7 @@ class CinemaView(QOpenGLWidget):
         self.pace_timer = QTimer(self)
         self.pace_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.pace_timer.setSingleShot(True)
-        self.pace_timer.timeout.connect(self.update)
+        self.pace_timer.timeout.connect(self._paint_frame)
         # libmpv calls the update callback on its own threads: emitting a signal there posts a queued call to the
         # UI thread (thread-safe, coalesced by update()); a callback that arrives while a paint is pending is not lost
         # either, because paintGL asks every core for update_flags() on each paint.
@@ -643,15 +649,18 @@ class CinemaView(QOpenGLWidget):
         return max(1, round(self.width() * ratio)), max(1, round(self.height() * ratio))
 
     def paintGL(self):
+        """Render the video frames that are due, then composite every layer.
+
+        Qt also paints for its own reasons (✕ fading, focus, an expose). 0.4.12: such a paint shows the current picture
+        again; a frame waiting for its display time keeps waiting for it (pace_timer)."""
         if not self.initialized:
             return
-        self.pace_timer.stop()
-        self._wake_at = None
+        requested, self._frame_requested = self._frame_requested, False
         if self.draining:
             self._end_drain(resumed=True)
         gl = self.context().functions()
         width, height = self._device_size()
-        fresh = []
+        fresh, waiting = [], None
         for name in self.ORDER:
             layer = self.layers.get(name)
             if layer is None or not layer.player.render_context:
@@ -660,13 +669,26 @@ class CinemaView(QOpenGLWidget):
             resized = layer.fbo is None or layer.fbo.size() != QSize(width, height)
             if resized:
                 layer.fbo = QOpenGLFramebufferObject(QSize(width, height))
-            if flags & libmpv.RENDER_UPDATE_FRAME or resized or layer.stale or (layer.armed and not layer.has_frame):
-                layer.player.render(layer.fbo.handle(), width, height, flip=True)
-                layer.stale = False
-                self._restore_state(gl)
-                if layer.armed and not layer.has_frame:
-                    layer.has_frame = True
-                    fresh.append(name)
+            redraw = resized or layer.stale or (layer.armed and not layer.has_frame)
+            if not redraw and not flags & libmpv.RENDER_UPDATE_FRAME:
+                continue
+            if not redraw and not requested:
+                ahead = self._not_due_ms(layer)
+                if ahead:
+                    waiting = ahead if waiting is None else min(waiting, ahead)
+                    continue
+            layer.player.render(layer.fbo.handle(), width, height, flip=True)
+            layer.stale = False
+            layer.swap_due = True
+            self._restore_state(gl)
+            if layer.armed and not layer.has_frame:
+                layer.has_frame = True
+                fresh.append(name)
+        if waiting is None:
+            self.pace_timer.stop()
+            self._wake_at = None
+        else:
+            self._pace(waiting)
         gl.glBindFramebuffer(GL_FRAMEBUFFER, self.defaultFramebufferObject())
         gl.glViewport(0, 0, width, height)
         gl.glClearColor(self.background.redF(), self.background.greenF(), self.background.blueF(), 1.0)
@@ -716,8 +738,11 @@ class CinemaView(QOpenGLWidget):
                            QOpenGLTextureBlitter.Origin.OriginTopLeft)
 
     def _swapped(self):
+        """render.h: a swap is reported for a frame that was rendered. Qt also swaps for overlay and focus repaints."""
         for layer in self.layers.values():
-            layer.player.report_swap()
+            if layer.swap_due:
+                layer.swap_due = False
+                layer.player.report_swap()
 
     # 0.4.10: frame pacing and the background drain ------------------------------------------------------------
     def _woken(self):
@@ -731,13 +756,33 @@ class CinemaView(QOpenGLWidget):
             if self._wake_at is None:
                 self._wake_at = now
             self.pace_timer.stop()
-            self.update()  # Also while draining: the compositor may come back at any moment.
+            self._paint_frame()  # Also while draining: the compositor may come back at any moment.
             return
+        self._pace(delay)
+
+    def _paint_frame(self):
+        self._frame_requested = True
+        self.update()
+
+    def _pace(self, delay):
+        """Paint the queued frame in ``delay`` ms (or earlier, when that is already planned)."""
+        delay = min(delay, PACE_MAX_MS)
         if self._wake_at is None:
-            self._wake_at = now + delay / 1000.0  # The drain gap counts from the paint we asked for.
+            self._wake_at = time.monotonic() + delay / 1000.0  # The drain gap counts from the paint we asked for.
         if not self.pace_timer.isActive() or self.pace_timer.remainingTime() > delay:
             self.paced_paints += 1
             self.pace_timer.start(int(delay))
+
+    def _not_due_ms(self, layer):
+        """Milliseconds until this layer's queued frame should be painted; 0.0: now."""
+        if not FRAME_PACING:
+            return 0.0
+        try:
+            ahead = layer.player.frame_delay_ms()
+        except Exception:  # A core going away: just paint.
+            return 0.0
+        ahead = (ahead or 0.0) - PACE_LEAD_MS
+        return ahead if ahead >= 1.0 else 0.0
 
     def _pace_delay(self):
         """Milliseconds to wait before painting (None: paint now)."""
@@ -791,6 +836,7 @@ class CinemaView(QOpenGLWidget):
                 else:
                     layer.player.render(0, 0, 0, flip=True, skip_rendering=True)
                 layer.player.report_swap()
+                layer.swap_due = False
                 layer.stale = consumed = True
                 self.drain_frames += 1
             if consumed:
@@ -836,6 +882,7 @@ class CinemaView(QOpenGLWidget):
     def mouseReleaseEvent(self, event):
         name = _BUTTONS.get(event.button())
         if name:
+            self.mouseMoved.emit(self._device_point(event.position()))
             self.mouseButton.emit(name, False)
         super().mouseReleaseEvent(event)
 
@@ -971,6 +1018,7 @@ class CinemaSurface(QObject):
         self.ad_timer.setInterval(READY_POLL_MS)
         self.ad_timer.timeout.connect(self._ad_tick)
         self._events.connect(self._drain, Qt.ConnectionType.QueuedConnection)
+        self.film_input = FilmInput(self)  # 0.4.12: pointer, buttons, keys and wheel never wait for the core.
         self.view.frameReady.connect(self._frame_ready)
         self.view.paintResumed.connect(self._paint_resumed)
         self.view.glFailed.connect(self._fail)
@@ -989,6 +1037,7 @@ class CinemaSurface(QObject):
             self.film_props = {}
             for prop in FILM_OBSERVED:
                 player.observe(prop)
+            self.film_input.bind(player)
         self.handles[name] = player
         self.view.attach(name, player, 1.0 if name == 'intro' else 0.0)
         return player
@@ -996,6 +1045,7 @@ class CinemaSurface(QObject):
     def _close(self, name):
         if name == 'film':
             self._set_menu_open(False)
+            self.film_input.bind(None)
         player = self.handles.pop(name, None)
         self.view.detach(name)
         if player is not None:
@@ -1623,12 +1673,8 @@ class CinemaSurface(QObject):
         self._mouse_button(name, False)
 
     def send_key(self, name):
-        film = self.handles.get('film')
-        if name and film is not None and self.accepts_input():
-            try:
-                film.command('keypress', name)
-            except libmpv.MpvError:
-                pass
+        if name and self.accepts_input():
+            self.film_input.send('keypress', name)
 
     def wheel_volume(self, notches):
         """The mouse wheel changes the film volume and never seeks.
@@ -1637,14 +1683,9 @@ class CinemaSurface(QObject):
         «seek ±10 s» and its OSC seek bar reacts to them too, so the film jumped while the volume moved.
         Only the open track menu gets them (CinemaView.menuWheel): there they scroll its list.
         """
-        film = self.handles.get('film')
         step = round(WHEEL_VOLUME_STEP * float(notches), 2)
-        if not step or film is None or not self.accepts_input():
-            return
-        try:
-            film.command('osd-auto', 'add', 'volume', f'{step:g}')  # mpv clamps it and shows its volume bar.
-        except libmpv.MpvError:
-            pass
+        if step and self.accepts_input():
+            self.film_input.send('osd-auto', 'add', 'volume', f'{step:g}')  # mpv clamps it and shows its volume bar.
 
     def _film_volume_level(self):
         film = self.handles.get('film')
@@ -1665,6 +1706,10 @@ class CinemaSurface(QObject):
                     break
 
     def _event(self, name, player, event):
+        if event.id == libmpv.EVENT_COMMAND_REPLY:
+            if name == 'film':
+                self.film_input.replied(event.reply)
+            return
         if name == 'film' and event.id == libmpv.EVENT_FILE_LOADED:
             self._stage('file_loaded')
         if event.id == libmpv.EVENT_PLAYBACK_RESTART:
@@ -1846,20 +1891,12 @@ class CinemaSurface(QObject):
 
     # Input --------------------------------------------------------------------------------------------------
     def _mouse_moved(self, point):
-        film = self.handles.get('film')
-        if film is not None and self.accepts_input():
-            try:
-                film.command('mouse', int(point.x()), int(point.y()))
-            except libmpv.MpvError:
-                pass
+        if self.accepts_input():
+            self.film_input.move(point.x(), point.y())
 
     def _mouse_button(self, name, down):
-        film = self.handles.get('film')
-        if film is not None and self.accepts_input():
-            try:
-                film.command('keydown' if down else 'keyup', name)
-            except libmpv.MpvError:
-                pass
+        if self.accepts_input():
+            self.film_input.send('keydown' if down else 'keyup', name)
 
     # Failure ------------------------------------------------------------------------------------------------
     def _exposed(self):

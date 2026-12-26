@@ -8,10 +8,10 @@ import uuid
 from urllib.parse import urlsplit
 
 from PySide6.QtCore import (QAbstractAnimation, QCoreApplication, QEasingCurve, QEvent, QObject, QPointF,
-                            QPropertyAnimation, QRect, QRectF, QRunnable, QThreadPool, QTimer, Qt, Signal, Slot)
+                            Property, QPropertyAnimation, QRect, QRectF, QRunnable, QThreadPool, QTimer, Qt, Signal, Slot)
 from PySide6.QtGui import QBrush, QColor, QCursor, QGuiApplication, QImage, QLinearGradient, QPainter, QRadialGradient
 from PySide6.QtWidgets import (QApplication, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLayout, QPushButton,
-                               QVBoxLayout, QWidget)
+                               QStyle, QStyleOptionButton, QStylePainter, QVBoxLayout, QWidget)
 
 from .api import Api, ApiError
 from . import cinema as cinema_module
@@ -217,6 +217,41 @@ class _QuitWatch(QObject):
         self.quitting = False
 
 
+class FadingButton(QPushButton):
+    """0.4.12: a button that fades by painting itself translucent.
+
+    QGraphicsOpacityEffect renders the widget and what is under it through an offscreen pixmap on every step, over a
+    QOpenGLWidget at that. Here a step repaints the button's own rectangle only, and only for a visible change."""
+
+    STEPS = 8
+
+    def __init__(self, text, parent=None):
+        super().__init__(text, parent)
+        self._opacity = 1.0
+
+    def getOpacity(self):
+        return self._opacity
+
+    def setOpacity(self, value):
+        value = round(max(0.0, min(1.0, float(value))) * self.STEPS) / self.STEPS
+        if value != self._opacity:
+            self._opacity = value
+            self.update()
+
+    opacity = Property(float, getOpacity, setOpacity)
+
+    def paintEvent(self, event):
+        if self._opacity >= 1.0:
+            super().paintEvent(event)
+            return
+        painter = QStylePainter(self)
+        painter.setOpacity(self._opacity)
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        painter.drawControl(QStyle.ControlElement.CE_PushButton, option)
+        painter.end()
+
+
 class DirectLaunchSplash(QWidget):
     """The launch window: the KINOSOTA intro until the film dissolves in (cinema), or the logo still.
 
@@ -266,16 +301,16 @@ class DirectLaunchSplash(QWidget):
         self.resize_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.resize_button.clicked.connect(lambda _checked=False: self.toggle_mode())
         top.addWidget(self.resize_button)
-        self.close_button = QPushButton('✕', self)
+        self.close_button = FadingButton('✕', self)
+        keep = self.close_button.sizePolicy()
+        keep.setRetainSizeWhenHidden(True)  # 0.4.12: ✕ comes and goes over the film without a new layout pass.
+        self.close_button.setSizePolicy(keep)
         self.close_button.setObjectName('directLaunchClose')
         self.close_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.close_button.setToolTip('Отменить запуск')
         self.close_button.setAccessibleName('Отменить запуск')
         self.close_button.clicked.connect(self.cancelRequested)  # Signal to signal: the checked flag is dropped.
-        self.close_effect = QGraphicsOpacityEffect(self.close_button)
-        self.close_effect.setOpacity(1.0)
-        self.close_button.setGraphicsEffect(self.close_effect)
-        self.close_fade = QPropertyAnimation(self.close_effect, b'opacity', self)
+        self.close_fade = QPropertyAnimation(self.close_button, b'opacity', self)
         self.close_fade.setDuration(CLOSE_FADE_MS)
         self.close_fade.setEasingCurve(QEasingCurve.Type.InOutCubic)
         self.close_fade.finished.connect(self._close_fade_finished)
@@ -522,7 +557,7 @@ class DirectLaunchSplash(QWidget):
             self.chrome_timer.stop()
             self.close_fade.stop()
             self._film_close_shown = False
-            self.close_effect.setOpacity(1.0)
+            self.close_button.setOpacity(1.0)
             self.close_button.setVisible(True)
         elif self._film_close_shown:
             self.close_button.setVisible(True)
@@ -542,7 +577,6 @@ class DirectLaunchSplash(QWidget):
             return
         self._film_close_shown = True
         self.close_button.setVisible(True)
-        self.close_button.raise_()
         self._fade_close(1.0)
 
     def hide_film_chrome(self):
@@ -561,7 +595,7 @@ class DirectLaunchSplash(QWidget):
 
     def _fade_close(self, target):
         self.close_fade.stop()
-        self.close_fade.setStartValue(self.close_effect.opacity())
+        self.close_fade.setStartValue(self.close_button.opacity)
         self.close_fade.setEndValue(float(target))
         self.close_fade.start()
 
@@ -631,6 +665,8 @@ class DirectLaunchSplash(QWidget):
         self.hint_label.setMaximumWidth(available)
 
     def paintEvent(self, event):
+        if self.film_mode and self.cinema is not None:
+            return  # 0.4.12: the film covers the whole window; ✕ over it must not repaint a background nobody sees.
         painter = QPainter(self)
         gradient = QLinearGradient(0, 0, 0, self.height())
         gradient.setColorAt(0.0, QColor(BACKGROUND))

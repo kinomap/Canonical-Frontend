@@ -786,7 +786,7 @@ def test_the_film_window_shows_the_cross_on_pointer_movement_and_hides_it_with_t
         splash.set_status('Буферизация видео…')
     assert splash.close_button.isVisible() and splash.film_chrome_shown()  # At once, fading in.
     splash.finish_animations()
-    assert splash.close_effect.opacity() == pytest.approx(1.0) and not splash.resize_button.isVisible()
+    assert splash.close_button.opacity == pytest.approx(1.0) and not splash.resize_button.isVisible()
     assert splash.chrome_timer.isActive() and splash.close_button.toolTip() == 'Закрыть плеер'
     QApplication.processEvents()
     corner = splash.close_button.geometry()
@@ -812,7 +812,7 @@ def test_the_film_window_shows_the_cross_on_pointer_movement_and_hides_it_with_t
     assert not splash.chrome_timer.isActive()
     splash.present()
     assert splash.resize_button.isVisible() and splash.close_button.isVisible()  # The next launch again.
-    assert splash.close_effect.opacity() == pytest.approx(1.0) and splash.close_button.toolTip() == 'Отменить запуск'
+    assert splash.close_button.opacity == pytest.approx(1.0) and splash.close_button.toolTip() == 'Отменить запуск'
     splash.dismiss()
 
 
