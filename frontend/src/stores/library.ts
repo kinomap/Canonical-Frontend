@@ -36,7 +36,7 @@ export function useLibrary(){
     if(signedOut)return}
   }
  }
- /** `client` (0.6.3): `mobile` when a phone opens a title first (useTorrentWatch.addToLibrary); otherwise the 0.5.8 request. */
+ /** `client` (0.6.3): `mobile` when a phone adds a title (libraryClientHint: «Смотреть», the bookmark); otherwise the 0.5.8 request. A removal never has a body. */
  async function toggle(item:TorrentItem,client?:LibraryClient):Promise<ToggleResult>{
   if(guest.value)return 'login'
   const row=entry(item);if(row.loading)return 'ok'
@@ -48,11 +48,12 @@ export function useLibrary(){
    row.error=error instanceof ApiError&&error.status===409?error.message:'Не удалось сохранить изменение. Попробуйте ещё раз.';return 'error'}
   finally{if(version===epoch)row.loading=false}
  }
- /** 0.5.8: «add» (never a toggle) — the action a guest started before signing in, continued right after. */
- async function save(item:TorrentItem):Promise<ToggleResult>{
+ /** 0.5.8: «add» (never a toggle) — the action a guest started before signing in, continued right after.
+  *  0.6.3.1: `client` as in toggle (LibraryButton passes libraryClientHint); without it the 0.5.8 request. */
+ async function save(item:TorrentItem,client?:LibraryClient):Promise<ToggleResult>{
   if(guest.value)return 'login'
   const row=entry(item),version=epoch;row.loading=true;row.error=''
-  try{const result=await libraryApi.set(item.kind,item.tmdb_id,true);if(version!==epoch)return 'ok';row.saved=result.saved;row.known=true;revision.value++;return 'ok'}
+  try{const result=await (client?libraryApi.set(item.kind,item.tmdb_id,true,'torrent',client):libraryApi.set(item.kind,item.tmdb_id,true));if(version!==epoch)return 'ok';row.saved=result.saved;row.known=true;revision.value++;return 'ok'}
   catch(error){if(version!==epoch)return 'ok';if(unauthorized(error)){guest.value=true;return 'login'};row.error='Не удалось сохранить изменение. Попробуйте ещё раз.';return 'error'}
   finally{if(version===epoch)row.loading=false}
  }
