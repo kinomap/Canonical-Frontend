@@ -22,6 +22,7 @@ FORMAT_NONE, FORMAT_STRING, FORMAT_OSD_STRING, FORMAT_FLAG, FORMAT_INT64, FORMAT
 FORMAT_NODE, FORMAT_NODE_ARRAY, FORMAT_NODE_MAP, FORMAT_BYTE_ARRAY = 6, 7, 8, 9
 # mpv_event_id
 EVENT_NONE, EVENT_SHUTDOWN, EVENT_LOG_MESSAGE = 0, 1, 2
+EVENT_COMMAND_REPLY = 5  # 0.4.12: the answer to mpv_command_async.
 EVENT_START_FILE, EVENT_END_FILE, EVENT_FILE_LOADED = 6, 7, 8
 EVENT_CLIENT_MESSAGE = 16  # script-message from a Lua script (the track menu says when it is open).
 EVENT_VIDEO_RECONFIG, EVENT_AUDIO_RECONFIG = 17, 18
@@ -152,6 +153,8 @@ def _declare(lib):
     lib.mpv_terminate_destroy.argtypes = [c_void_p]
     lib.mpv_set_option_string.argtypes = [c_void_p, c_char_p, c_char_p]
     lib.mpv_command.argtypes = [c_void_p, POINTER(c_char_p)]
+    lib.mpv_command_async.argtypes = [c_void_p, c_uint64, POINTER(c_char_p)]
+    lib.mpv_command_async.restype = c_int
     lib.mpv_set_property_string.argtypes = [c_void_p, c_char_p, c_char_p]
     lib.mpv_get_property_string.argtypes = [c_void_p, c_char_p]
     lib.mpv_get_property_string.restype = c_void_p
@@ -248,11 +251,12 @@ def node_value(node):
 
 
 class Event:
-    __slots__ = ('id', 'error', 'name', 'value', 'reason', 'args')
+    __slots__ = ('id', 'error', 'name', 'value', 'reason', 'args', 'reply')
 
-    def __init__(self, event_id, error=0, name=None, value=None, reason=None, args=None):
+    def __init__(self, event_id, error=0, name=None, value=None, reason=None, args=None, reply=0):
         self.id, self.error, self.name, self.value, self.reason = event_id, error, name, value, reason
         self.args = list(args) if args else []
+        self.reply = reply  # reply_userdata of the request this event answers (EVENT_COMMAND_REPLY).
 
     def __repr__(self):
         return (f'Event(id={self.id}, name={self.name!r}, value={self.value!r}, reason={self.reason}, '
@@ -308,6 +312,16 @@ class Mpv:
         if code < 0:
             raise MpvError(str(args[0]) if args else 'command', code)
         return code
+
+    def command_async(self, *args, reply=0):
+        """0.4.12: queue a command and return at once; its result arrives as EVENT_COMMAND_REPLY with ``reply``."""
+        if not self.handle:
+            raise MpvError('command_async', -12)
+        values = [_text(a).encode() for a in args]
+        array = (c_char_p * (len(values) + 1))(*values, None)  # mpv copies the arguments before it returns.
+        code = self.lib.mpv_command_async(self.handle, reply, array)
+        if code < 0:
+            raise MpvError(str(args[0]) if args else 'command_async', code)
 
     def set(self, name, value):
         if not self.handle:
@@ -373,6 +387,8 @@ class Mpv:
             return Event(event.event_id, end.error, reason=end.reason)
         if event.event_id == EVENT_CLIENT_MESSAGE:
             return Event(event.event_id, event.error, args=client_message_args(event.data))
+        if event.event_id == EVENT_COMMAND_REPLY:
+            return Event(event.event_id, event.error, reply=event.reply_userdata)
         return Event(event.event_id, event.error)
 
     # Render API ---------------------------------------------------------------------------------------------
