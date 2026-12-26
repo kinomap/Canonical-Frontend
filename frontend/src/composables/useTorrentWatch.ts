@@ -25,6 +25,7 @@ import { hideCinemaPrestart, isCinemaPrestartCompact, showCinemaPrestart } from 
 import { audioCodecLabel, audioCodecPlayable, codecList, containerRisk, isMobileBrowser, markCodecSilent, matroskaPlayable, unsupportedCodecs } from '@/lib/browserCodecs'
 import { chooseMobilePlaybackPath, detectMobilePlatform, hlsServesAudio, type MobilePlaybackSelection } from '@/lib/mobilePlaybackPath'
 import { isSmartTvClient } from '@/lib/tvClient'
+import { libraryClientHint } from '@/lib/libraryClient'
 
 /** Live refresh while something moves (the reference re-reads every 2–3 s). */
 export const POLL_MS = PREP_POLL_MS
@@ -309,14 +310,8 @@ export function sourceTracks(s: TorrentSource): SourceTrack[] {
   return tracks
 }
 
-/**
- * 0.6.3 paired sources: «Смотреть» on a phone browser (never a Smart TV, a PC or the desktop player) tells the server
- * `client: 'mobile'`, so the first preparation of a new title loads the light phone release first and the rich PC / TV
- * release next in the background. PC / TV send nothing: the rich release first, its light phone pair next.
- */
-export function libraryClientHint(mobile = isMobileBrowser(), tv = isSmartTvClient()): 'mobile' | undefined {
-  return mobile && !tv ? 'mobile' : undefined
-}
+/** 0.6.3 paired sources: the phone hint of «Смотреть» (0.6.3.1: shared with the bookmark and the guest save). */
+export { libraryClientHint }
 
 /** The voice key of the track the browser sounds in this release (browserTrack; null: none / unknown). */
 export function leadVoiceKey(s: TorrentSource): string | null {
