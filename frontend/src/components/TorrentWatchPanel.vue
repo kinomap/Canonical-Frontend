@@ -17,8 +17,12 @@ import { LANGUAGE_NAMES, REBUILD_PROGRESS, type LanguagePill, type TorrentWatch 
 import { useAuthStore } from '@/stores/auth'
 import { formatSize, plural } from '@/utils/ruFormat'
 
-const props = defineProps<{ item: TorrentItem; state: TorrentWatch }>()
-const emit = defineEmits<{ browser: [] }>()
+const props = defineProps<{ item: TorrentItem; state: TorrentWatch; accessReason?: 'ok' | 'sign_in' | 'pro' }>()
+const emit = defineEmits<{ browser: []; 'retry-access': [] }>()
+/** 0.6.6.1: show PRO upgrade only when the server actually said PRO is required, never on sign_in/guest mismatch. */
+const proGate = computed(() =>
+  props.accessReason === 'pro' || (props.accessReason === undefined && auth.isAuthenticated.value),
+)
 const auth = useAuthStore(), route = useRoute(), router = useRouter()
 const showAudioModal = ref(false)
 /** The Globe legend under the voice list, only when some voice plays in the browser. */
@@ -70,7 +74,7 @@ const label = computed(() => {
     case 'discover': return 'Искать раздачи'
     case 'missing': return 'Найти раздачи'
     case 'stalled': return 'Запустить заново'
-    case 'subscribe': return auth.isAuthenticated.value ? 'Оформить PRO' : 'Смотреть'
+    case 'subscribe': return proGate.value ? 'Оформить PRO' : 'Смотреть'
     case 'prepare': return 'Подготовить раздачу'
     default: return 'Смотреть'
   }
@@ -92,7 +96,7 @@ const hint = computed(() => {
     case 'wait': return 'Готовим раздачу — кнопка станет активной автоматически'
     case 'stalled': return 'Подготовка давно не продвигается — можно запустить её заново'
     case 'missing': return 'Этой серии пока нет в найденных раздачах — поищем ещё'
-    case 'subscribe': return auth.isAuthenticated.value ? 'Торренты доступны по подписке PRO' : 'Войдите, чтобы смотреть'
+    case 'subscribe': return proGate.value ? 'Торренты доступны по подписке PRO' : 'Войдите, чтобы смотреть'
     // The list or the access check did not arrive (network / server): never a dead end.
     case 'retry': return state.view || state.loadError ? 'Связь с сервером прервалась — повторяем автоматически' : 'Не удалось проверить доступ — нажмите «Повторить»'
     case 'discover':
@@ -141,8 +145,8 @@ async function primary() {
   const state = props.state
   switch (state.action) {
     case 'subscribe':
-      // 0.5.8 (Block 3, variant A): a guest's «Смотреть» opens the sign-in window over this page (× keeps it).
-      if (!auth.isAuthenticated.value) openAuthModal({ reason: 'Войдите, чтобы смотреть торренты', then: () => state.refresh() })
+      // 0.5.8 (Block 3, variant A) + 0.6.6.1: guest / expired session opens AuthModal and re-checks access.
+      if (!proGate.value) openAuthModal({ reason: 'Войдите, чтобы смотреть торренты', then: () => { emit('retry-access'); void state.refresh() } })
       else await router.push('/profile?tab=billing')
       return
     case 'retry': return state.refresh()
