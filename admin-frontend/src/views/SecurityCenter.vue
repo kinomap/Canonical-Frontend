@@ -57,8 +57,13 @@
           <div class="card-label">Sign-up protection</div>
           <div class="card-row">
             <span :style="{ color: overview.email.configured ? stateMeta('PASS').color : stateMeta('UNKNOWN').color }">E-mail: {{ overview.email.provider }} · {{ overview.email.configured ? 'ready' : 'not configured' }}</span>
-            <span :style="{ color: overview.email.turnstile_configured ? stateMeta('PASS').color : stateMeta('UNKNOWN').color }">Turnstile: {{ overview.email.turnstile_configured ? 'on' : 'keys missing' }}</span>
-            <span :style="{ color: overview.email.verification_effective ? stateMeta('PASS').color : stateMeta('UNKNOWN').color }">E-mail code for new accounts: {{ overview.email.verification_effective ? 'required' : 'off (safe mode)' }}</span>
+            <span v-if="overview.email.turnstile_paused" data-test="turnstile-paused" :style="{ color: stateMeta('DEGRADED').color }">Turnstile: paused{{ overview.email.turnstile_paused_until ? ' until ' + new Date(overview.email.turnstile_paused_until).toLocaleString() : ' (manual)' }}</span>
+            <span v-else :style="{ color: overview.email.turnstile_configured ? stateMeta('PASS').color : stateMeta('UNKNOWN').color }">Turnstile: {{ overview.email.turnstile_configured ? 'on' : 'keys missing' }}</span>
+            <span v-if="overview.email.verification_paused" data-test="verification-paused" :style="{ color: stateMeta('DEGRADED').color }">E-mail code for new accounts: paused{{ overview.email.verification_paused_until ? ' until ' + new Date(overview.email.verification_paused_until).toLocaleString() : ' (manual)' }}</span>
+            <span v-else :style="{ color: overview.email.verification_effective ? stateMeta('PASS').color : stateMeta('UNKNOWN').color }">E-mail code for new accounts: {{ overview.email.verification_effective ? 'required' : 'off (safe mode)' }}</span>
+          </div>
+          <div class="card-row" data-test="signup-protection-link">
+            <span>Ключи Turnstile и Resend, паузы и диагностика служб: раздел «Домены и Cloudflare» в меню.</span>
           </div>
         </div>
         <div class="card card-wide">

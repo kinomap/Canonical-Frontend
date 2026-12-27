@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useRoute, useRouter } from 'vue-router'
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ToastContainer from './components/ToastContainer.vue'
 import BrandMark from '../../design-system/BrandMark.vue'
 
@@ -12,6 +12,21 @@ watch(() => route.fullPath, () => { mobileNavOpen.value = false })
 const pageNames: Record<string, string> = {'dashboard':'Обзор','movies':'Фильмы','metadata':'Метаданные','series':'Сериалы','movie-detail':'Карточка фильма','series-detail':'Карточка сериала','ad-studio':'Ad Studio','audience':'Пользователи и развитие','telegram':'Telegram-источники','security-center':'Security Center','account-security':'Безопасность аккаунта','media-nodes':'Медиа-ноды','media-node-detail':'Медиа-нода','media-sessions':'Медиа-сессии','media-session-detail':'Медиа-сессия','media-infrastructure':'Мониторинг','system':'Состояние системы','domains':'Домены','comments':'Комментарии','without-poster':'Без постера','blocked':'Заблокировано','garbage':'Корзина','series-garbage':'Корзина сериалов','descriptions':'Описания'}
 const pageName = computed(() => pageNames[String(route.name)] || 'Управление')
 const isLoginPage = computed(() => route.name === 'login')
+
+// 0.6.6: Domain Center health dot (GET /health-badge: last hub verdict + live pulse/pauses, no external calls).
+const healthBadge = ref<{ level: string; issues_count: number; summary: string } | null>(null)
+let badgeTimer: ReturnType<typeof setInterval> | undefined
+async function loadHealthBadge() {
+  const token = localStorage.getItem('admin_token')
+  if (isLoginPage.value || !token || document.hidden) return
+  try {
+    const response = await fetch('/api/v1/admin/domains/health-badge', { headers: { Authorization: `Bearer ${token}` } })
+    healthBadge.value = response.ok ? await response.json() : null
+  } catch { healthBadge.value = null }
+}
+onMounted(() => { loadHealthBadge(); badgeTimer = setInterval(loadHealthBadge, 60000) })
+onBeforeUnmount(() => { if (badgeTimer) clearInterval(badgeTimer) })
+watch(() => route.name, (name, previous) => { if (previous === 'login' && name !== 'login') loadHealthBadge() })
 
 const logout = async () => {
   try { await fetch('/api/v1/auth/logout', {method:'POST'}) } catch {}
@@ -161,6 +176,7 @@ const logout = async () => {
 
         <router-link to="/domains" class="nav-item" active-class="nav-item--active">
           Домены и Cloudflare
+          <span v-if="healthBadge && healthBadge.level !== 'ok'" class="nav-health-dot" :class="healthBadge.level === 'error' ? 'nav-health-dot--error' : 'nav-health-dot--warning'" role="img" :aria-label="`Domain Center: ${healthBadge.summary}`" :title="healthBadge.summary" data-test="domains-health-badge">●</span>
         </router-link>
         <router-link to="/security" class="nav-item" active-class="nav-item--active">
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -188,4 +204,8 @@ const logout = async () => {
 
 <style>
 @import './admin-theme.css';
+
+.nav-health-dot { margin-left: 6px; font-size: .8rem; line-height: 1; }
+.nav-health-dot--warning { color: var(--ui-warning); }
+.nav-health-dot--error { color: var(--ui-danger); }
 </style>
