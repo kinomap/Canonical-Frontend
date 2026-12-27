@@ -11,7 +11,7 @@ import TurnstileWidget from '@/components/TurnstileWidget.vue'
 const emit = defineEmits<{ success: [] }>()
 const auth = useAuthStore()
 const code = ref(''), busy = ref(false), error = ref(''), notice = ref(''), wait = ref(60)
-const changing = ref(false), newEmail = ref(''), siteKey = ref<string | null>(null), token = ref('')
+const changing = ref(false), newEmail = ref(''), siteKey = ref<string | null>(null), token = ref(''), widget = ref<InstanceType<typeof TurnstileWidget> | null>(null)
 const address = computed(() => auth.user.value?.email || '')
 let timer: ReturnType<typeof setInterval> | undefined
 function countdown(seconds: number) {
@@ -44,14 +44,14 @@ async function resend() {
   busy.value = true; error.value = ''; notice.value = ''
   try { const r = await apiClient.resendEmailCode(token.value); countdown(r.resend_after || 60); notice.value = 'Новый код отправлен.' }
   catch (e) { error.value = explain(e, 'Не удалось отправить код.') }
-  finally { busy.value = false }
+  finally { busy.value = false; widget.value?.reset() }
 }
 async function change() {
   if (busy.value || !newEmail.value.trim()) return
   busy.value = true; error.value = ''; notice.value = ''
   try { const r = await apiClient.changeEmail(newEmail.value.trim(), token.value); await auth.fetchCurrentUser(); countdown(r.resend_after || 60); changing.value = false; code.value = ''; notice.value = 'Код отправлен на новый адрес.' }
   catch (e) { error.value = explain(e, 'Не удалось сменить адрес.') }
-  finally { busy.value = false }
+  finally { busy.value = false; widget.value?.reset() }
 }
 </script>
 <template>
@@ -67,7 +67,7 @@ async function change() {
       <p v-if="error" role="alert">{{ error }}</p>
       <button :disabled="busy">Отправить код на этот адрес</button>
     </form>
-    <TurnstileWidget :site-key="siteKey" action="email" @token="token = $event" />
+    <TurnstileWidget ref="widget" :site-key="siteKey" action="email" @token="token = $event" />
     <div class="email-verify-actions">
       <button type="button" class="auth-text-btn" :disabled="busy || wait > 0" data-testid="email-resend" @click="resend">{{ wait > 0 ? `Отправить снова через ${wait} с` : 'Отправить код снова' }}</button>
       <button type="button" class="auth-text-btn" @click="changing = !changing; error = ''">{{ changing ? 'Ввести код' : 'Изменить адрес' }}</button>
