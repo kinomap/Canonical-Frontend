@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import TurnstileWidget from '@/components/TurnstileWidget.vue'
+import SignUpForm from '@/components/SignUpForm.vue'
 import RegisterView from '@/views/RegisterView.vue'
 import LoginView from '@/views/LoginView.vue'
 import regSrc from '@/views/RegisterView.vue?raw'
@@ -121,6 +122,7 @@ describe('0.6.5.1 Auth pages layout, Turnstile async mount & e-mail verification
     await flushPromises()
 
     expect(renderMock).toHaveBeenCalledTimes(1)
+    expect(renderMock.mock.calls[0][1].action).toBe('register')
 
     const inputs = wrapper.findAll('.form-input')
     await inputs[0].setValue('freshuser')
@@ -182,6 +184,7 @@ describe('0.6.5.1 Auth pages layout, Turnstile async mount & e-mail verification
     await flushPromises()
 
     expect(renderMock).toHaveBeenCalledTimes(1)
+    expect(renderMock.mock.calls[0][1].action).toBe('login')
     expect(wrapper.text()).toContain('Подтвердите, что вы не робот')
 
     lastCallback?.('cf-login-token')
@@ -207,6 +210,7 @@ describe('0.6.5.1 Auth pages layout, Turnstile async mount & e-mail verification
     const wrapper = mount(EmailVerifyPanel)
     await flushPromises()
     expect(renderMock).toHaveBeenCalledTimes(1)
+    expect(renderMock.mock.calls[0][1].action).toBe('email-resend')
     lastCallback?.('cf-resend-1')
     vi.advanceTimersByTime(61000)
     await flushPromises()
@@ -216,7 +220,25 @@ describe('0.6.5.1 Auth pages layout, Turnstile async mount & e-mail verification
     expect(apiClient.resendEmailCode).toHaveBeenCalledWith('cf-resend-1')
     expect(resetMock).toHaveBeenCalledWith('widget-1')
 
+    const changeToggle = wrapper.findAll('.auth-text-btn')[1]
+    await changeToggle.trigger('click')
+    await flushPromises()
+    expect(renderMock).toHaveBeenCalledTimes(2)
+    expect(renderMock.mock.calls[1][1].action).toBe('email-change')
+
     wrapper.unmount()
     vi.useRealTimers()
+  })
+
+  it('SignUpForm also passes action="register" matching backend /auth/register', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ turnstile_site_key: '0x4AAAAAA_TEST_KEY', email_verification: true }),
+    })))
+    const wrapper = mount(SignUpForm)
+    await flushPromises()
+    expect(renderMock).toHaveBeenCalledTimes(1)
+    expect(renderMock.mock.calls[0][1].action).toBe('register')
+    wrapper.unmount()
   })
 })

@@ -154,7 +154,7 @@ async function handleSubmit() {
             />
           </div>
 
-          <TurnstileWidget ref="turnstileWidget" :site-key="siteKey" action="signup" @token="turnstileToken = $event" />
+          <TurnstileWidget ref="turnstileWidget" :site-key="siteKey" action="register" @token="turnstileToken = $event" />
 
           <button type="submit" class="submit-btn" :disabled="loading">
             <span v-if="loading">{{ t("Creating Account...") }}</span>
