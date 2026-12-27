@@ -21,6 +21,7 @@ import { browserTrack, markBrowserSilent, releaseName, useTorrentWatch } from '@
 import { isMobileBrowser } from '@/lib/browserCodecs'
 import { useAuthStore } from '@/stores/auth'
 import { ApiError } from '@/api/client'
+import { renewBrowserSessionOutcome } from '@/browserAuth'
 import { openAuthModal } from '@/composables/useAuthModal'
 import { NEW_RELEASE_YEAR } from '@/router/catalogSections'
 import { formatBudget, formatClock, formatDate, plural } from '@/utils/ruFormat'
@@ -129,7 +130,29 @@ async function loadAccess(version:number,signal:AbortSignal){
  playbackAccess.value=null;accessError.value=false;accessReason.value=undefined
  // A hung check never locks the page: after 5 s it counts as failed and the viewer can retry.
  const limit=timeoutSignal(5000,signal)??signal
- try{const result=await torrentsApi.access(limit);if(version===generation&&check===accessGeneration){accessReason.value=result.reason||(result.allowed?'ok':(auth.isAuthenticated.value?'pro':'sign_in'));playbackAccess.value=result.allowed}}
+ try{
+  let result=await torrentsApi.access(limit)
+  // 0.6.6.1: when an older 12 h session cookie was already evicted by the browser, /playback-access
+  // answers 200 signed_in=false without triggering 401 refresh. Renew once before showing any gate.
+  if(version===generation&&check===accessGeneration&&!result.allowed&&auth.isAuthenticated.value&&(result.signed_in===false||result.reason==='sign_in')){
+   const outcome=await renewBrowserSessionOutcome()
+   if(version!==generation||check!==accessGeneration||signal.aborted)return
+   if(outcome==='renewed'){
+    result=await torrentsApi.access(timeoutSignal(5000,signal)??signal)
+   }else if(outcome==='unavailable'){
+    accessError.value=true
+    return
+   }else{
+    accessReason.value='sign_in'
+    playbackAccess.value=false
+    return
+   }
+  }
+  if(version===generation&&check===accessGeneration){
+   accessReason.value=result.reason||(result.allowed?'ok':(result.signed_in===false?'sign_in':(result.requirement==='pro'&&auth.isAuthenticated.value?'pro':'sign_in')))
+   playbackAccess.value=result.allowed
+  }
+ }
  catch(e){
   if(version!==generation||check!==accessGeneration||signal.aborted)return
   // A session the browser could not renew is a guest: the sign-in invite, never «PRO only» nor an error.
@@ -221,7 +244,7 @@ onBeforeUnmount(()=>{++generation;controller?.abort();clearTimeout(heroTimer)})
       <div v-if="detail.rating||statusBadge" class="title-badges"><span v-if="detail.rating" class="title-score">{{detail.rating.toFixed(1)}}<span class="source-label">TMDB</span></span><span v-if="statusBadge" class="title-status">{{statusBadge}}</span></div>
       <p v-if="lengthFact||detail.genres?.length" class="title-facts"><span v-if="lengthFact" class="title-length">{{lengthFact}}</span><span v-if="lengthFact&&detail.genres?.length" class="title-dot" aria-hidden="true">•</span><template v-for="(g,i) in detail.genres" :key="g.id"><span v-if="i" class="title-sep" aria-hidden="true">|</span><router-link class="title-genre" :to="{path:'/torrents',query:{kind:detail.kind,genre:String(g.id)}}">{{genreName(g.name)}}</router-link></template></p>
       <TorrentPosterStatus v-if="mobile" :state="watchState" />
-      <TorrentWatchPanel ref="panel" :item="detail" :state="watchState" @browser="playInBrowser" />
+      <TorrentWatchPanel ref="panel" :item="detail" :state="watchState" :access-reason="accessReason" @browser="playInBrowser" @retry-access="retryAccess" />
      </div>
     </div>
     <div class="title-details">
