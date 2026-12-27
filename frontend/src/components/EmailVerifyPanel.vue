@@ -67,7 +67,7 @@ async function change() {
       <p v-if="error" role="alert">{{ error }}</p>
       <button :disabled="busy">Отправить код на этот адрес</button>
     </form>
-    <TurnstileWidget ref="widget" :site-key="siteKey" action="email" @token="token = $event" />
+    <TurnstileWidget ref="widget" :site-key="siteKey" :action="changing ? 'email-change' : 'email-resend'" @token="token = $event" />
     <div class="email-verify-actions">
       <button type="button" class="auth-text-btn" :disabled="busy || wait > 0" data-testid="email-resend" @click="resend">{{ wait > 0 ? `Отправить снова через ${wait} с` : 'Отправить код снова' }}</button>
       <button type="button" class="auth-text-btn" @click="changing = !changing; error = ''">{{ changing ? 'Ввести код' : 'Изменить адрес' }}</button>

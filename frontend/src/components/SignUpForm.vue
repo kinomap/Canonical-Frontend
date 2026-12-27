@@ -36,7 +36,7 @@ async function submit() {
     <label>Электронная почта<input v-model="email" name="email" type="email" autocomplete="email" required maxlength="254" inputmode="email" autocapitalize="off" /></label>
     <label>Пароль (15–128 символов)<input v-model="password" name="new-password" type="password" autocomplete="new-password" required minlength="15" maxlength="128" /></label>
     <label>Повторите пароль<input v-model="confirm" name="confirm-password" type="password" autocomplete="new-password" required minlength="15" maxlength="128" /></label>
-    <TurnstileWidget ref="widget" :site-key="siteKey" action="signup" @token="token = $event" />
+    <TurnstileWidget ref="widget" :site-key="siteKey" action="register" @token="token = $event" />
     <p v-if="error" role="alert">{{ error }}</p>
     <button :disabled="busy">{{ busy ? 'Создаём…' : 'Зарегистрироваться' }}</button>
   </form>

@@ -9,6 +9,7 @@ const emit = defineEmits<{ token: [value: string] }>()
 const host = ref<HTMLElement | null>(null)
 let widgetId: string | null = null
 let mountedKey: string | null = null
+let mountedAction: string | null = null
 let mounting = false
 let disposed = false
 type Turnstile = { render: (el: HTMLElement, o: Record<string, unknown>) => string; reset: (id: string) => void; remove: (id: string) => void }
@@ -31,22 +32,25 @@ function unmountWidget() {
   if (widgetId && w.turnstile) w.turnstile.remove(widgetId)
   widgetId = null
   mountedKey = null
+  mountedAction = null
 }
 async function mount() {
+  const action = props.action || 'register'
   if (disposed || !props.siteKey || !host.value || mounting) return
-  if (widgetId && mountedKey === props.siteKey) return
-  if (widgetId) unmountWidget()
+  if (widgetId && mountedKey === props.siteKey && mountedAction === action) return
+  if (widgetId) { unmountWidget(); emit('token', '') }
   mounting = true
   const key = props.siteKey
   try {
     const api = await load()
-    if (disposed || !api || !host.value || props.siteKey !== key) return
-    if (widgetId && mountedKey === key) return
+    if (disposed || !api || !host.value || props.siteKey !== key || (props.action || 'register') !== action) return
+    if (widgetId && mountedKey === key && mountedAction === action) return
     widgetId = api.render(host.value, {
-      sitekey: key, action: props.action || 'signup', theme: 'dark', appearance: 'interaction-only',
+      sitekey: key, action, theme: 'dark', appearance: 'interaction-only',
       callback: (t: string) => emit('token', t), 'expired-callback': () => emit('token', ''), 'error-callback': () => emit('token', ''),
     })
     mountedKey = key
+    mountedAction = action
   } finally {
     mounting = false
   }
@@ -58,7 +62,7 @@ function reset() {
 }
 defineExpose({ reset })
 onMounted(() => { void mount() })
-watch(() => [props.siteKey, host.value] as const, ([key]) => {
+watch(() => [props.siteKey, props.action, host.value] as const, ([key]) => {
   if (!key) { unmountWidget(); emit('token', ''); return }
   void mount()
 }, { flush: 'post' })
