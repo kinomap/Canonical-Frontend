@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { onMounted, onBeforeUnmount, computed, ref } from 'vue'
 import axios from 'axios'
+import DomainServicesHub from '../components/DomainServicesHub.vue'
+const tab=ref<'hub'|'checklist'|'domains'>('hub')
 const token=ref(''), revision=ref(0), configured=ref(false), source=ref(''), busy=ref(false), message=ref(''), failure=ref(false)
 const zones=ref<Array<{id:string;name:string;status:string}>>([])
 const headers=()=>({Authorization:`Bearer ${localStorage.getItem('admin_token') || ''}`})
@@ -91,8 +93,14 @@ onBeforeUnmount(()=>{if(pollTimer)clearInterval(pollTimer);privateKey='';keyLoad
 <template>
  <main class="domains-page">
   <h1>Управление доменами и Cloudflare</h1>
-  <section class="domain-card">
-   <h2>Cloudflare API Token</h2>
+  <nav class="tabs" role="tablist" aria-label="Разделы Domain Center">
+   <button type="button" role="tab" :aria-selected="tab === 'hub'" :class="{ active: tab === 'hub' }" @click="tab = 'hub'">Обзор служб и ключи</button>
+   <button type="button" role="tab" :aria-selected="tab === 'checklist'" :class="{ active: tab === 'checklist' }" @click="tab = 'checklist'">Чек-лист переезда</button>
+   <button type="button" role="tab" :aria-selected="tab === 'domains'" :class="{ active: tab === 'domains' }" @click="tab = 'domains'">Смена доменов (VPS 2 и Ноды)</button>
+  </nav>
+  <DomainServicesHub v-show="tab !== 'domains'" :view="tab" @go-domains="tab = 'domains'" @go-hub="tab = 'hub'">
+   <template #cloudflare-token>
+  <section class="domain-card" data-test="cf-token-form">
    <p>Токен настроен: {{ configured ? 'да' : 'нет' }}. Источник: {{ source === 'database' ? 'зашифрованная БД' : 'окружение' }}.</p>
    <details class="domain-guide"><summary>Какой токен нужен и какие права выдать</summary><p>Нужен пользовательский API Token из Cloudflare → My Profile → API Tokens для создания, обновления и удаления DNS-записей Витрины и Медиа-Нод, а также ACME DNS-01 там, где он используется. Не Global API Key, не Cloudflare Tunnel token и не Origin CA key. Сохранённый токен не возвращается в браузер.</p>
    <p id="cf-token-help">Права: Zone → DNS → Edit и Zone → Zone → Read. Zone Resources: Include → Specific zone → scenrix.com (корневая зона, не watch.scenrix.com). При смене домена включите старую и новую зоны; полный доступ к аккаунту не нужен. Проверка активности токена и чтения зон не подтверждает право изменения DNS.</p></details>
@@ -105,6 +113,9 @@ onBeforeUnmount(()=>{if(pollTimer)clearInterval(pollTimer);privateKey='';keyLoad
    <p v-if="message" role="status" :class="{ failure }">{{ message }}</p>
    <ul><li v-for="zone in zones" :key="zone.id">{{ zone.name }} — {{ zone.status }}</li></ul>
   </section>
+   </template>
+  </DomainServicesHub>
+  <div v-show="tab === 'domains'" class="domains-tab" data-test="domains-tab">
   <section class="domain-card">
    <h2>Домены публичной Витрины · VPS 2</h2>
    <p>Основной домен: {{ domainState?.showcase?.primary || 'ещё не зарегистрирован' }}. Зеркала: {{ domainState?.showcase?.mirrors?.join(', ') || 'нет' }}.</p>
@@ -161,6 +172,7 @@ onBeforeUnmount(()=>{if(pollTimer)clearInterval(pollTimer);privateKey='';keyLoad
     <p v-if="nodeBusy">Повтор и lifecycle-изменения заблокированы. При REQUIRES_REVIEW нужна проверка удалённых маркеров и commit; автоматического сброса нет.</p>
    </div>
   </section>
+  </div>
  </main>
 </template>
 <style scoped>
