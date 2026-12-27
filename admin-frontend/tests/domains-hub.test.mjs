@@ -161,3 +161,11 @@ test('Security Center shows Turnstile / verification pauses in yellow and points
   assert.match(sec, /stateMeta\('DEGRADED'\)/)
   assert.match(sec, /«Домены и Cloudflare»/)
 })
+
+test('existing VPS 2 showcase and Node Cutover forms are preserved in the third tab', () => {
+  const src = read('../src/views/Domains.vue')
+  const tab = src.slice(src.indexOf('data-test="domains-tab"'))
+  for (const t of ['<h2>Домены публичной Витрины · VPS 2</h2>', '<h2>Базовый домен Медиа-Нод · Cutover</h2>'])
+    assert.ok(tab.includes(t), t)
+  assert.ok(!src.slice(0, src.indexOf('data-test="domains-tab"')).includes('<h2>Домены публичной Витрины'))
+})
