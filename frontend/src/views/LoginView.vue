@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { t, messageText, language } from '@/i18n'
+import { t, messageText } from '@/i18n'
 import SocialLogin from '@/components/SocialLogin.vue'
+import TurnstileWidget from '@/components/TurnstileWidget.vue'
 import { ref, computed } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { safeRedirect } from '@/lib/safeRedirect'
+import { signupConfig } from '@/lib/signupConfig'
 
 const router = useRouter()
 const route = useRoute()
@@ -13,12 +15,25 @@ const authStore = useAuthStore()
 const username = ref('')
 const password = ref('')
 const otp = ref('')
+const siteKey = ref<string | null>(null)
+const turnstileToken = ref('')
+const turnstileWidget = ref<InstanceType<typeof TurnstileWidget> | null>(null)
 async function passwordLogin(){
+ if (siteKey.value && !turnstileToken.value) {
+  error.value = 'Подождите секунду: идёт проверка, что вы не робот.'
+  return
+ }
  loading.value=true;error.value=null
- try{await authStore.login(username.value.trim(),password.value);password.value='';await router.push(safeRedirect(route.query.redirect))}
+ try{
+  if (turnstileToken.value) await authStore.login(username.value.trim(),password.value,'',turnstileToken.value)
+  else await authStore.login(username.value.trim(),password.value)
+  password.value='';turnstileToken.value='';await router.push(safeRedirect(route.query.redirect))
+ }
  catch(e:any){let detail:any;try{detail=JSON.parse(e.message)}catch{}
+  const code = String(e?.detail?.code || detail?.code || '')
   if(detail?.code==='MFA_REQUIRED'&&detail.challenge){challenge.value=detail.challenge;password.value=''}
-  else error.value=e.message
+  else if(code.startsWith('TURNSTILE')){siteKey.value=(await signupConfig()).turnstile_site_key;turnstileToken.value='';turnstileWidget.value?.reset();error.value='Подтвердите, что вы не робот, и повторите вход.'}
+  else {turnstileWidget.value?.reset();error.value=messageText(e.message)}
  }finally{loading.value=false}
 }
 const challenge = ref('')
@@ -43,14 +58,15 @@ const sessionExpired = computed(() => route.query.reason === 'session_expired')
 
       <div v-if="sessionExpired" class="auth-session-alert"> {{ t("🔒 Your session has expired. Please sign in again.") }} </div>
 
-      <div v-if="error" class="auth-error-alert">
-        {{ error ? messageText(error) : '' }}
+      <div v-if="error" class="auth-error-alert" role="alert">
+        {{ error }}
       </div>
 
 <template v-if="!challenge">
       <form class="auth-form" @submit.prevent="passwordLogin">
         <label class="form-group"><span class="form-label">Логин или электронная почта</span><input class="form-input" v-model="username" autocomplete="username" name="username" required maxlength="254" /></label>
         <label class="form-group"><span class="form-label">Пароль</span><input class="form-input" v-model="password" type="password" autocomplete="current-password" name="password" required maxlength="1024" /></label>
+        <TurnstileWidget v-if="siteKey" ref="turnstileWidget" :site-key="siteKey" action="login" @token="turnstileToken = $event" />
         <button class="submit-btn" type="submit" :disabled="loading">{{loading?'Входим…':'Войти'}}</button>
       </form>
       <p class="login-divider">или</p>
@@ -74,15 +90,17 @@ const sessionExpired = computed(() => route.query.reason === 'session_expired')
   justify-content: center;
   padding: 24px 16px;
   width: 100%;
+  box-sizing: border-box;
 }
 
 .auth-card {
   background: var(--ui-surface);
   border: 1px solid var(--ui-border);
   border-radius: var(--ui-radius-panel);
-  padding: 40px 32px;
+  padding: 36px 28px;
   max-width: 420px;
   width: 100%;
+  box-sizing: border-box;
   box-shadow: none;
 }
 
@@ -217,5 +235,5 @@ const sessionExpired = computed(() => route.query.reason === 'session_expired')
 }
 /* 0.5.8: a way back to the site from a direct /login or /register link */
 .auth-home{display:inline-flex;align-items:center;min-height:44px;margin:-8px 0 8px;padding:0 4px;color:#c9d0d6;font-size:14px;text-decoration:none}.auth-home:hover,.auth-home:focus-visible{color:#ffd84d}
-.auth-card{max-width:100%;box-sizing:border-box}
+@media (max-width: 480px) { .auth-card { padding: 28px 20px; } }
 </style>

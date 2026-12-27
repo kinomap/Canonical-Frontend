@@ -8,6 +8,9 @@ const props = defineProps<{ siteKey: string | null; action?: string }>()
 const emit = defineEmits<{ token: [value: string] }>()
 const host = ref<HTMLElement | null>(null)
 let widgetId: string | null = null
+let mountedKey: string | null = null
+let mounting = false
+let disposed = false
 type Turnstile = { render: (el: HTMLElement, o: Record<string, unknown>) => string; reset: (id: string) => void; remove: (id: string) => void }
 const SCRIPT = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
 let loading: Promise<Turnstile | null> | null = null
@@ -23,14 +26,30 @@ function load(): Promise<Turnstile | null> {
   })
   return loading
 }
+function unmountWidget() {
+  const w = window as unknown as { turnstile?: Turnstile }
+  if (widgetId && w.turnstile) w.turnstile.remove(widgetId)
+  widgetId = null
+  mountedKey = null
+}
 async function mount() {
-  if (!props.siteKey || !host.value) return
-  const api = await load()
-  if (!api || !host.value) return
-  widgetId = api.render(host.value, {
-    sitekey: props.siteKey, action: props.action || 'signup', theme: 'dark', appearance: 'interaction-only',
-    callback: (t: string) => emit('token', t), 'expired-callback': () => emit('token', ''), 'error-callback': () => emit('token', ''),
-  })
+  if (disposed || !props.siteKey || !host.value || mounting) return
+  if (widgetId && mountedKey === props.siteKey) return
+  if (widgetId) unmountWidget()
+  mounting = true
+  const key = props.siteKey
+  try {
+    const api = await load()
+    if (disposed || !api || !host.value || props.siteKey !== key) return
+    if (widgetId && mountedKey === key) return
+    widgetId = api.render(host.value, {
+      sitekey: key, action: props.action || 'signup', theme: 'dark', appearance: 'interaction-only',
+      callback: (t: string) => emit('token', t), 'expired-callback': () => emit('token', ''), 'error-callback': () => emit('token', ''),
+    })
+    mountedKey = key
+  } finally {
+    mounting = false
+  }
 }
 function reset() {
   const w = window as unknown as { turnstile?: Turnstile }
@@ -38,9 +57,12 @@ function reset() {
   emit('token', '')
 }
 defineExpose({ reset })
-onMounted(mount)
-watch(() => props.siteKey, () => { void mount() })
-onBeforeUnmount(() => { const w = window as unknown as { turnstile?: Turnstile }; if (widgetId && w.turnstile) w.turnstile.remove(widgetId) })
+onMounted(() => { void mount() })
+watch(() => [props.siteKey, host.value] as const, ([key]) => {
+  if (!key) { unmountWidget(); emit('token', ''); return }
+  void mount()
+}, { flush: 'post' })
+onBeforeUnmount(() => { disposed = true; unmountWidget() })
 </script>
 <template><div v-if="siteKey" ref="host" class="turnstile" data-testid="turnstile"></div></template>
 <style scoped>.turnstile{min-height:0;max-width:100%;overflow:hidden}</style>

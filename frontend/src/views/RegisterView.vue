@@ -1,12 +1,17 @@
 <script setup lang="ts">
-import { t, messageText, language } from '@/i18n'
+import { t, messageText } from '@/i18n'
 import SocialLogin from '@/components/SocialLogin.vue'
-import { ref } from 'vue'
+import TurnstileWidget from '@/components/TurnstileWidget.vue'
+import EmailVerifyPanel from '@/components/EmailVerifyPanel.vue'
+import { computed, onMounted, ref } from 'vue'
 import { registrationErrorCode } from '@/utils/registrationError'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
+import { signupConfig } from '@/lib/signupConfig'
+import { safeRedirect } from '@/lib/safeRedirect'
 
 const router = useRouter()
+const route = useRoute()
 const authStore = useAuthStore()
 
 const username = ref('')
@@ -14,10 +19,31 @@ const email = ref('')
 const password = ref('')
 const confirmPassword = ref('')
 const challenge=ref(''),otp=ref('')
-async function confirmFactor(){loading.value=true;error.value=null;try{const r=await fetch('/api/v1/auth/mfa/complete',{method:'POST',headers:{'Content-Type':'application/json','X-TOTP-Code':otp.value,'X-Session-Mode':'cookie'},body:JSON.stringify({challenge:challenge.value})});const d=await r.json();if(!r.ok)throw new Error(typeof d.detail==='string'?d.detail:'Неверный код подтверждения');authStore.setToken('cookie-session');await authStore.fetchCurrentUser();localStorage.removeItem('telegram_require_confirmation');localStorage.removeItem('tg_just_unlinked');localStorage.removeItem('tg_unlinked_username');await router.push('/')}catch(e:any){error.value=e.message}finally{loading.value=false}}
+const verifyingEmail = ref(false)
+const siteKey = ref<string | null>(null)
+const turnstileToken = ref('')
+const turnstileWidget = ref<InstanceType<typeof TurnstileWidget> | null>(null)
+
+onMounted(async () => {
+  siteKey.value = (await signupConfig()).turnstile_site_key
+})
+
+async function finishRegistration() {
+  await router.push(safeRedirect(route.query.redirect))
+}
+
+async function confirmFactor(){loading.value=true;error.value=null;try{const r=await fetch('/api/v1/auth/mfa/complete',{method:'POST',headers:{'Content-Type':'application/json','X-TOTP-Code':otp.value,'X-Session-Mode':'cookie'},body:JSON.stringify({challenge:challenge.value})});const d=await r.json();if(!r.ok)throw new Error(typeof d.detail==='string'?d.detail:'Неверный код подтверждения');authStore.setToken('cookie-session');await authStore.fetchCurrentUser();localStorage.removeItem('telegram_require_confirmation');localStorage.removeItem('tg_just_unlinked');localStorage.removeItem('tg_unlinked_username');await finishRegistration()}catch(e:any){error.value=e.message}finally{loading.value=false}}
 
 const loading = ref(false)
 const error = ref<string | null>(null)
+const DIRECT_ERRORS = new Set([
+  'Подождите секунду: идёт проверка, что вы не робот.',
+  'Проверка не пройдена. Попробуйте ещё раз.',
+])
+const shownError = computed(() => {
+  if (!error.value) return ''
+  return DIRECT_ERRORS.has(error.value) ? error.value : messageText(error.value)
+})
 
 async function handleSubmit() {
   if (!username.value || !email.value || !password.value) {
@@ -30,13 +56,32 @@ async function handleSubmit() {
     return
   }
 
+  if (siteKey.value && !turnstileToken.value) {
+    error.value = 'Подождите секунду: идёт проверка, что вы не робот.'
+    return
+  }
+
   loading.value = true
   error.value = null
   try {
-    await authStore.register(username.value.trim(), email.value.trim(), password.value)
-    router.push('/')
+    const resp = turnstileToken.value
+      ? await authStore.register(username.value.trim(), email.value.trim(), password.value, turnstileToken.value)
+      : await authStore.register(username.value.trim(), email.value.trim(), password.value)
+    password.value = ''
+    confirmPassword.value = ''
+    if (resp?.user?.email_verification_required && resp.user.email_verified === false) {
+      verifyingEmail.value = true
+    } else {
+      await finishRegistration()
+    }
   } catch (err: any) {
-    error.value = registrationErrorCode(err?.status)
+    const code = String(err?.detail?.code || '')
+    if (code.startsWith('TURNSTILE')) {
+      error.value = 'Проверка не пройдена. Попробуйте ещё раз.'
+    } else {
+      error.value = registrationErrorCode(err?.status)
+    }
+    turnstileWidget.value?.reset()
   } finally {
     loading.value = false
   }
@@ -48,74 +93,80 @@ async function handleSubmit() {
     <div class="auth-card">
       <router-link to="/" class="auth-home" data-testid="auth-home" aria-label="На главную">← На главную</router-link>
       <div class="auth-header">
-        <h1 class="auth-title">{{ t("Create Account") }}</h1>
-        <p class="auth-subtitle">{{ t("Join KINOSOTA VOD Portal") }}</p>
+        <h1 class="auth-title">{{ verifyingEmail ? 'Подтвердите почту' : t("Create Account") }}</h1>
+        <p v-if="!verifyingEmail" class="auth-subtitle">{{ t("Join KINOSOTA VOD Portal") }}</p>
       </div>
 
-      <div v-if="error" class="auth-error-alert">
-        {{ error ? messageText(error) : '' }}
-      </div>
+      <EmailVerifyPanel v-if="verifyingEmail" @success="finishRegistration" />
 
-      <p>{{ t("Пароль: 15–128 символов. Используйте уникальную длинную фразу.") }}</p>
-      <form v-if="!challenge" class="auth-form" @submit.prevent="handleSubmit">
-        <div class="form-group">
-          <label class="form-label">{{ t("Username") }}</label>
-          <input
-            v-model="username"
-            type="text"
-            required
-            :placeholder="t('choose a username')"
-            class="form-input"
-            autocomplete="username"
-          />
+      <template v-else>
+        <div v-if="shownError" class="auth-error-alert" role="alert">
+          {{ shownError }}
         </div>
 
-        <div class="form-group">
-          <label class="form-label">{{ t("Email Address") }}</label>
-          <input
-            v-model="email"
-            type="email"
-            required
-            placeholder="name@example.com"
-            class="form-input"
-            autocomplete="email"
-          />
+        <p v-if="!challenge" class="auth-password-note">{{ t("Пароль: 15–128 символов. Используйте уникальную длинную фразу.") }}</p>
+        <form v-if="!challenge" class="auth-form" @submit.prevent="handleSubmit">
+          <div class="form-group">
+            <label class="form-label">{{ t("Username") }}</label>
+            <input
+              v-model="username"
+              type="text"
+              required
+              :placeholder="t('choose a username')"
+              class="form-input"
+              autocomplete="username"
+            />
+          </div>
+
+          <div class="form-group">
+            <label class="form-label">{{ t("Email Address") }}</label>
+            <input
+              v-model="email"
+              type="email"
+              required
+              placeholder="name@example.com"
+              class="form-input"
+              autocomplete="email"
+            />
+          </div>
+
+          <div class="form-group">
+            <label class="form-label">{{ t("Password") }}</label>
+            <input
+              v-model="password"
+              type="password" minlength="15" maxlength="128"
+              required
+              :placeholder="t('15–128 characters')"
+              class="form-input"
+              autocomplete="new-password"
+            />
+          </div>
+
+          <div class="form-group">
+            <label class="form-label">{{ t("Confirm Password") }}</label>
+            <input
+              v-model="confirmPassword"
+              type="password" minlength="15" maxlength="128"
+              required
+              :placeholder="t('repeat password')"
+              class="form-input"
+              autocomplete="new-password"
+            />
+          </div>
+
+          <TurnstileWidget ref="turnstileWidget" :site-key="siteKey" action="signup" @token="turnstileToken = $event" />
+
+          <button type="submit" class="submit-btn" :disabled="loading">
+            <span v-if="loading">{{ t("Creating Account...") }}</span>
+            <span v-else>{{ t("Register") }}</span>
+          </button>
+        </form>
+
+        <SocialLogin v-if="!challenge" @challenge="challenge=$event" />
+        <form v-else class="auth-form" @submit.prevent="confirmFactor"><h2>{{t('Подтверждение 2FA')}}</h2><label class="form-group">{{t('Код 2FA или резервный код')}}<input class="form-input" v-model="otp" autocomplete="one-time-code" maxlength="64" required /></label><button class="submit-btn" :disabled="loading">{{t('Подтвердить вход')}}</button><button type="button" class="submit-btn" @click="challenge='';otp=''">{{t('Назад')}}</button></form>
+        <div class="auth-footer"> Уже есть аккаунт? <router-link to="/login" class="auth-link" data-testid="to-login">Войти</router-link>
         </div>
-
-        <div class="form-group">
-          <label class="form-label">{{ t("Password") }}</label>
-          <input
-            v-model="password"
-            type="password" minlength="15" maxlength="128"
-            required
-            :placeholder="t('15–128 characters')"
-            class="form-input"
-            autocomplete="new-password"
-          />
-        </div>
-
-        <div class="form-group">
-          <label class="form-label">{{ t("Confirm Password") }}</label>
-          <input
-            v-model="confirmPassword"
-            type="password" minlength="15" maxlength="128"
-            required
-            :placeholder="t('repeat password')"
-            class="form-input"
-            autocomplete="new-password"
-          />
-        </div>
-
-        <button type="submit" class="submit-btn" :disabled="loading">
-          <span v-if="loading">{{ t("Creating Account...") }}</span>
-          <span v-else>{{ t("Register") }}</span>
-        </button>
-      </form>
-
-<SocialLogin v-if="!challenge" @challenge="challenge=$event" />
-      <form v-else class="auth-form" @submit.prevent="confirmFactor"><h2>{{t('Подтверждение 2FA')}}</h2><label class="form-group">{{t('Код 2FA или резервный код')}}<input class="form-input" v-model="otp" autocomplete="one-time-code" maxlength="64" required /></label><button class="submit-btn" :disabled="loading">{{t('Подтвердить вход')}}</button><button type="button" class="submit-btn" @click="challenge='';otp=''">{{t('Назад')}}</button></form>
-      <div class="auth-footer"> Уже есть аккаунт? <router-link to="/login" class="auth-link" data-testid="to-login">Войти</router-link>
-      </div>
+      </template>
     </div>
   </div>
 </template>
@@ -128,16 +179,25 @@ async function handleSubmit() {
   justify-content: center;
   padding: 24px 16px;
   width: 100%;
+  box-sizing: border-box;
 }
 
 .auth-card {
   background: var(--ui-surface);
   border: 1px solid var(--ui-border);
   border-radius: var(--ui-radius-panel);
-  padding: 40px 32px;
+  padding: 36px 28px;
   max-width: 440px;
   width: 100%;
+  box-sizing: border-box;
   box-shadow: none;
+}
+
+.auth-password-note {
+  margin: 0 0 16px;
+  font-size: 0.88rem;
+  color: var(--ui-secondary);
+  line-height: 1.45;
 }
 
 .auth-header {
@@ -244,5 +304,5 @@ async function handleSubmit() {
 }
 /* 0.5.8: a way back to the site from a direct /login or /register link */
 .auth-home{display:inline-flex;align-items:center;min-height:44px;margin:-8px 0 8px;padding:0 4px;color:#c9d0d6;font-size:14px;text-decoration:none}.auth-home:hover,.auth-home:focus-visible{color:#ffd84d}
-.auth-card{max-width:100%;box-sizing:border-box}
+@media (max-width: 480px) { .auth-card { padding: 28px 20px; } }
 </style>
