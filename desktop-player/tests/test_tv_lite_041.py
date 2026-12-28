@@ -463,7 +463,11 @@ def test_shelf_window_holds_exactly_six_whole_posters_on_the_48px_gutter():
     assert gutter - gap < w_left  # the previous poster ends at 26 < 32
     assert _px(_rule(css, '.lite-card-poster'), 'width') == card and _px(_rule(css, '.lite-card-poster'), 'height') == 250
     assert 'var CARD_STEP = 189;' in js and 'var SHELF_VISIBLE = 6;' in js
-    assert 'row.items.length - SHELF_VISIBLE' in js and 'row.col - (SHELF_VISIBLE - 1)' in js
+    # 0.4.13: the window math is shared with the «Продолжить просмотр» row (its own row.visible / row.step);
+    # every poster shelf keeps the default SHELF_VISIBLE window and the CARD_STEP scroll
+    assert 'var visible = row.visible || SHELF_VISIBLE;' in js and 'row.items.length - visible' in js
+    assert 'row.col - (visible - 1)' in js and '-start * (row.step || CARD_STEP)' in js
+    assert js.count('visible: ') == 1 and 'visible: CONTINUE_VISIBLE, step: CONTINUE_STEP' in js
     assert 'var SHELF_ROW_H = 348;' in js and _px(_rule(css, '.lite-shelf'), 'height') + 14 == 348
     assert 'var QUICK_ROW_H = 80;' in js
 

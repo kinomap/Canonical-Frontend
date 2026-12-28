@@ -567,6 +567,8 @@
         favoriteState: function (key, source) { return request('GET', '/account/library/membership?' + (source === 'catalog' ? 'source=catalog&' : '') + 'keys=' + encodeURIComponent(key)); },
         favoriteAdd: function (kind, id, source) { return request('PUT', '/account/library/' + (source === 'catalog' ? 'catalog/' : '') + kind + '/' + encodeURIComponent(id)); },
         favoriteRemove: function (kind, id, source) { return request('DELETE', '/account/library/' + (source === 'catalog' ? 'catalog/' : '') + kind + '/' + encodeURIComponent(id)); },
+        /* 0.4.13: «Продолжить просмотр» — the account viewing history of TG films (read only) */
+        history: function () { return request('GET', '/account/history?page=1&page_size=' + CONTINUE_LIMIT); },
         /* 0.4.1: torrent search / genres of the «Торренты» mode (the Telegram mode uses /search and /genres) */
         torrentsSearch: function (kind, q) { return request('GET', '/torrents/catalog?kind=' + (kind === 'tv' ? 'tv' : 'movie') + '&page=1&q=' + encodeURIComponent(String(q || '').slice(0, 120))); },
         torrentsGenre: function (kind, genreId, page) { return request('GET', '/torrents/catalog?kind=' + (kind === 'tv' ? 'tv' : 'movie') + '&page=' + (page || 1) + '&genre=' + encodeURIComponent(genreId)); },
@@ -1058,7 +1060,8 @@
     }
 
     /* ── State ── */
-    var MENU_ITEMS = ['search', 'home', 'movies', 'series', 'torrents', 'genres', 'library', 'auth', 'exit'];
+    /* 0.4.13: «portal» is the [KINOSOTA | Торренты] switch; «Главная» opens the home of the current portal */
+    var MENU_ITEMS = ['search', 'portal', 'home', 'movies', 'series', 'genres', 'library', 'auth', 'exit'];
 
     /* 0.4.1: two isolated portals. «Главная» = Telegram catalogue (mode 'tg'), «Торренты» = torrents (mode 'torrents').
        Поиск / Фильмы / Сериалы / Жанры / Кинотека always work inside the active mode; only these two entries switch it. */
@@ -1071,7 +1074,7 @@
         portal.mode = mode === 'torrents' ? 'torrents' : 'tg';
         try { window.sessionStorage.setItem(PORTAL_KEY, portal.mode); } catch (e) {}
     }
-    function portalLabel() { return portal.mode === 'torrents' ? 'Торренты' : 'Telegram'; }
+    function portalLabel() { return portal.mode === 'torrents' ? 'Торренты' : 'KINOSOTA'; }
     var KB_LAYOUTS = {
         ru: [
             ['Й', 'Ц', 'У', 'К', 'Е', 'Н', 'Г', 'Ш', 'Щ', 'З', 'Х'],
@@ -1097,7 +1100,7 @@
     var state = {
         mode: 'browse',        /* browse | menu | details | search | genres | auth | player | exit */
         view: 'home',          /* home | grid | search | genres */
-        menuIndex: 1,          /* 1 is 'home' */
+        menuIndex: 2,          /* 2 is 'home' */
         rows: [],              /* [{id, node, items: [node], cards: [card], track, col}] */
         row: 0,
         hero: null,
@@ -1136,8 +1139,32 @@
             } else {
                 removeClass(item, 'is-focused');
             }
-            if (MENU_ITEMS[i] === state.view) addClass(item, 'is-active'); else removeClass(item, 'is-active');
+            var active = MENU_ITEMS[i] === state.view || (MENU_ITEMS[i] === 'home' && state.view === 'torrents');
+            if (active) addClass(item, 'is-active'); else removeClass(item, 'is-active');
+            if (MENU_ITEMS[i] === 'portal') renderPortalSwitch(item);
         }
+    }
+
+    function renderPortalSwitch(item) {
+        var torrents = portal.mode === 'torrents';
+        if (torrents) addClass(item, 'is-torrents'); else removeClass(item, 'is-torrents');
+        if (torrents) { removeClass($('lite-portal-tg'), 'is-on'); addClass($('lite-portal-tor'), 'is-on'); }
+        else { addClass($('lite-portal-tg'), 'is-on'); removeClass($('lite-portal-tor'), 'is-on'); }
+    }
+
+    /* 0.4.13: OK on the switch flips the portal and reloads the current section in it; the sidebar stays open,
+       so the viewer sees the result and can flip back. */
+    function togglePortal() {
+        var next = portal.mode === 'torrents' ? 'tg' : 'torrents';
+        var view = state.view;
+        setPortalMode(next);
+        if (view !== 'movies' && view !== 'series' && view !== 'genres' && view !== 'library' && view !== 'search') {
+            view = next === 'torrents' ? 'torrents' : 'home';
+        }
+        state.backTo = '';
+        switchView(view);
+        state.mode = 'menu';
+        renderMenu();
     }
 
     function switchView(viewName) {
@@ -1156,9 +1183,11 @@
         state.filterRowCount = 0;
         state.shelfLayout = false;
         state.backTo = '';
-        var titles = { home: 'Главная', movies: 'Фильмы', series: 'Сериалы', torrents: 'Торренты', genres: 'Жанры', library: 'Кинотека', search: 'Поиск' };
+        var titles = { home: 'Главная', movies: 'Фильмы', series: 'Сериалы', torrents: 'Главная', genres: 'Жанры', library: 'Кинотека', search: 'Поиск' };
         /* the active portal is always named in the header */
-        setText($('lite-view-title'), (titles[viewName] || 'KINOSOTA TV') + (viewName === 'torrents' ? '' : ' · ' + portalLabel()));
+        setText($('lite-view-title'), (titles[viewName] || 'KINOSOTA TV') + ' · ' + portalLabel());
+        /* 0.4.13: the corner quick buttons belong to the home screens (buildHomeRows shows them) */
+        hide($('lite-topbar-tools'));
         hide($('lite-view-home'));
         hide($('lite-view-grid'));
         hide($('lite-view-search'));
@@ -1220,9 +1249,12 @@
         if (skipScroll) { scheduleLazy(); return; }
         if (row.track) {
             /* 0.4.1: the window holds exactly SHELF_VISIBLE whole posters; it scrolls by whole posters only */
-            var maxStart = Math.max(0, row.items.length - SHELF_VISIBLE);
-            var start = Math.min(Math.max(0, row.col - (SHELF_VISIBLE - 1)), maxStart);
-            setTransform(row.track, -start * CARD_STEP, 0);
+            /* 0.4.13: «Продолжить просмотр» has its own window (row.visible wide cards, row.step) */
+            var visible = row.visible || SHELF_VISIBLE;
+            var maxStart = Math.max(0, row.items.length - visible);
+            var start = Math.min(Math.max(0, row.col - (visible - 1)), maxStart);
+            setTransform(row.track, -start * (row.step || CARD_STEP), 0);
+            if (row.arrow) { if (start < maxStart) show(row.arrow); else hide(row.arrow); }
         }
         var top = 0;
         if (state.shelfLayout) {
@@ -1382,13 +1414,14 @@
             var img = document.createElement('img');
             img.className = 'lite-hero-image';
             img.alt = '';
-            img.onload = function () { fitCover(img, 1208, 344); };
+            img.onload = function () { fitCover(img, 1160, 300); };
             img.onerror = function () { img.style.display = 'none'; };
             img.src = backdrop;
             hero.appendChild(img);
         }
         hero.appendChild(el('div', 'lite-hero-shade'));
         var body = el('div', 'lite-hero-body');
+        body.appendChild(el('div', 'lite-hero-kicker', portal.mode === 'torrents' ? 'ПОПУЛЯРНОЕ В ТОРРЕНТАХ' : 'ПОПУЛЯРНОЕ В KINOSOTA'));
         body.appendChild(el('div', 'lite-hero-title', clip(card.title, 60)));
         var meta = [];
         if (card.year) meta.push(card.year);
@@ -1401,7 +1434,7 @@
         var btnPlay = el('span', 'lite-btn lite-btn-primary is-focused');
         btnPlay.appendChild(iconNode('play', 18));
         btnPlay.appendChild(document.createTextNode('Смотреть'));
-        var btnDetails = el('span', 'lite-btn', 'О фильме');
+        var btnDetails = el('span', 'lite-btn', 'Подробнее');
         actions.appendChild(btnPlay);
         actions.appendChild(btnDetails);
         body.appendChild(actions);
@@ -1436,6 +1469,60 @@
 
     /* 0.4.0: withQuick adds the site's quick categories under the hero; a shelf with `more` ends with a
        «Смотреть все →» tile that opens the full grid (TorrentCatalogView rails do the same). */
+    /* 0.4.13: the working quick buttons in the top-right corner of the home screens (Поиск, Кинотека; no
+       decorative bell). They are the first browse row: ↑ from the hero reaches them, ← goes to the sidebar. */
+    function topToolsRow() {
+        var box = $('lite-topbar-tools');
+        var items = [$('lite-top-search'), $('lite-top-library')];
+        removeClass(items[0], 'is-focused');
+        removeClass(items[1], 'is-focused');
+        show(box);
+        return { id: 'top', node: box, items: items, cards: [{ action: 'top:search' }, { action: 'top:library' }], track: null, col: 0, noWrap: true };
+    }
+
+    /* the row a home screen starts on (and Back returns to): the hero, not the corner buttons */
+    function homeFirstRow() {
+        for (var i = 0; i < state.rows.length; i++) if (state.rows[i].id !== 'top') return i;
+        return 0;
+    }
+
+    /* a home screen is rebuilt from its cache: the «Продолжить просмотр» row is read again (it changes after
+       every film) and the account history is refreshed in the background */
+    function refreshContinueRow() {
+        if (!state.shelfLayout || (state.view !== 'home' && state.view !== 'torrents')) return;
+        var at = -1;
+        for (var i = 0; i < state.rows.length; i++) if (state.rows[i].id === 'continue') at = i;
+        var fresh = renderContinueRow();
+        if (at >= 0) {
+            var old = state.rows[at];
+            if (old.node.parentNode) {
+                if (fresh) old.node.parentNode.insertBefore(fresh.node, old.node);
+                old.node.parentNode.removeChild(old.node);
+            }
+            if (fresh) {
+                fresh.col = Math.min(old.col || 0, fresh.items.length - 1);
+                state.rows[at] = fresh;
+            } else {
+                state.rows.splice(at, 1);
+                if (state.row > at) state.row -= 1;
+                else if (state.row === at) state.row = homeFirstRow();
+            }
+        } else if (fresh) {
+            var after = 0;
+            for (var r = 0; r < state.rows.length; r++) if (state.rows[r].id === 'hero' || state.rows[r].id === 'top') after = r + 1;
+            var before = state.rows[after] ? state.rows[after].node : null;
+            if (before && before.parentNode === $('lite-shelves')) $('lite-shelves').insertBefore(fresh.node, before);
+            state.rows.splice(after, 0, fresh);
+            if (state.row >= after) state.row += 1;
+        } else {
+            return;
+        }
+        if (state.row >= state.rows.length) state.row = state.rows.length - 1;
+        syncRowFlags();
+        if (state.mode === 'browse' || state.mode === 'menu') applyFocus();
+    }
+
+
     function buildHomeRows(heroCard, shelves, withQuick) {
         state.rows = [];
         state.shelfLayout = true;
@@ -1445,6 +1532,8 @@
         if (heroBtns && heroBtns.length) {
             state.rows.push({ id: 'hero', node: $('lite-hero'), items: heroBtns, cards: [heroCard, heroCard], track: null, col: 0 });
         }
+        var cw = renderContinueRow();
+        if (cw) state.rows.push(cw);
         if (withQuick) state.rows.push(renderQuickRow());
         for (var i = 0; i < shelves.length; i++) {
             if (!shelves[i].cards.length) continue;
@@ -1453,7 +1542,8 @@
             var view = renderShelf(shelves[i].title, shelfCards);
             state.rows.push({ id: shelves[i].id, node: view.node, items: view.items, cards: shelfCards, track: view.track, col: 0 });
         }
-        state.row = 0;
+        if (state.rows.length) state.rows.unshift(topToolsRow());
+        state.row = homeFirstRow();
         syncRowFlags();
         var status = $('lite-status');
         if (state.rows.length) {
@@ -1463,6 +1553,7 @@
             setText(status, 'Подборки сейчас недоступны. Нажмите OK, чтобы повторить.');
             show(status);
         }
+        if (portal.mode !== 'torrents') refreshContinueHistory(refreshContinueRow);
     }
 
     var loadingHome = false;
@@ -1479,7 +1570,7 @@
         return settleAll([api.home()]).then(function (results) {
             var home = results[0].ok && results[0].value ? results[0].value : {};
             var heroItem = home.hero || (home.popular && home.popular[0]) || (home.newest && home.newest[0]) || null;
-            var shelves = [{ id: 'newest', title: 'Новинки', cards: mapList(home.newest, catalogCard) }];
+            var shelves = [{ id: 'newest', title: 'Новинки на KINOSOTA', cards: mapList(home.newest, catalogCard) }];
             var byGenre = mergeHomeGenreCollections(home.by_genre || []);
             for (var b = 0; b < byGenre.length; b++) {
                 var genre = byGenre[b].genre;
@@ -1722,7 +1813,8 @@
     var QUICK_GENRE_NAMES = { boevik: 'Боевик', komedija: 'Комедия', fantastika: 'Фантастика', uzhasy: 'Ужасы', triller: 'Триллер' };
     var NEW_RELEASE_YEAR = new Date().getFullYear();
     var SHELF_ROW_H = 348;  /* .lite-shelf height 334 + margin 14 */
-    var HERO_ROW_H = 344;
+    var HERO_ROW_H = 312;   /* 0.4.13: .lite-hero 300 + margin 12 */
+    var CONTINUE_ROW_H = 220; /* .lite-cw 206 + margin 14 */
     var QUICK_ROW_H = 80;   /* .lite-quick 76 + margin 4 */
 
     /* ES5 port of frontend/src/utils/homeGenres.ts mergeHomeGenreCollections: legacy aliases with the same
@@ -1823,7 +1915,9 @@
        kept fully visible at the bottom of the 660px viewport, as the old fixed formula did. */
     function shelfRowHeight(row) {
         if (!row) return SHELF_ROW_H;
+        if (row.id === 'top') return 0;
         if (row.id === 'hero') return HERO_ROW_H;
+        if (row.id === 'continue') return CONTINUE_ROW_H;
         if (row.id === 'quick') return QUICK_ROW_H;
         return SHELF_ROW_H;
     }
@@ -2502,8 +2596,10 @@
         /* v15: frame of the catalogue file the TV would play ('1924x1082') and, on Orsay when it is above
            1920x1080, a ready <= 1080p torrent of the same title ({ tmdb, source }) offered before the ads. */
         sourceRes: '', hdAlt: null,
-        /* 0.4.2: tracks of the Telegram file, the description card state and the vertical shift of the sheet */
-        catalogAudio: null, overviewExpanded: false, overviewCanToggle: false, scrollY: 0
+        /* 0.4.2: tracks of the Telegram file and the vertical shift of the sheet.
+           0.4.13: signature of section 2 (description + facts), the computed top of the info column and the
+           control row the viewer left for section 2 (restored by ↑ / Back) */
+        catalogAudio: null, scrollY: 0, moreSig: '', infoTop: -1, moreFrom: null
     };
 
     function genreNamesOf(list) {
@@ -3027,6 +3123,355 @@
         return byQuality;
     }
 
+    /* ── 0.4.13: «Продолжить просмотр» (TZ §2.4) ──
+       A local list on the TV (localStorage CONTINUE_KEY, the CONTINUE_LIMIT latest titles, newest first) for every
+       kind of title: TG films and series, torrent films and series. It is written while a film plays — at most once
+       per CONTINUE_TICK_MS, and on pause / seek / end / close — through small non-blocking hooks; the player core is
+       not changed. For a signed-in viewer the account history of TG films (GET /api/v1/account/history, read only)
+       is merged in memory, the fresher record of a title wins. Nothing secret is stored: titles, picture paths and
+       positions only. Picture URLs are kept relative to the bridge base path (see continueHealArt). */
+    var CONTINUE_KEY = 'kinosota:tv-continue:v1';
+    var CONTINUE_LIMIT = 20;
+    var CONTINUE_MIN_POS = 15;        /* seconds: less than that from the very start is noise, not «started» */
+    var CONTINUE_DONE = 0.92;         /* a film watched to 92% is finished */
+    var CONTINUE_TICK_MS = 10000;
+    var CONTINUE_SEEK_MS = 1500;
+    var CONTINUE_HISTORY_MS = 60000;
+    var continueState = { savedAt: 0, seekTimer: 0, doneCard: null, history: [], historyAt: 0, historyBusy: false, healed: {} };
+
+    function continueKeyOf(card) {
+        var play = card && card.play;
+        if (!play || !play.src || play.id === undefined || play.id === null || play.id === '') return '';
+        return play.src + ':' + (play.kind || '') + ':' + play.id;
+    }
+
+    var CONTINUE_BASE = BRIDGE ? String(BRIDGE.basePath) : '';
+
+    function continueUrlOut(url) {
+        url = url ? String(url) : '';
+        if (CONTINUE_BASE && url.indexOf(CONTINUE_BASE + '/') === 0) return '@' + url.slice(CONTINUE_BASE.length);
+        return url;
+    }
+
+    function continueUrlIn(url) {
+        url = url ? String(url) : '';
+        return url.charAt(0) === '@' ? CONTINUE_BASE + url.slice(1) : url;
+    }
+
+    /* Pictures reach the TV through the bridge's media registry, whose ids live as long as the bridge runs: a card
+       whose stored picture is gone (404 after a restart) asks for its title once and keeps the new picture. */
+    function continueHealArt(entry, img) {
+        if (continueState.healed[entry.key]) { img.style.display = 'none'; return; }
+        continueState.healed[entry.key] = true;
+        var series = entry.kind === 'series' || entry.kind === 'tv';
+        var load = entry.src === 'catalog'
+            ? (series ? api.seriesDetail(entry.id) : api.movieDetail(entry.id))
+            : api.torrentDetail(entry.kind, entry.id);
+        load.then(function (data) {
+            var poster = data && data.poster ? tmdbSize(data.poster, 'w342') : '';
+            var backdrop = data && data.backdrop ? tmdbSize(data.backdrop, 'w780') : '';
+            if (!(backdrop || poster)) { img.style.display = 'none'; return; }
+            img.src = backdrop || poster;
+            var list = readContinue();
+            var at = continueIndex(list, entry.key);
+            if (at < 0) return;
+            if (poster) list[at].poster = continueUrlOut(poster);
+            if (backdrop) list[at].backdrop = continueUrlOut(backdrop);
+            writeContinue(list);
+        }, function () { img.style.display = 'none'; });
+    }
+
+    function readContinue() {
+        var list = null;
+        try {
+            var raw = window.localStorage ? window.localStorage.getItem(CONTINUE_KEY) : null;
+            list = raw ? JSON.parse(raw) : null;
+        } catch (e) { list = null; }
+        var out = [];
+        if (!list || typeof list.length !== 'number') return out;
+        for (var i = 0; i < list.length; i++) {
+            if (list[i] && list[i].key && list[i].src && list[i].id !== undefined) out.push(list[i]);
+        }
+        return out;
+    }
+
+    function sortContinue(list) {
+        list.sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); });
+        if (list.length > CONTINUE_LIMIT) list.length = CONTINUE_LIMIT;
+        return list;
+    }
+
+    function writeContinue(list) {
+        sortContinue(list);
+        try { if (window.localStorage) window.localStorage.setItem(CONTINUE_KEY, JSON.stringify(list)); } catch (e) { /* quota / private mode */ }
+        return list;
+    }
+
+    function continueIndex(list, key) {
+        for (var i = 0; i < list.length; i++) if (list[i].key === key) return i;
+        return -1;
+    }
+
+    function sameEpisode(entry, ep) {
+        if (!entry || !ep) return false;
+        return String(entry.season) === String(ep.season) && String(entry.episode) === String(ep.episode);
+    }
+
+    /* What the viewer stopped at, from the local list and the account history (the fresher record wins). */
+    function continueEntries() {
+        var list = readContinue();
+        var hist = continueState.history || [];
+        for (var h = 0; h < hist.length; h++) {
+            var at = continueIndex(list, hist[h].key);
+            if (at < 0) list.push(hist[h]);
+            else if ((hist[h].updatedAt || 0) > (list[at].updatedAt || 0)) list[at] = hist[h];
+        }
+        return sortContinue(list);
+    }
+
+    function continueEntryOf(card) {
+        var key = continueKeyOf(card);
+        if (!key) return null;
+        var list = continueEntries();
+        var at = continueIndex(list, key);
+        return at < 0 ? null : list[at];
+    }
+
+    /* Seconds to resume `card` at (0 = from the start). A series resumes only the episode it was stopped at. */
+    function continueResumeFor(card, ep) {
+        var entry = continueEntryOf(card);
+        if (!entry || !(entry.position >= CONTINUE_MIN_POS)) return 0;
+        if (entry.season !== null && entry.season !== undefined && ep && !sameEpisode(entry, ep)) return 0;
+        return Math.floor(entry.position);
+    }
+
+    /* Called by the player hooks. reason: 'tick' (throttled), 'pause', 'seek', 'ended', 'close'. Never throws. */
+    function continueNote(reason) {
+        try {
+            var card = player.card;
+            if (!card || player.phase !== 'film' || !card.play) return;
+            if (continueState.doneCard === card) return;
+            var now = new Date().getTime();
+            if (reason === 'tick' && now - continueState.savedAt < CONTINUE_TICK_MS) return;
+            var key = continueKeyOf(card);
+            if (!key) return;
+            continueState.savedAt = now;
+            var pos = Math.floor(player.currentTime || 0);
+            var dur = Math.floor(player.duration || 0);
+            var pick = card.play.pick || null;
+            var list = readContinue();
+            var at = continueIndex(list, key);
+            var old = at >= 0 ? list[at] : null;
+            var finished = reason === 'ended' || (dur > 0 && pos >= dur * CONTINUE_DONE);
+            var entry = {
+                key: key, src: card.play.src, kind: card.play.kind || '', id: card.play.id,
+                title: card.title || (old && old.title) || '', year: card.year || (old && old.year) || null,
+                poster: continueUrlOut(card.posterHd || card.poster || (old && continueUrlIn(old.poster))),
+                backdrop: continueUrlOut(card.backdrop || (old && continueUrlIn(old.backdrop))),
+                tmdbId: card.tmdbId || (old && old.tmdbId) || null,
+                season: pick ? pick.season : null, episode: pick ? pick.episode : null, eid: pick && pick.id ? pick.id : null,
+                position: pos, duration: dur, updatedAt: now
+            };
+            if (finished) {
+                continueState.doneCard = card;
+                var next = pick ? nextEpisodeOf(card) : null;
+                if (at >= 0) list.splice(at, 1);
+                if (next) {
+                    /* the series goes on: the next episode from its start */
+                    entry.season = next.season; entry.episode = next.episode; entry.eid = next.id || null;
+                    entry.position = 0; entry.duration = 0;
+                    list.push(entry);
+                }
+                writeContinue(list);
+                return;
+            }
+            /* a few seconds from the very start is noise — unless the viewer switched to another episode */
+            if (pos < CONTINUE_MIN_POS && !(pick && old && !sameEpisode(old, pick))) return;
+            if (at >= 0) list.splice(at, 1);
+            list.push(entry);
+            writeContinue(list);
+        } catch (e) {
+            debugLog('warn', 'continue: ' + (e && e.message ? e.message : e));
+        }
+    }
+
+    /* seeks come in bursts (held arrows): one write when they settle */
+    function continueSoon() {
+        if (continueState.seekTimer) clearTimeout(continueState.seekTimer);
+        continueState.seekTimer = setTimeout(function () {
+            continueState.seekTimer = 0;
+            continueNote('seek');
+        }, CONTINUE_SEEK_MS);
+    }
+
+    /* a new start of a film (also a replay of the same card) is recorded again */
+    function continueRestart() {
+        continueState.doneCard = null;
+        continueState.savedAt = 0;
+    }
+
+    function parseIsoMs(text) {
+        var m = /^(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d)(?::(\d\d))?/.exec(text ? String(text) : '');
+        if (!m) return 0;
+        var ms = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0));
+        var tz = /([+-])(\d\d):?(\d\d)$/.exec(String(text));
+        if (tz && !/Z$/.test(String(text))) ms -= (tz[1] === '-' ? -1 : 1) * ((+tz[2]) * 60 + (+tz[3])) * 60000;
+        return ms;
+    }
+
+    function continueFromHistory(item) {
+        var movie = item && item.movie;
+        if (!movie || movie.id === undefined || movie.id === null) return null;
+        if (item.completed || !item.available || !(item.position > CONTINUE_MIN_POS)) return null;
+        return {
+            key: 'catalog:movie:' + movie.id, src: 'catalog', kind: 'movie', id: String(movie.id),
+            title: movie.title || '', year: movie.year || null,
+            poster: continueUrlOut(tmdbSize(movie.poster || '', 'w342')), backdrop: '', tmdbId: null,
+            season: null, episode: null, eid: null,
+            position: Math.floor(item.position), duration: Math.floor(item.duration || 0),
+            updatedAt: parseIsoMs(item.last_watched_at), remote: true
+        };
+    }
+
+    /* The account history of TG films (signed-in viewers only), cached for a minute; `done` runs when it changed. */
+    function refreshContinueHistory(done) {
+        if (!readToken() || continueState.historyBusy) return;
+        var now = new Date().getTime();
+        if (continueState.historyAt && now - continueState.historyAt < CONTINUE_HISTORY_MS) return;
+        continueState.historyBusy = true;
+        api.history().then(function (data) {
+            continueState.historyBusy = false;
+            continueState.historyAt = new Date().getTime();
+            var items = data && data.items ? data.items : [];
+            var out = [];
+            for (var i = 0; i < items.length; i++) {
+                var entry = continueFromHistory(items[i]);
+                if (entry) out.push(entry);
+            }
+            var changed = JSON.stringify(out) !== JSON.stringify(continueState.history || []);
+            continueState.history = out;
+            if (changed && done) done();
+        }, function () {
+            continueState.historyBusy = false;
+            continueState.historyAt = new Date().getTime();
+        });
+    }
+
+    /* A card to open from the shelf: the same title card, plus where to resume. */
+    function continueCardOf(entry) {
+        var series = entry.kind === 'series' || entry.kind === 'tv';
+        var card = {
+            key: 'cw-' + entry.key,
+            title: entry.title || 'Без названия',
+            year: entry.year || null,
+            rating: null,
+            poster: continueUrlIn(entry.poster),
+            posterHd: continueUrlIn(entry.poster),
+            backdrop: continueUrlIn(entry.backdrop),
+            tmdbId: entry.tmdbId || null,
+            play: {
+                src: entry.src, kind: entry.kind, id: entry.id,
+                pick: entry.season !== null && entry.season !== undefined
+                    ? { season: entry.season, episode: entry.episode, id: entry.eid || null, size: 0 } : null
+            },
+            fromContinue: true,
+            resumeAt: entry.position >= CONTINUE_MIN_POS ? entry.position : 0
+        };
+        if (entry.src === 'catalog') card.lib = catalogRefOf(series ? 'series' : 'movie', entry.id);
+        else if (entry.tmdbId) card.lib = libraryRefOf(series ? 'tv' : 'movie', entry.tmdbId);
+        return card;
+    }
+
+    function continueSubtitle(entry) {
+        var left = entry.duration > 0 ? Math.max(0, entry.duration - entry.position) : 0;
+        if (entry.season !== null && entry.season !== undefined) {
+            var ep = 'S' + entry.season + ' · Серия ' + entry.episode;
+            if (entry.position < CONTINUE_MIN_POS) return ep + ' · с начала';
+            return left > 0 ? ep + ' · осталось ' + formatTime(left) : ep;
+        }
+        if (entry.duration > 0) return formatTime(entry.position) + ' / ' + formatTime(entry.duration);
+        return 'с ' + formatTime(entry.position);
+    }
+
+    /* The entries of the current portal: the KINOSOTA (TG) home shows TG titles, the torrent home torrent ones. */
+    function continueForPortal() {
+        var list = continueEntries();
+        var out = [];
+        for (var i = 0; i < list.length; i++) {
+            var tg = list[i].src === 'catalog';
+            if ((portal.mode === 'torrents') !== tg) out.push(list[i]);
+        }
+        return out;
+    }
+
+    var CONTINUE_VISIBLE = 4;
+    var CONTINUE_STEP = 284;          /* 260px card + 24px gap: 4 cards = 1112px, the poster shelves' width */
+
+    function continueTileNode(entry) {
+        var item = el('div', 'lite-cw-card');
+        var url = continueUrlIn(entry.backdrop) || continueUrlIn(entry.poster);
+        if (url) {
+            var img = document.createElement('img');
+            img.className = 'lite-lazy';
+            img.alt = '';
+            img.setAttribute('data-src', url);
+            img.onload = function () { fitCover(img, 260, 146); addClass(img, 'is-loaded'); };
+            img.onerror = function () { continueHealArt(entry, img); };
+            item.appendChild(img);
+            lazyImages.push(img);
+        }
+        item.appendChild(el('div', 'lite-cw-shade'));
+        var play = el('span', 'lite-cw-play');
+        play.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M7 4.5v15l12-7.5z"/></svg>';
+        item.appendChild(play);
+        var text = el('div', 'lite-cw-text');
+        text.appendChild(el('div', 'lite-cw-title', entry.title || 'Без названия'));
+        text.appendChild(el('div', 'lite-cw-sub', continueSubtitle(entry)));
+        item.appendChild(text);
+        var bar = el('div', 'lite-cw-bar');
+        var fill = el('div', 'lite-cw-fill');
+        var pct = entry.duration > 0 ? Math.max(2, Math.min(100, Math.round(entry.position * 100 / entry.duration))) : 0;
+        fill.style.width = pct + '%';
+        bar.appendChild(fill);
+        item.appendChild(bar);
+        return item;
+    }
+
+    /* The «Продолжить просмотр» shelf (null when the portal has nothing to continue). */
+    function renderContinueRow() {
+        var entries = continueForPortal();
+        if (!entries.length) return null;
+        var node = el('div', 'lite-cw');
+        node.appendChild(el('div', 'lite-shelf-title', 'Продолжить просмотр'));
+        var win = el('div', 'lite-cw-window');
+        var track = el('div', 'lite-cw-track');
+        var items = [];
+        var cards = [];
+        for (var i = 0; i < entries.length; i++) {
+            var tile = continueTileNode(entries[i]);
+            track.appendChild(tile);
+            items.push(tile);
+            cards.push({ cw: entries[i] });
+        }
+        win.appendChild(track);
+        node.appendChild(win);
+        var arrow = el('div', 'lite-cw-arrow', '›');
+        if (entries.length <= CONTINUE_VISIBLE) addClass(arrow, 'is-hidden');
+        node.appendChild(arrow);
+        $('lite-shelves').appendChild(node);
+        return { id: 'continue', node: node, items: items, cards: cards, track: track, col: 0,
+            visible: CONTINUE_VISIBLE, step: CONTINUE_STEP, arrow: arrow };
+    }
+
+    /* OK on a «Продолжить просмотр» card: a TG film starts right away at its position; a series or a torrent title
+       opens its card on the right episode (a torrent source may need choosing / preparing), and «Продолжить с …»
+       there resumes it. */
+    function openContinueEntry(entry) {
+        var card = continueCardOf(entry);
+        if (card.play.src === 'catalog' && card.play.kind === 'movie') openPlayer(card);
+        else openDetailsModal(card);
+    }
+
     /* ── Series: season / episode choice (as on the site). The chosen episode lives on card.play.pick. ── */
     var EP_WINDOW = 7;
 
@@ -3089,7 +3534,7 @@
         det.episodes = list || [];
         if (!det.episodes.length) return;
         /* 0.4.0: the card opens on the episode the viewer stopped on (season + episode window follow it) */
-        var current = lastWatchedEpisode(det.card, det.episodes) || pickedEpisode();
+        var current = (det.card.fromContinue ? pickedEpisode() : null) || lastWatchedEpisode(det.card, det.episodes) || pickedEpisode();
         if (!current) current = det.episodes[0];
         det.card.play.pick = current;
         det.epStart = -1;
@@ -3400,7 +3845,10 @@
         }
 
         var pickers = renderEpisodePickers();
-        var rows = [[{ node: $('lite-act-back'), id: 'back' }]];
+        /* 0.4.13: the top row is «← Назад» plus the working header actions (Поиск, Кинотека) */
+        var rows = [[{ node: $('lite-act-back'), id: 'back' }, { node: $('lite-dtop-search'), id: 'top:search' },
+            { node: $('lite-dtop-library'), id: 'top:library' }]];
+        renderPlayLabel();
         var actions = [{ node: $('lite-act-play'), id: 'play' }];
         if (hdAlt) actions.push({ node: hd, id: 'hd' });
         if (libRef) actions.push({ node: fav, id: 'fav' });
@@ -3410,8 +3858,12 @@
         if (pickers.episodes.length) rows.push(pickers.episodes);
         if (qNodes.length) rows.push(qNodes);
         if (lNodes.length) rows.push(lNodes);
-        var ovNode = renderOverviewCard();
-        if (ovNode) rows.push([{ node: ovNode, id: 'overview' }]);
+        /* 0.4.13: the double chevron (pointer target) and section 2 with the description */
+        var moreNode = renderMoreSection();
+        if (moreNode) {
+            rows.push([{ node: $('lite-act-more'), id: 'more' }]);
+            rows.push([{ node: moreNode, id: 'overview' }]);
+        }
         det.rows = rows;
         /* 0.4.2: an async re-render never moves the focus: the logical id under the cursor is restored */
         if (!focusId && prevFocusId) focusId = prevFocusId;
@@ -3422,43 +3874,97 @@
         }
         if (det.row >= rows.length) det.row = rows.length - 1;
         if (det.col >= rows[det.row].length) det.col = rows[det.row].length - 1;
+        layoutDetailsInfo();
         applyDetailsFocus();
     }
 
-    /* ── 0.4.2: readable description card (plate, 3-line preview, focusable arrow, sheet shift) ── */
-    var OVERVIEW_PREVIEW_CHARS = 200;
-    var DETAILS_VIEW_H = 612;   /* 720 - sheet top 84 - bottom gap 24 */
+    /* ── 0.4.13: two-section details (refs/02-ref-details.jpg) ──
+       Screen 1 is exactly one 1280x720 screen: the poster in a gold frame on the left, the backdrop on the
+       right, and one even control block (title, rating, actions, pickers) with no description and no gaps.
+       The double chevron at the bottom leads to section 2 (the description and the facts), which starts right
+       below screen 1; ↓ pages it on to its very last line, ↑ at its top or Back brings screen 1 back. */
+    var DETAILS_VIEW_H = 720;
+    var DETAILS_MORE_TOP = 720;
     var DETAILS_SCROLL_STEP = 280;
+    var DETAILS_POSTER_TOP = 64;      /* poster box inside the frame */
+    var DETAILS_POSTER_H = 486;       /* 480 + the 3px gold frame */
+    var DETAILS_INFO_MIN_TOP = 22;
+    var DETAILS_INFO_MAX_BOTTOM = 548; /* stays above the double chevron (top 554 in the frame) */
 
-    function renderOverviewCard() {
-        var card = $('lite-details-overview-card');
-        var toggle = $('lite-act-overview');
+    function ruPlural(n, one, few, many) {
+        var m10 = n % 10, m100 = n % 100;
+        if (m10 === 1 && m100 !== 11) return one;
+        if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+        return many;
+    }
+
+    function detailsFacts() {
+        var info = det.info || {};
+        var facts = [];
+        if (info.year) facts.push(['Год', String(info.year)]);
+        if (info.countries && info.countries.length) facts.push(['Страна', info.countries.slice(0, 3).join(', ')]);
+        if (info.genres && info.genres.length) facts.push(['Жанры', info.genres.slice(0, 5).join(', ')]);
+        if (info.directors && info.directors.length) facts.push([info.directors.length > 1 ? 'Режиссёры' : 'Режиссёр', info.directors.slice(0, 3).join(', ')]);
+        var runtime = formatRuntime(info.runtime);
+        if (runtime) facts.push(['Длительность', runtime]);
+        if (info.seasons) facts.push(['Сезоны', info.seasons + ' ' + ruPlural(info.seasons, 'сезон', 'сезона', 'сезонов')]);
+        if (info.rating) facts.push(['Рейтинг', info.rating.toFixed(1) + ' TMDB']);
+        return facts;
+    }
+
+    /* fills section 2 and returns its focusable body, or null (no section 2, no chevron) */
+    function renderMoreSection() {
+        var more = $('lite-details-more');
+        var chevron = $('lite-act-more');
+        if (!more || !chevron) return null;
         var text = det.info && det.info.overview ? String(det.info.overview) : '';
-        if (!card || !toggle) return null;
-        if (!text) { det.overviewCanToggle = false; hide(card); hide(toggle); return null; }
-        show(card);
-        var body = $('lite-details-overview');
-        /* the arrow is shown for a long text, a multi-line text (> 3 line breaks) or a REAL overflow of the 3-line preview */
-        var can = text.length > OVERVIEW_PREVIEW_CHARS || (text.match(/\n/g) || []).length > 3;
-        if (!can && !det.overviewExpanded) {
-            removeClass(body, 'is-expanded');
-            can = body.scrollHeight > body.clientHeight + 1;
+        var facts = detailsFacts();
+        if (!text && !facts.length) {
+            hide(more);
+            hide(chevron);
+            det.moreSig = '';
+            return null;
         }
-        det.overviewCanToggle = can || det.overviewExpanded;
-        if (det.overviewExpanded && det.overviewCanToggle) addClass(body, 'is-expanded'); else removeClass(body, 'is-expanded');
-        if (!det.overviewCanToggle) { hide(toggle); return null; }
-        show(toggle);
-        var expanded = det.overviewExpanded;
-        setIcon($('lite-overview-ico'), expanded ? 'chevron-up' : 'chevron-down', 18);
-        setText($('lite-overview-label'), expanded ? 'Свернуть' : 'Развернуть описание');
-        return toggle;
+        var sig = (det.card ? det.card.title : '') + '|' + text + '|' + facts.join(';');
+        if (sig !== det.moreSig) {
+            det.moreSig = sig;
+            setText($('lite-details-more-name'), det.card ? det.card.title : '');
+            setText($('lite-details-overview'), text || 'Описание пока не добавлено.');
+            var box = $('lite-details-facts');
+            box.innerHTML = '';
+            for (var i = 0; i < facts.length; i++) {
+                var line = el('div', 'lite-details-fact');
+                line.appendChild(el('span', 'lite-details-fact-k', facts[i][0]));
+                line.appendChild(el('span', 'lite-details-fact-v', facts[i][1]));
+                box.appendChild(line);
+            }
+        }
+        show(more);
+        show(chevron);
+        return $('lite-details-more-body');
+    }
+
+    /* the info column is centred on the poster: films (fewer rows) stay balanced, a series starts at the top,
+       and nothing ever reaches the double chevron */
+    function layoutDetailsInfo() {
+        var info = $('lite-details-info');
+        if (!info) return;
+        var h = info.offsetHeight;
+        if (!h) return;
+        var top = DETAILS_POSTER_TOP + Math.round((DETAILS_POSTER_H - h) / 2);
+        if (top + h > DETAILS_INFO_MAX_BOTTOM) top = DETAILS_INFO_MAX_BOTTOM - h;
+        if (top < DETAILS_INFO_MIN_TOP) top = DETAILS_INFO_MIN_TOP;
+        if (top !== det.infoTop) {
+            det.infoTop = top;
+            info.style.top = top + 'px';
+        }
     }
 
     function detailsMaxScroll() {
-        var info = document.getElementById('lite-details-info');
-        var h = info ? info.offsetHeight : 0;
-        var m = h - DETAILS_VIEW_H;
-        return m > 0 ? m : 0;
+        var more = $('lite-details-more');
+        if (!more || hasClass(more, 'is-hidden')) return 0;
+        var max = more.offsetTop + more.offsetHeight - DETAILS_VIEW_H;
+        return max > 0 ? max : 0;
     }
 
     function applyDetailsScroll() {
@@ -3472,40 +3978,81 @@
         sheet.style.transform = v;
     }
 
-    /* keeps the focused row inside the screen: the top rows always show the whole sheet, the description scrolls to its end */
+    function detailsFocusId() {
+        var row = det.rows[det.row];
+        return row && row[det.col] ? row[det.col].id : '';
+    }
+
+    function detailsRowIndex(id) {
+        for (var r = 0; r < det.rows.length; r++) if (det.rows[r][0] && det.rows[r][0].id === id) return r;
+        return -1;
+    }
+
+    /* screen 1 rows keep the sheet at the top; the description row shows section 2 from its first line */
     function followDetailsFocus() {
-        var cur = det.rows && det.rows[det.row] && det.rows[det.row][det.col] ? det.rows[det.row][det.col].id : '';
-        if (cur === 'overview') {
-            var card = $('lite-details-overview-card');
-            var info = document.getElementById('lite-details-info');
-            var bottom = card ? card.offsetTop + card.offsetHeight : 0;
-            var need = bottom - DETAILS_VIEW_H + 16;
-            /* a block taller than the screen is read from its first line: its top stays in view, down pages on */
-            var top = card ? card.offsetTop - 24 : 0;
-            if (top < 0) top = 0;
-            if (need > top) need = top;
-            if (need > det.scrollY) det.scrollY = need;
-        } else if (cur === 'back' || cur === 'play' || cur === 'hd' || cur === 'fav' || cur === 'rebuild') {
+        if (detailsFocusId() === 'overview') {
+            var top = Math.min(DETAILS_MORE_TOP, detailsMaxScroll());
+            if (det.scrollY < top) det.scrollY = top;
+        } else {
             det.scrollY = 0;
         }
         applyDetailsScroll();
     }
 
-    /* ↓ / ↑ on an expanded description page through the text in big steps; returns true when the key was used */
+    /* ↓ / ↑ inside section 2 page a long description to its last line; true when the key was used */
     function scrollOverview(dir) {
-        var cur = det.rows && det.rows[det.row] && det.rows[det.row][det.col] ? det.rows[det.row][det.col].id : '';
-        if (cur !== 'overview' || !det.overviewExpanded) return false;
+        if (detailsFocusId() !== 'overview') return false;
         var max = detailsMaxScroll();
-        if (dir > 0 && det.scrollY < max) { det.scrollY = Math.min(max, det.scrollY + DETAILS_SCROLL_STEP); applyDetailsScroll(); return true; }
-        if (dir < 0 && det.scrollY > 0) { det.scrollY = Math.max(0, det.scrollY - DETAILS_SCROLL_STEP); applyDetailsScroll(); return true; }
+        var top = Math.min(DETAILS_MORE_TOP, max);
+        if (dir > 0) {
+            if (det.scrollY < max) {
+                det.scrollY = Math.min(max, det.scrollY + DETAILS_SCROLL_STEP);
+                applyDetailsScroll();
+            }
+            return true;
+        }
+        if (det.scrollY > top) {
+            det.scrollY = Math.max(top, det.scrollY - DETAILS_SCROLL_STEP);
+            applyDetailsScroll();
+            return true;
+        }
         return false;
     }
 
-    function toggleOverview() {
-        if (!det.overviewCanToggle) return;
-        det.overviewExpanded = !det.overviewExpanded;
-        if (!det.overviewExpanded) det.scrollY = 0;
-        renderWatchCard('overview');
+    /* the chevron (OK / click) or ↓ from the last picker row: section 2 */
+    function openMoreSection() {
+        var r = detailsRowIndex('overview');
+        if (r < 0) return;
+        var from = detailsRowIndex('more') - 1;
+        det.moreFrom = det.row <= from ? { row: det.row, col: det.col } : { row: from, col: 0 };
+        det.row = r;
+        det.col = 0;
+        applyDetailsFocus();
+    }
+
+    /* ↑ at the top of section 2 or Back: screen 1 again, on the control row the viewer came from */
+    function closeMoreSection() {
+        var from = detailsRowIndex('more') - 1;
+        var back = det.moreFrom && det.moreFrom.row <= from ? det.moreFrom : { row: from > 0 ? from : 1, col: 0 };
+        det.row = back.row;
+        det.col = back.col < det.rows[back.row].length ? back.col : 0;
+        det.scrollY = 0;
+        applyDetailsFocus();
+    }
+
+    /* «Продолжить просмотр»: the play button tells where the film starts */
+    function renderPlayLabel() {
+        var label = $('lite-act-play-label');
+        if (!label) return;
+        var at = det.card && det.card.fromContinue ? continueResumeFor(det.card, pickedEpisode()) : 0;
+        var text = at > 0 ? 'Продолжить с ' + formatTime(at) : 'Смотреть';
+        if (label.textContent !== text) setText(label, text);
+    }
+
+    function detailsTopAction(view) {
+        closeDetailsModal();
+        state.menuIndex = MENU_ITEMS.indexOf(view);
+        switchView(view);
     }
 
     function applyDetailsFocus() {
@@ -3534,11 +4081,10 @@
         var meta = [];
         var runtime = formatRuntime(info.runtime);
         if (runtime) meta.push(runtime);
-        if (info.seasons) meta.push(info.seasons + ' сез.');
+        if (info.seasons) meta.push(info.seasons + ' ' + ruPlural(info.seasons, 'сезон', 'сезона', 'сезонов'));
         if (info.genres.length) meta.push(info.genres.slice(0, 3).join(' | '));
         setText($('lite-details-meta'), meta.join(' • '));
-        setText($('lite-details-overview'), info.overview || '');
-        renderOverviewCard();
+        renderMoreSection();
         var poster = $('lite-details-poster');
         var posterUrl = card.posterHd || card.poster || '';
         if (poster.getAttribute('src') !== posterUrl) poster.setAttribute('src', posterUrl);
@@ -3555,19 +4101,31 @@
         if (patch.runtime) info.runtime = patch.runtime;
         if (patch.seasons) info.seasons = patch.seasons;
         if (patch.overview) info.overview = patch.overview;
+        if (patch.directors && patch.directors.length) info.directors = patch.directors;
         if (patch.backdrop) info.backdrop = patch.backdrop;
         if (patch.rating) info.rating = patch.rating;
         if (patch.mime) det.card.mime = patch.mime;
         renderDetails();
-        if (patch.overview) renderWatchCard();
+        renderWatchCard();
     }
 
     function torrentInfo(res) {
         return {
             tagline: res.tagline || '', countries: res.countries || [], genres: genreNamesOf(res.genres),
             runtime: res.runtime || 0, seasons: res.seasons || 0, overview: res.overview || '',
-            backdrop: tmdbSize(res.backdrop, 'w1280'), rating: ratingOf(res.rating), year: res.year || null
+            backdrop: tmdbSize(res.backdrop, 'w1280'), rating: ratingOf(res.rating), year: res.year || null,
+            directors: namesOf(res.directors)
         };
+    }
+
+    /* ['Name', …] from the detail payload (strings only; anything else is skipped) */
+    function namesOf(list) {
+        var out = [];
+        if (!list || typeof list.length !== 'number' || typeof list === 'string') return out;
+        for (var i = 0; i < list.length; i++) {
+            if (typeof list[i] === 'string' && list[i]) out.push(list[i]);
+        }
+        return out;
     }
 
     function openDetailsModal(card) {
@@ -3592,7 +4150,8 @@
         det.tmdbKind = torrent ? card.play.kind : (det.tmdb ? (card.play.kind === 'series' ? 'tv' : 'movie') : null);
         det.info = {
             year: card.year || null, countries: [], genres: (card.genres || []).slice(0), tagline: '', runtime: card.runtime || 0,
-            seasons: 0, overview: card.overview || '', backdrop: card.backdropHd || card.backdrop || '', rating: card.rating || null
+            seasons: 0, overview: card.overview || '', backdrop: card.backdropHd || card.backdrop || '', rating: card.rating || null,
+            directors: []
         };
         det.view = null;
         det.sources = [];
@@ -3607,8 +4166,9 @@
         det.epStart = -1;
         det.fileSize = 0;
         det.catalogAudio = null;
-        det.overviewExpanded = false;
-        det.overviewCanToggle = false;
+        det.moreSig = '';
+        det.moreFrom = null;
+        det.infoTop = -1;
         det.scrollY = 0;
         applyDetailsScroll();
         det.row = 1;
@@ -3688,6 +4248,7 @@
         closeAudioModal(true);
         hide($('lite-details'));
         restoreFocus();
+        refreshContinueRow();
         if (state.view === 'library' && libraryView.dirty) {
             libraryView.dirty = false;
             var at = state.rows[state.row];
@@ -3787,6 +4348,8 @@
         }
         copy.sourceRes = isTorrentCard(card) ? '' : det.sourceRes;
         copy.hdAlt = isTorrentCard(card) ? null : det.hdAlt;
+        /* 0.4.13: opened from «Продолжить просмотр»: start where the viewer stopped (this episode only) */
+        copy.resumeAt = card.fromContinue ? continueResumeFor(card, picked) : 0;
         openPlayer(copy);
     }
 
@@ -3803,7 +4366,10 @@
         else if (id === 'fav') toggleFavorite();
         else if (id === 'rebuild') rebuildSelected();
         else if (id === 'audio') cycleAudio();
-        else if (id === 'overview') toggleOverview();
+        else if (id === 'more') openMoreSection();
+        else if (id === 'overview') scrollOverview(1);
+        else if (id === 'top:search') detailsTopAction('search');
+        else if (id === 'top:library') detailsTopAction('library');
         else if (id === 'ep:prev') pageEpisodes(-1);
         else if (id === 'ep:next') pageEpisodes(1);
         else if (id.indexOf('s:') === 0) selectSeason(Number(id.slice(2)));
@@ -5048,6 +5614,7 @@
             seekCtl.holdTarget = target;
             seekCtl.holdUntil = new Date().getTime() + SEEK_HOLD_MAX_MS;
             player.currentTime = target;
+            if (typeof continueSoon === 'function') continueSoon();   /* 0.4.13 */
         }
         updateProgress();
         showBar();
@@ -5704,6 +6271,7 @@
             setTimeout(function () { if (adId === player.loadId && player.phase === 'ad') endAfterFade(function () {}); }, 0);
         }
         if (player.phase === 'intro' || player.phase === 'ad') schedulePreEos();
+        if (typeof continueNote === 'function') continueNote('tick');   /* 0.4.13: throttled to CONTINUE_TICK_MS */
     }
 
     function failText(error) {
@@ -8099,6 +8667,7 @@
         /* 0.4.9: a premature 'ended' (the media connection dropped) is never a closed player */
         if (player.phase === 'film' && typeof StreamRecovery !== 'undefined' && StreamRecovery.ended()) return;
         if (player.phase === 'film') trackEpisodeProgress(true);
+        if (player.phase === 'film') { if (typeof continueNote === 'function') continueNote('ended'); }   /* 0.4.13 */
         if (player.phase === 'intro' || player.phase === 'ad') {
             advanceFromCommercial('ended');
             return;
@@ -8348,6 +8917,9 @@
         player.audioOrdinal = 1;
         player.audioSwitching = false;
         player.resumeAt = -1;
+        /* 0.4.13 «Продолжить просмотр»: resume where the viewer stopped (applied on the first film frame) */
+        if (card && card.resumeAt > 0) player.resumeAt = card.resumeAt;
+        if (typeof continueRestart === 'function') continueRestart();
         player.seekBad = {};
         player.seekLogs = 0;
         player.fwdErrLogged = false;
@@ -8523,6 +9095,7 @@
     }
 
     function closePlayer() {
+        if (typeof continueNote === 'function') continueNote('close');   /* 0.4.13: before the card is dropped */
         player.loadId += 1;
         StreamRecovery.reset();
         /* v15: «Назад» during the intro aborts the film first-bytes probe and every hand-over timer. */
@@ -8556,9 +9129,11 @@
         hide($('lite-player'));
         if (state.detailsOpen) {
             state.mode = 'details';
+            if (typeof renderPlayLabel === 'function') renderPlayLabel();   /* 0.4.13 */
             applyDetailsFocus();
         } else {
             state.mode = 'browse';
+            if (typeof refreshContinueRow === 'function') refreshContinueRow();   /* 0.4.13 */
             applyFocus();
         }
     }
@@ -8571,6 +9146,7 @@
         if (!player.opened) { startStream(); return; }
         if (player.phase === 'ad' || player.phase === 'intro') return;
         enginePlayPause(force);
+        if (typeof continueNote === 'function') continueNote('pause');   /* 0.4.13 */
     }
 
     function onPlayerKey(action) {
@@ -8866,7 +9442,11 @@
         var rows = det.rows;
         if (audioModal.open) return onAudioModalKey(action);
         if (action === 'flag') { toggleFavorite(); return true; }
-        if (action === 'back') { closeDetailsModal(); return true; }
+        if (action === 'back') {
+            if (detailsFocusId() === 'overview') { closeMoreSection(); return true; }
+            closeDetailsModal();
+            return true;
+        }
         if (!rows.length) return false;
         if (action === 'left') {
             if (det.col > 0) det.col -= 1;
@@ -8874,10 +9454,18 @@
             if (det.col < rows[det.row].length - 1) det.col += 1;
         } else if (action === 'up') {
             if (scrollOverview(-1)) return true;
+            if (detailsFocusId() === 'overview') { closeMoreSection(); return true; }
             if (det.row > 0) det.row -= 1;
+            if (rows[det.row][0].id === 'more' && det.row > 0) det.row -= 1;
+            if (det.row === 0) det.col = 0;
             if (det.col >= rows[det.row].length) det.col = rows[det.row].length - 1;
         } else if (action === 'down') {
             if (scrollOverview(1)) return true;
+            if (rows[det.row][0].id === 'more' || (det.row + 1 < rows.length && rows[det.row + 1][0].id === 'more')) {
+                openMoreSection();
+                return true;
+            }
+            if (det.row === 0) det.col = 0;
             if (det.row < rows.length - 1) det.row += 1;
             if (det.col >= rows[det.row].length) det.col = rows[det.row].length - 1;
         } else if (action === 'select') {
@@ -8916,6 +9504,11 @@
                 openExit();
                 return true;
             }
+            if (item === 'portal') {
+                togglePortal();
+                return true;
+            }
+            if (item === 'home' && portal.mode === 'torrents') item = 'torrents';
             switchView(item);
             return true;
         }
@@ -8947,7 +9540,12 @@
                 /* an empty Kinoteka leads to the films of the SAME portal (Telegram or torrents) */
                 state.menuIndex = MENU_ITEMS.indexOf('movies');
                 switchView('movies');
-            } else if (state.row === 0 && row.id === 'hero') {
+            } else if (chosen.action === 'top:search' || chosen.action === 'top:library') {
+                state.menuIndex = MENU_ITEMS.indexOf(chosen.action === 'top:search' ? 'search' : 'library');
+                switchView(chosen.action === 'top:search' ? 'search' : 'library');
+            } else if (chosen.cw) {
+                openContinueEntry(chosen.cw);
+            } else if (row.id === 'hero') {
                 if (row.col === 0) {
                     openPlayer(chosen);
                 } else {
@@ -8983,10 +9581,10 @@
                 var backTo = state.backTo;
                 state.backTo = '';
                 switchView(backTo);
-            } else if (state.view !== 'home') {
-                switchView('home');
-            } else if (state.row > 0) {
-                state.row = 0;
+            } else if (state.view !== 'home' && state.view !== 'torrents') {
+                switchView(portal.mode === 'torrents' ? 'torrents' : 'home');
+            } else if (state.row !== homeFirstRow()) {
+                state.row = homeFirstRow();
                 applyFocus();
             } else {
                 openExit();
@@ -9006,7 +9604,8 @@
         return hasClass(node, 'lite-card') || hasClass(node, 'lite-menu-item') || hasClass(node, 'lite-btn') ||
             hasClass(node, 'lite-pill') || hasClass(node, 'lite-back') || hasClass(node, 'lite-kb-key') ||
             hasClass(node, 'lite-genre-tile') || hasClass(node, 'lite-progress') || hasClass(node, 'lite-player-audio') ||
-            hasClass(node, 'lite-audio-item') || hasClass(node, 'lite-track-item');
+            hasClass(node, 'lite-audio-item') || hasClass(node, 'lite-track-item') || hasClass(node, 'lite-cw-card') ||
+            hasClass(node, 'lite-icon-btn') || hasClass(node, 'lite-details-chevron');
     }
 
     function interactiveOf(node) {

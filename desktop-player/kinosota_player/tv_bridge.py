@@ -45,9 +45,12 @@ ASSETS = Path(__file__).parent / 'assets' / 'tv_lite'
 ASSET_TYPES = {
     'index.html': 'text/html; charset=utf-8', 'tv-lite.js': 'application/javascript; charset=utf-8',
     'tv-lite.css': 'text/css; charset=utf-8', 'kinosota-icon.svg': 'image/svg+xml',
+    # 0.4.13: the 3D bee of the sidebar / details head and the honeycomb background (Orsay-safe PNG / baseline JPEG)
+    'mascot.png': 'image/png', 'bg-soti.jpg': 'image/jpeg',
 }
 # The only API areas the TV portal needs. Everything else (auth, pairing, billing, admin ...) is not reachable.
-ALLOWED_API = ('movies', 'series', 'torrents', 'search', 'genres', 'playback', 'series_playback', 'cinema', 'ads', 'account/library', 'poster', 'desktop/tv-bridge/local-pair', 'desktop/tv-bridge/confirm-claim', 'desktop/tv-bridge/resume')
+# 0.4.13: 'account/history' — the «Продолжить просмотр» shelf reads the viewing history of TG films (protected: 'account').
+ALLOWED_API = ('movies', 'series', 'torrents', 'search', 'genres', 'playback', 'series_playback', 'cinema', 'ads', 'account/library', 'account/history', 'poster', 'desktop/tv-bridge/local-pair', 'desktop/tv-bridge/confirm-claim', 'desktop/tv-bridge/resume')
 # Without a signed-in player session these answer 401 right here and nothing is sent to the server.
 PROTECTED_API = ('playback', 'series_playback', 'account', 'ads', 'torrents/playback-ticket', 'torrents/sources', 'desktop/tv-bridge/local-pair', 'desktop/tv-bridge/confirm-claim', 'desktop/tv-bridge/resume')
 TV_POST_PATHS = ('playback/start', 'series_playback/start', 'torrents/playback-ticket')

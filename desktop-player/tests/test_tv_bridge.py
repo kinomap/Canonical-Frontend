@@ -2416,7 +2416,7 @@ def test_copy_tv_log_button_puts_a_clean_timeline_on_the_clipboard_and_in_the_lo
         w.tv.diag_button.click()
     text = QApplication.clipboard().text()
     lines = text.splitlines()
-    assert lines[0].startswith('KINOSOTA Player 0.4.12') and 'intro_open' in lines[1] and lines[2].split()[0] == '1480'
+    assert lines[0].startswith('KINOSOTA Player 0.4.13') and 'intro_open' in lines[1] and lines[2].split()[0] == '1480'
     assert 'veil_fade' in lines[3] and lines[3].split()[0] == '6600' and 'ms=650' in lines[3]
     assert 'SECRET' not in text and 'tg-node' not in text and 'abc' not in text
     assert '3' in w.tv.message.text() and 'SECRET' not in caplog.text and 'intro_ev7_frame' in caplog.text
@@ -3001,8 +3001,8 @@ def test_pre_roll_ends_at_duration_minus_quarter_second_and_pre_eos_is_scheduled
 def test_version_is_040_and_the_tv_lite_cache_busters_move():
     from kinosota_player import __version__
     html = (ASSETS / 'index.html').read_text(encoding='utf-8')
-    assert __version__ == '0.4.12'
-    assert 'tv-lite.js?v=43' in html and 'tv-lite.css?v=43' in html and 'v=42' not in html and 'v=41' not in html and 'v=16' not in html
+    assert __version__ == '0.4.13'
+    assert 'tv-lite.js?v=44' in html and 'tv-lite.css?v=44' in html and 'v=43' not in html and 'v=42' not in html and 'v=41' not in html and 'v=16' not in html
 
 
 def test_diag_timeline_is_split_per_play_and_pc_events_land_on_the_tv_clock():
@@ -3225,14 +3225,17 @@ def test_040_left_menu_seam_icons_only_rail_and_kinoteka_item():
     assert '.lite-sidebar.is-expanded .lite-menu-label { display: inline-block; }' in css
     assert '.lite-sidebar .wordmark { display: none; }' in css
     assert 'data-id="library"' in html and '>Кинотека<' in html
-    assert "var MENU_ITEMS = ['search', 'home', 'movies', 'series', 'torrents', 'genres', 'library', 'auth', 'exit'];" in js
+    # 0.4.13: the «Торренты» item became the [KINOSOTA | Торренты] portal switch right under the search
+    assert "var MENU_ITEMS = ['search', 'portal', 'home', 'movies', 'series', 'genres', 'library', 'auth', 'exit'];" in js
+    assert 'data-id="portal"' in html and 'data-id="torrents"' not in html
+    assert html.index('data-id="search"') < html.index('data-id="portal"') < html.index('data-id="home"')
     assert html.index('data-id="genres"') < html.index('data-id="library"') < html.index('data-id="auth"')
 
 
 def test_040_home_and_torrent_front_page_follow_the_site_order():
     js = (ASSETS / 'tv-lite.js').read_text(encoding='utf-8')
     home = _js_function(js, 'loadHome')
-    assert home.index("id: 'newest', title: 'Новинки'") < home.index('mergeHomeGenreCollections(home.by_genre')
+    assert home.index("id: 'newest', title: 'Новинки на KINOSOTA'") < home.index('mergeHomeGenreCollections(home.by_genre')
     assert "buildHomeRows(state.hero, shelves, true)" in home and "'popular', title: 'Популярное'" not in home
     rows = _js_function(js, 'buildHomeRows')
     assert rows.index("state.rows.push({ id: 'hero'") < rows.index('renderQuickRow()') < rows.index('renderShelf(')
@@ -3330,7 +3333,8 @@ def test_040_details_unify_tg_and_torrent_and_prepare_on_watch():
     assert 'api.favoriteAdd(' in prep and 'api.torrentDiscover(kind, id)' in prep and 'api.torrentPrepare(sel.source_id)' in prep
     assert 'var PREP_POLL_MS = 2500;' in js
     assert 'id="lite-details-prep"' in html and 'id="lite-audio-modal"' in html
-    assert html.index('id="lite-details-ready"') < html.index('id="lite-details-prep"')
+    # 0.4.13: the readiness line moved to section 2 (below the chevron); the preparation bar stays on screen 1
+    assert html.index('id="lite-details-prep"') < html.index('id="lite-act-more"') < html.index('id="lite-details-more"') < html.index('id="lite-details-ready"')
     assert 'openAudioModal();' in _js_function(js, 'cycleAudio')
 
 
