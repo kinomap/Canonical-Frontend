@@ -31,8 +31,12 @@ html, body {
     width: 72px;
     height: 720px;
     z-index: 10;
-    background: rgba(8, 11, 17, 0.94);
-    border-right: 2px solid rgba(255, 255, 255, 0.08);
+    background-color: #080b11;
+    background-image: -webkit-linear-gradient(top, rgba(8, 11, 17, 0.96) 0%, rgba(8, 11, 17, 0.9) 62%, rgba(8, 11, 17, 0.55) 100%), url("bg-soti.jpg?v=44");
+    background-image: linear-gradient(to bottom, rgba(8, 11, 17, 0.96) 0%, rgba(8, 11, 17, 0.9) 62%, rgba(8, 11, 17, 0.55) 100%), url("bg-soti.jpg?v=44");
+    background-repeat: no-repeat;
+    background-position: 0 0, 0 0;
+    border-right: 1px solid rgba(255, 206, 33, 0.28);
     -webkit-transition: width 0.15s ease-out;
     transition: width 0.15s ease-out;
     overflow: hidden;
@@ -40,23 +44,24 @@ html, body {
 }
 
 .lite-sidebar.is-expanded {
-    width: 220px;
-    box-shadow: 10px 0 30px rgba(0, 0, 0, 0.8);
+    width: 300px;
+    box-shadow: 10px 0 30px rgba(0, 0, 0, 0.8), 1px 0 14px rgba(255, 206, 33, 0.18);
 }
 
 .lite-logo {
     height: 60px;
     line-height: 59px;
-    padding-left: 19px;
+    padding-left: 13px;
     box-sizing: border-box;
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
 
 .lite-logo-icon {
+    /* 0.4.13: the 3D bee (mascot.png, 126x122 PNG, no SVG filters) */
     display: inline-block;
-    width: 34px;
-    height: 34px;
-    margin-right: 12px;
+    width: 46px;
+    height: 45px;
+    margin-right: 10px;
     vertical-align: middle;
     -webkit-transform: translate3d(0, -2px, 0);
     transform: translate3d(0, -2px, 0);
@@ -73,14 +78,16 @@ html, body {
 .wordmark-honey { color: #ffce21; }
 
 .lite-menu {
-    margin-top: 10px;
+    margin-top: 8px;
 }
 
 .lite-menu-item {
     position: relative;
-    height: 52px;
-    line-height: 52px;
-    padding-left: 20px;
+    height: 48px;
+    line-height: 48px;
+    margin: 0 8px 2px 8px;
+    padding-left: 12px;
+    border-radius: 12px;
     color: #94a3b8;
     font-size: 18px;
     cursor: pointer;
@@ -92,19 +99,21 @@ html, body {
 
 .lite-menu-item.is-active {
     color: #ffce21;
+    background: rgba(255, 206, 33, 0.10);
 }
 
 .lite-menu-item.is-focused {
-    background: #10263f;
-    color: #ffffff;
-    border-left: 4px solid #ffce21;
-    padding-left: 16px;
+    background: #ffce21;
+    color: #000000;
+    box-shadow: 0 0 0 2px #ffce21, 0 6px 18px rgba(255, 206, 33, 0.35);
+    -webkit-transform: none;
+    transform: none;
 }
 
 .lite-menu-icon {
     display: inline-block;
     width: 32px;
-    height: 52px;
+    height: 48px;
     font-size: 20px;
     text-align: center;
     vertical-align: middle;
@@ -114,7 +123,7 @@ html, body {
     display: inline-block;
     width: 24px;
     height: 24px;
-    margin-top: 14px;
+    margin-top: 12px;
     vertical-align: top;
 }
 
@@ -129,6 +138,62 @@ html, body {
 .lite-sidebar.is-expanded .lite-menu-label { display: inline-block; }
 .lite-sidebar .wordmark { display: none; }
 .lite-sidebar.is-expanded .wordmark { display: inline; }
+
+/* 0.4.13: search capsule, the portal switch, a divider before the personal items */
+.lite-menu-item.lite-menu-search {
+    margin-top: 6px;
+    margin-bottom: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.06);
+    border-radius: 24px;
+    height: 46px;
+    line-height: 46px;
+    padding-left: 11px;
+}
+.lite-menu-item.lite-menu-search .lite-menu-icon { height: 46px; }
+.lite-menu-item.lite-menu-search .lite-menu-icon svg { margin-top: 11px; }
+.lite-menu-item.lite-menu-search.is-focused { border-color: #ffce21; }
+.lite-menu-item.lite-menu-portal { height: 44px; line-height: 44px; margin-bottom: 8px; }
+.lite-menu-item.lite-menu-portal .lite-menu-icon { height: 44px; color: #ffce21; }
+.lite-menu-item.lite-menu-portal .lite-menu-icon svg { margin-top: 10px; }
+.lite-menu-item.lite-menu-portal.is-focused .lite-menu-icon { color: #000000; }
+.lite-portal-ico { display: inline; }
+.lite-menu-portal .lite-portal-ico-tor { display: none; }
+.lite-menu-portal.is-torrents .lite-portal-ico-tg { display: none; }
+.lite-menu-portal.is-torrents .lite-portal-ico-tor { display: inline; }
+.lite-portal-switch {
+    display: none;
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 274px;
+    height: 36px;
+    line-height: 36px;
+    border-radius: 18px;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    font-size: 16px;
+    font-weight: bold;
+}
+.lite-sidebar.is-expanded .lite-portal-switch { display: block; }
+.lite-sidebar.is-expanded .lite-menu-portal .lite-menu-icon { visibility: hidden; }
+.lite-portal-seg {
+    display: inline-block;
+    width: 137px;
+    height: 36px;
+    border-radius: 18px;
+    text-align: center;
+    color: #cbd5e1;
+    vertical-align: top;
+}
+.lite-portal-seg.is-on { background: #ffce21; color: #000000; }
+.lite-menu-item.lite-menu-portal.is-focused { background: transparent; box-shadow: none; }
+.lite-menu-portal.is-focused .lite-portal-switch { border-color: #ffce21; box-shadow: 0 0 0 2px #ffce21, 0 6px 18px rgba(255, 206, 33, 0.35); }
+.lite-menu-portal.is-focused .lite-portal-seg.is-on { background: #ffffff; }
+.lite-sidebar .lite-menu-portal.is-focused .lite-menu-icon { color: #ffce21; }
+.lite-menu-sep { height: 1px; margin: 8px 18px; background: rgba(255, 255, 255, 0.10); }
+.lite-menu-item.lite-menu-exit { color: #f87171; }
+.lite-menu-item.lite-menu-exit.is-focused { background: #f87171; color: #000000; box-shadow: 0 0 0 2px #f87171; }
 
 /* ── Main Content Container ── */
 .lite-content {
@@ -151,7 +216,11 @@ html, body {
     padding: 0 48px;
     box-sizing: border-box;
     z-index: 5;
-    background: rgba(8, 11, 17, 0.94);
+    background-color: #080b11;
+    background-image: -webkit-linear-gradient(left, rgba(8, 11, 17, 0.97) 0%, rgba(8, 11, 17, 0.9) 55%, rgba(8, 11, 17, 0.7) 100%), url("bg-soti.jpg?v=44");
+    background-image: linear-gradient(to right, rgba(8, 11, 17, 0.97) 0%, rgba(8, 11, 17, 0.9) 55%, rgba(8, 11, 17, 0.7) 100%), url("bg-soti.jpg?v=44");
+    background-repeat: no-repeat;
+    background-position: 0 0, 0 0;
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
 
@@ -162,6 +231,31 @@ html, body {
     color: #ffffff;
     letter-spacing: 1px;
 }
+.lite-topbar-tools {
+    position: absolute;
+    top: 8px;
+    right: 40px;
+    height: 44px;
+    line-height: 44px;
+}
+.lite-icon-btn {
+    display: inline-block;
+    width: 44px;
+    height: 44px;
+    margin-left: 14px;
+    border-radius: 22px;
+    background: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    box-sizing: border-box;
+    color: #f1f5f9;
+    text-align: center;
+    vertical-align: top;
+    cursor: pointer;
+    -webkit-transform: translate3d(0, 0, 0);
+    transform: translate3d(0, 0, 0);
+}
+.lite-icon-btn svg { display: inline-block; width: 22px; height: 22px; margin-top: 10px; vertical-align: top; }
+.lite-icon-btn.is-focused { background: #ffce21; border-color: #ffce21; color: #000000; }
 
 .lite-viewport {
     position: absolute;
@@ -186,19 +280,21 @@ html, body {
 /* ── Spotlight Hero Banner ── */
 .lite-hero {
     position: relative;
-    width: 1208px;
-    height: 344px;
-    margin: 0;
+    width: 1160px;
+    height: 300px;
+    margin: 12px 0 0 24px;
     overflow: hidden;
-    background: #080b11;
+    background: #0b1018;
+    border-radius: 18px;
+    box-shadow: 0 0 0 1px rgba(255, 206, 33, 0.25), 0 12px 30px rgba(0, 0, 0, 0.55);
 }
 
 .lite-hero-image {
     position: absolute;
     top: 0;
     left: 0;
-    width: 1208px;
-    height: 344px;
+    width: 1160px;
+    height: 300px;
     -o-object-fit: cover;
     object-fit: cover;
 }
@@ -207,23 +303,34 @@ html, body {
     position: absolute;
     top: 0;
     left: 0;
-    width: 1208px;
-    height: 344px;
+    width: 1160px;
+    height: 300px;
     background: -webkit-linear-gradient(left, rgba(8, 11, 17, 0.95) 0%, rgba(8, 11, 17, 0.7) 40%, rgba(8, 11, 17, 0) 100%), -webkit-linear-gradient(bottom, #080b11 0%, rgba(8, 11, 17, 0) 60%);
     background: linear-gradient(90deg, rgba(8, 11, 17, 0.95) 0%, rgba(8, 11, 17, 0.7) 40%, rgba(8, 11, 17, 0) 100%), linear-gradient(0deg, #080b11 0%, rgba(8, 11, 17, 0) 60%);
 }
 
 .lite-hero-body {
     position: absolute;
-    top: 34px;
-    left: 48px;
-    width: 640px;
+    top: 30px;
+    left: 40px;
+    width: 620px;
+}
+.lite-hero-kicker {
+    height: 22px;
+    font-size: 14px;
+    font-weight: bold;
+    line-height: 22px;
+    letter-spacing: 2px;
+    color: #ffce21;
 }
 
 .lite-hero-title {
-    font-size: 44px;
+    margin-top: 4px;
+    font-size: 42px;
     font-weight: 800;
-    line-height: 50px;
+    line-height: 48px;
+    max-height: 96px;
+    overflow: hidden;
     color: #ffffff;
     text-shadow: 0 2px 12px rgba(0, 0, 0, 0.6);
 }
@@ -235,14 +342,14 @@ html, body {
 }
 
 .lite-hero-overview {
-    margin-top: 10px;
+    margin-top: 8px;
     font-size: 16px;
-    line-height: 24px;
-    max-height: 72px;
+    line-height: 23px;
+    max-height: 46px;
     overflow: hidden;
     display: -webkit-box;
     -webkit-box-orient: vertical;
-    -webkit-line-clamp: 3;
+    -webkit-line-clamp: 2;
     color: #cbd5e1;
 }
 
@@ -325,6 +432,110 @@ html, body {
     transform: translate3d(0, 0, 0);
     -webkit-transition: -webkit-transform 0.18s ease-out;
     transition: transform 0.18s ease-out;
+}
+
+/* 0.4.13 «Продолжить просмотр»: wide cards with the picture, a round play badge, the title, where the viewer
+   stopped and a gold progress bar. Same window and gutters as the poster shelves; the poster shelves themselves
+   are unchanged. A title without any picture shows the bee on the dark tile instead of an empty box. */
+.lite-cw {
+    position: relative;
+    width: 1208px;
+    height: 206px;
+    margin-top: 14px;
+}
+.lite-cw-window {
+    position: relative;
+    width: 1144px;
+    height: 178px;
+    margin-left: 32px;
+    overflow: hidden;
+}
+.lite-cw-track {
+    position: absolute;
+    top: 16px;
+    left: 16px;
+    width: 6000px;
+    height: 150px;
+    white-space: nowrap;
+    -webkit-transform: translate3d(0, 0, 0);
+    transform: translate3d(0, 0, 0);
+    -webkit-transition: -webkit-transform 0.18s ease-out;
+    transition: transform 0.18s ease-out;
+}
+.lite-cw-card {
+    position: relative;
+    display: inline-block;
+    width: 260px;
+    height: 146px;
+    margin-right: 24px;
+    border-radius: 12px;
+    overflow: hidden;
+    background-color: #141b29;
+    background-image: url("mascot.png?v=44");
+    background-repeat: no-repeat;
+    background-position: 196px 12px;
+    background-size: 50px 48px;
+    vertical-align: top;
+    white-space: normal;
+    cursor: pointer;
+}
+.lite-cw-card img { position: absolute; top: 0; left: 0; width: 260px; height: 146px; }
+.lite-cw-shade {
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    width: 260px;
+    height: 96px;
+    background: rgba(0, 0, 0, 0.6);
+    background: -webkit-linear-gradient(bottom, rgba(5, 8, 12, 0.95) 0%, rgba(5, 8, 12, 0) 100%);
+    background: linear-gradient(to top, rgba(5, 8, 12, 0.95) 0%, rgba(5, 8, 12, 0) 100%);
+}
+.lite-cw-play {
+    position: absolute;
+    left: 12px;
+    bottom: 18px;
+    width: 34px;
+    height: 34px;
+    border-radius: 17px;
+    background: rgba(255, 206, 33, 0.92);
+    color: #000000;
+    text-align: center;
+}
+.lite-cw-play svg { display: inline-block; width: 16px; height: 16px; margin-top: 9px; margin-left: 2px; vertical-align: top; fill: #000000; }
+.lite-cw-text { position: absolute; left: 56px; right: 10px; bottom: 14px; }
+.lite-cw-title {
+    height: 22px;
+    font-size: 16px;
+    font-weight: bold;
+    line-height: 22px;
+    color: #ffffff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.lite-cw-sub {
+    height: 18px;
+    font-size: 13px;
+    line-height: 18px;
+    color: #cbd5e1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.lite-cw-bar { position: absolute; left: 0; bottom: 0; width: 260px; height: 5px; background: rgba(255, 255, 255, 0.18); }
+.lite-cw-fill { width: 0; height: 5px; background: #ffce21; }
+.lite-cw-card.is-focused { box-shadow: 0 0 0 3px #ffce21, 0 8px 24px rgba(255, 206, 33, 0.35); }
+.lite-cw-arrow {
+    position: absolute;
+    top: 100px;
+    right: 4px;
+    width: 30px;
+    height: 40px;
+    color: #ffce21;
+    font-size: 40px;
+    font-weight: bold;
+    line-height: 36px;
+    text-align: center;
 }
 
 .lite-card {
@@ -625,7 +836,11 @@ html, body {
     color: #94a3b8;
 }
 
-/* ── Movie details screen ── */
+/* ── Movie details screen (0.4.13, refs/02-ref-details.jpg) ──
+   Screen 1 is exactly one 1280x720 screen: the head (bee + KINOSOTA, Поиск / Кинотека), then one frame with
+   «Назад», the poster in a gold frame on the left, the art on the right and one even control block, and the double
+   chevron at the bottom. Section 2 (description and facts) starts below screen 1 and is reached by the chevron.
+   Fixed px only, no CSS variables, computed lengths, grids or flex gaps (Samsung Orsay WebKit 537 / LG NetCast). */
 .lite-details {
     position: absolute;
     top: 0;
@@ -633,129 +848,184 @@ html, body {
     width: 1280px;
     height: 720px;
     z-index: 100;
-    background: #080b11;
+    background-color: #080b11;
+    background-image: url("bg-soti.jpg?v=44");
+    background-repeat: no-repeat;
+    background-position: 0 0;
     overflow: hidden;
 }
-
+/* the art lives inside the frame, top right (as in the reference), and fades out to the left and down, so the
+   title, the buttons and the pickers always stand on the calm dark frame */
 .lite-details-backdrop {
     position: absolute;
     top: 0;
-    left: 0;
-    width: 1280px;
-    height: 720px;
-    background-color: #080b11;
+    left: 452px;
+    width: 780px;
+    height: 430px;
+    border-top-right-radius: 22px;
+    background-color: transparent;
     background-size: cover;
     background-position: center top;
     background-repeat: no-repeat;
 }
-
 .lite-details-shade {
+    position: absolute;
+    top: 0;
+    left: 452px;
+    width: 780px;
+    height: 430px;
+    border-top-right-radius: 22px;
+    background: rgba(10, 14, 22, 0.66);
+    background: -webkit-linear-gradient(left, #0a0e16 0%, rgba(10, 14, 22, 0.86) 30%, rgba(10, 14, 22, 0.56) 62%, rgba(10, 14, 22, 0.36) 100%);
+    background: linear-gradient(to right, #0a0e16 0%, rgba(10, 14, 22, 0.86) 30%, rgba(10, 14, 22, 0.56) 62%, rgba(10, 14, 22, 0.36) 100%);
+}
+.lite-details-shade:after {
+    content: '';
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    width: 780px;
+    height: 260px;
+    background: -webkit-linear-gradient(top, rgba(10, 14, 22, 0) 0%, #0a0e16 100%);
+    background: linear-gradient(to bottom, rgba(10, 14, 22, 0) 0%, #0a0e16 100%);
+}
+.lite-details-sheet {
     position: absolute;
     top: 0;
     left: 0;
     width: 1280px;
     height: 720px;
-    background: rgba(0, 0, 0, 0.75);
-    background: -webkit-radial-gradient(60% 40%, ellipse farthest-corner, rgba(0, 0, 0, 0.55) 0%, rgba(0, 0, 0, 0.8) 60%, rgba(0, 0, 0, 0.92) 100%);
-    background: radial-gradient(ellipse farthest-corner at 60% 40%, rgba(0, 0, 0, 0.55) 0%, rgba(0, 0, 0, 0.8) 60%, rgba(0, 0, 0, 0.92) 100%);
+    -webkit-transform: translate3d(0, 0, 0);
+    transform: translate3d(0, 0, 0);
+    -webkit-transition: -webkit-transform 0.3s ease-out;
+    transition: transform 0.3s ease-out;
 }
-
-.lite-back {
-    position: absolute;
-    top: 22px;
-    left: 48px;
-    margin: 0;
-    padding: 8px 20px;
-    font-size: 16px;
-    z-index: 3;
-}
-
-.lite-details-sheet {
-    position: absolute;
-    top: 84px;
-    left: 44px;
-    width: 1192px;
-    height: 620px;
-}
-
-.lite-details-poster-col {
+.lite-details-head {
     position: absolute;
     top: 0;
     left: 0;
-    width: 300px;
+    width: 1280px;
+    height: 72px;
 }
-
+.lite-details-brand {
+    position: absolute;
+    top: 13px;
+    left: 40px;
+    height: 46px;
+    line-height: 46px;
+    white-space: nowrap;
+}
+.lite-details-mascot {
+    display: inline-block;
+    width: 46px;
+    height: 45px;
+    margin-right: 10px;
+    vertical-align: middle;
+}
+.lite-details-brand .wordmark { font-size: 24px; }
+.lite-details-tools {
+    position: absolute;
+    top: 14px;
+    right: 40px;
+    height: 44px;
+    line-height: 44px;
+    white-space: nowrap;
+}
+.lite-details-frame {
+    position: absolute;
+    top: 78px;
+    left: 24px;
+    width: 1232px;
+    height: 602px;
+    border-radius: 22px;
+    background: rgba(10, 14, 22, 0.88);
+    box-shadow: 0 0 0 1px rgba(255, 206, 33, 0.30), 0 0 26px rgba(255, 206, 33, 0.10), 0 20px 50px rgba(0, 0, 0, 0.5);
+}
+.lite-back {
+    position: absolute;
+    top: 16px;
+    left: 22px;
+    margin: 0;
+    padding: 7px 18px;
+    font-size: 15px;
+    z-index: 3;
+    background: rgba(255, 255, 255, 0.10);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18);
+}
+.lite-details-poster-col {
+    position: absolute;
+    top: 64px;
+    left: 56px;
+    width: 326px;
+    height: 486px;
+}
 .lite-details-poster-box {
-    width: 300px;
-    height: 450px;
-    border-radius: 16px;
+    width: 320px;
+    height: 480px;
+    border: 3px solid #e3b23c;
+    border-radius: 10px;
     overflow: hidden;
     background: #111827;
-    box-shadow: 0 18px 50px rgba(0, 0, 0, 0.7);
+    box-shadow: 0 0 18px rgba(255, 206, 33, 0.35), 0 18px 50px rgba(0, 0, 0, 0.7);
 }
-
 .lite-details-poster {
     display: block;
-    width: 300px;
-    height: 450px;
+    width: 320px;
+    height: 480px;
 }
-
-.lite-details-ready {
-    margin-top: 14px;
-    font-size: 15px;
-    font-weight: bold;
-    color: #94a3b8;
-}
-
-.lite-details-ready.is-ok { color: #4ade80; }
-
 .lite-details-info {
     position: absolute;
-    top: 0;
-    left: 344px;
-    width: 848px;
+    top: 64px;
+    left: 426px;
+    width: 770px;
 }
-
 .lite-details-kicker {
-    height: 24px;
-    font-size: 18px;
-    line-height: 24px;
+    height: 22px;
+    font-size: 16px;
+    line-height: 22px;
     color: #cbd5e1;
+    white-space: nowrap;
+    overflow: hidden;
 }
-
 .lite-details-title {
     margin-top: 4px;
-    font-size: 48px;
+    font-size: 44px;
     font-weight: 800;
-    line-height: 56px;
-    max-height: 112px;
+    line-height: 50px;
+    max-height: 100px;
     overflow: hidden;
     color: #ffffff;
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.6);
 }
-
 .lite-details-tagline {
-    min-height: 24px;
-    margin-top: 6px;
-    font-size: 21px;
+    margin-top: 4px;
+    max-height: 26px;
+    font-size: 19px;
     font-style: italic;
+    line-height: 26px;
     color: #cbd5e1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
-
+/* one compact meta line (as in the reference): «8.2 [TMDB]  8 сезонов • криминал | драма | детектив» */
 .lite-details-ratingrow {
+    display: inline-block;
     margin-top: 10px;
-    height: 34px;
-    line-height: 34px;
+    height: 36px;
+    line-height: 36px;
+    vertical-align: middle;
+    white-space: nowrap;
 }
-
 .lite-details-rating {
-    font-size: 34px;
+    font-size: 32px;
     font-weight: 800;
     color: #ffce21;
 }
-
 .lite-details-ratingsrc {
     display: inline-block;
     margin-left: 10px;
+    margin-right: 12px;
     padding: 0 8px;
     height: 22px;
     line-height: 22px;
@@ -766,71 +1036,66 @@ html, body {
     font-weight: bold;
     vertical-align: middle;
 }
-
 .lite-details-meta {
-    margin-top: 8px;
-    min-height: 26px;
-    font-size: 20px;
+    display: inline-block;
+    margin-top: 10px;
+    max-width: 620px;
+    height: 36px;
+    overflow: hidden;
+    font-size: 18px;
+    line-height: 36px;
     color: #e2e8f0;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    vertical-align: middle;
 }
-
+.lite-details-kicker, .lite-details-tagline, .lite-details-meta, .lite-details-rating { text-shadow: 0 1px 6px rgba(0, 0, 0, 0.85); }
 .lite-watch-card {
-    margin-top: 18px;
-    padding: 20px 24px 16px 24px;
-    border-radius: 16px;
-    background: rgba(255, 255, 255, 0.07);
+    margin-top: 16px;
+    padding: 0;
+    background: transparent;
 }
-
 .lite-watch-actions {
     min-height: 54px;
-}
-
-.lite-watch-actions .lite-btn {
-    margin-bottom: 8px;
-}
-
-.lite-watch-actions .lite-btn {
-    padding: 11px 26px;
-    font-size: 19px;
-}
-
-.lite-watch-actions .lite-btn-primary {
-    padding: 11px 38px;
-    font-size: 21px;
-}
-
-.lite-watch-actions .lite-btn-icon {
-    padding: 11px 16px;
-}
-
-/* 0.4.1: «В Кинотеку» / «Пересобрать источник»: icon AND a visible text. Three buttons + the HD one stay inside 1208px. */
-.lite-watch-actions .lite-btn-labeled {
-    padding: 11px 20px;
-    font-size: 18px;
-}
-
-.lite-btn-labeled.is-on,
-.lite-btn-icon.is-on {
-    background: rgba(255, 206, 33, 0.28);
-}
-
-.lite-details-selected {
-    margin-top: 12px;
-    min-height: 26px;
-    font-size: 18px;
-    color: #e2e8f0;
-}
-
-.lite-details-selected .is-seeds { color: #4ade80; font-weight: bold; }
-.lite-details-selected .is-warn { color: #fbbf24; }
-
-.lite-pill-row {
-    margin-top: 10px;
-    height: 38px;
-    line-height: 38px;
     white-space: nowrap;
 }
-
+.lite-watch-actions .lite-btn { margin-bottom: 8px; }
+.lite-watch-actions .lite-btn {
+    padding: 12px 20px;
+    font-size: 17px;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.10);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+}
+.lite-watch-actions .lite-btn-primary {
+    padding: 12px 26px;
+    font-size: 19px;
+    background: #ffce21;
+    color: #000000;
+    box-shadow: 0 6px 18px rgba(255, 206, 33, 0.25);
+}
+.lite-watch-actions .lite-btn-icon { padding: 12px 16px; }
+/* 0.4.1: «В Кинотеку» / «Пересобрать источник»: icon AND a visible text; 0.4.13: «Продолжить с 1:24:16»,
+   «В Кинотеку» and «Пересобрать источник» fit one row */
+.lite-watch-actions .lite-btn-labeled { padding: 12px 18px; font-size: 17px; }
+.lite-watch-actions .lite-btn.is-focused { background: #ffce21; color: #000000; box-shadow: 0 0 0 3px #ffce21, 0 8px 24px rgba(255, 206, 33, 0.35); }
+.lite-watch-actions .lite-btn-primary.is-focused { background: #ffffff; color: #000000; }
+.lite-btn-labeled.is-on, .lite-btn-icon.is-on { background: rgba(255, 206, 33, 0.28); }
+.lite-details-selected {
+    margin-top: 6px;
+    min-height: 24px;
+    font-size: 17px;
+    line-height: 24px;
+    color: #e2e8f0;
+}
+.lite-details-selected .is-seeds { color: #4ade80; font-weight: bold; }
+.lite-details-selected .is-warn { color: #fbbf24; }
+.lite-pill-row {
+    margin-top: 8px;
+    height: 40px;
+    line-height: 40px;
+    white-space: nowrap;
+}
 .lite-pill-label {
     display: inline-block;
     width: 96px;
@@ -839,7 +1104,6 @@ html, body {
     letter-spacing: 1px;
     color: #94a3b8;
 }
-
 .lite-pill {
     display: inline-block;
     margin-right: 10px;
@@ -855,69 +1119,76 @@ html, body {
     vertical-align: middle;
     -webkit-transform: translate3d(0, 0, 0);
     transform: translate3d(0, 0, 0);
-    -webkit-transition: -webkit-transform 0.12s ease-out;
-    transition: transform 0.12s ease-out;
 }
-
-.lite-pill.is-active {
-    background: rgba(255, 206, 33, 0.22);
-    color: #ffce21;
-    box-shadow: inset 0 0 0 2px #ffce21;
-}
-
+.lite-pill.is-active { background: rgba(255, 206, 33, 0.22); color: #ffce21; box-shadow: inset 0 0 0 2px #ffce21; }
 .lite-pill.is-disabled { opacity: 0.4; }
-
-.lite-pill.is-focused {
-    background: #ffce21;
-    color: #000000;
+.lite-pill.is-focused { background: #ffce21; color: #000000; }
+/* the double chevron ⌄⌄: OK / click / ↓ from the last control row scrolls to section 2 */
+.lite-details-chevron {
+    position: absolute;
+    top: 554px;
+    left: 594px;
+    width: 44px;
+    height: 44px;
+    border-radius: 22px;
+    color: #ffce21;
+    text-align: center;
+    cursor: pointer;
 }
-
-.lite-details-footer {
-    margin-top: 10px;
+.lite-details-chevron svg { display: inline-block; width: 34px; height: 34px; margin-top: 5px; vertical-align: top; }
+.lite-details-chevron.is-focused { background: #ffce21; color: #000000; }
+/* section 2: one more screen right below screen 1 (DETAILS_MORE_TOP = 720 in tv-lite.js) */
+.lite-details-more {
+    position: absolute;
+    top: 744px;
+    left: 24px;
+    width: 1232px;
+    min-height: 696px;
+    box-sizing: border-box;
+    padding: 36px 56px 44px 56px;
+    border-radius: 22px;
+    background: rgba(9, 13, 20, 0.9);
+    box-shadow: 0 0 0 1px rgba(255, 206, 33, 0.30), 0 0 26px rgba(255, 206, 33, 0.10);
+}
+.lite-details-more-body {
+    padding-left: 18px;
+    border-left: 3px solid rgba(255, 255, 255, 0.10);
+}
+.lite-details-more-body.is-focused {
+    border-left-color: #ffce21;
+    box-shadow: none;
+    -webkit-transform: none;
+    transform: none;
+}
+.lite-details-more-kicker {
+    height: 22px;
     font-size: 14px;
-    color: #94a3b8;
+    font-weight: bold;
+    line-height: 22px;
+    letter-spacing: 2px;
+    color: #ffce21;
+    text-transform: uppercase;
 }
-
-.lite-details-sheet {
-    -webkit-transition: -webkit-transform 0.25s;
-    transition: transform 0.25s;
+.lite-details-more-name {
+    margin-top: 6px;
+    font-size: 34px;
+    font-weight: 800;
+    line-height: 42px;
+    color: #ffffff;
 }
-
-/* 0.4.2: the description sits on a calm plate (plain colours only: Orsay WebKit 537 has no backdrop-filter) */
-.lite-details-overview-card {
-    margin-top: 16px;
-    padding: 14px 18px;
-    background: rgba(8, 12, 20, 0.90);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    border-radius: 14px;
-}
-
 .lite-details-overview {
-    font-size: 18px;
-    line-height: 26px;
-    max-height: 78px;
-    overflow: hidden;
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 3;
-    color: #edf2f7;
+    margin-top: 16px;
+    font-size: 20px;
+    line-height: 31px;
+    color: #e2e8f0;
     white-space: pre-line;
 }
-
-.lite-details-overview.is-expanded {
-    max-height: none;
-    overflow: visible;
-    display: block;
-}
-
-.lite-overview-toggle {
-    margin: 10px 0 0 0;
-}
-
-.lite-overview-toggle .lite-ico-wrap {
-    margin-right: 8px;
-    vertical-align: middle;
-}
+.lite-details-facts { margin-top: 22px; }
+.lite-details-fact { font-size: 18px; line-height: 32px; }
+.lite-details-fact-k { display: inline-block; width: 180px; color: #94a3b8; }
+.lite-details-fact-v { color: #f1f5f9; }
+.lite-details-ready { margin-top: 18px; font-size: 14px; font-weight: bold; color: #94a3b8; }
+.lite-details-ready.is-ok { color: #4ade80; }
 
 /* ── Catalog filters ── */
 .lite-filters {
@@ -1699,8 +1970,13 @@ body.lite-native-plane .lite-video {
 
 /* Preparation progress under the details poster (as on the site's TorrentProgress). */
 .lite-details-prep {
-    margin-top: 12px;
-    width: 300px;
+    position: absolute;
+    left: 3px;
+    top: 410px;
+    width: 292px;
+    padding: 12px 14px;
+    background: rgba(8, 11, 17, 0.9);
+    border-radius: 0 0 8px 8px;
 }
 
 .lite-details-prep-head {

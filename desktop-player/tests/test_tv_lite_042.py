@@ -47,7 +47,7 @@ def _css_block(css, selector):
 
 
 def test_version_is_042():
-    assert __version__ == '0.4.12'
+    assert __version__ == '0.4.13'
 
 
 # ------------------------------------------------------------- 1. audio popup --------------------------------
@@ -124,65 +124,6 @@ def test_async_rerender_keeps_the_logical_focus_and_pointer_cannot_steal_it():
     assert 'pointer.keyAt < 700' in move and 'Math.abs(x - pointer.x) < 4' in move
 
 
-# ------------------------------------------------------------- 4. description --------------------------------
-def test_description_plate_arrow_and_scroll_exist_without_unsafe_css():
-    css = _read('tv-lite.css')
-    html = _read('index.html')
-    plate = _css_block(css, '.lite-details-overview-card')
-    assert 'rgba(8, 12, 20, 0.90)' in plate and 'rgba(255, 255, 255, 0.14)' in plate and 'border-radius: 14px' in plate and 'padding: 14px 18px' in plate
-    text = _css_block(css, '.lite-details-overview')
-    assert '#edf2f7' in text and 'font-size: 18px' in text and 'line-height: 26px' in text and '-webkit-line-clamp: 3' in text
-    assert 'max-height: none' in _css_block(css, '.lite-details-overview.is-expanded')
-    bare = re.sub(r'/\*.*?\*/', '', css, flags=re.S)
-    # 0.4.7 (TZ 057): blur only inside the @supports block of the in-player audio popup (WebKit 537 skips it)
-    assert 'var(' not in bare and 'clamp(' not in bare
-    assert 'backdrop-filter' not in _without_blur_supports(bare)
-    supports = bare[bare.index(BLUR_SUPPORTS):]
-    assert '.lite-track-card' in supports[:400] and 'blur(18px)' in supports[:400]
-    assert 'backdrop-filter' not in _css_block(css, '.lite-track-card') and 'rgba(15, 23, 42, 0.8)' in _css_block(css, '.lite-track-card')
-    assert 'id="lite-act-overview"' in html and 'id="lite-details-overview-card"' in html
-    assert 'id="lite-details-sheet"' in html and '-webkit-transition: -webkit-transform' in css
-    js = _read('tv-lite.js')
-    assert "'chevron-down'" in js and "'chevron-up'" in js
-    card = _js_function(js, 'renderWatchCard')
-    assert "id: 'overview'" in card
-    # the overview row is the LAST row: the order of up / down is the visual order
-    assert card.index('rows.push(lNodes)') < card.index("id: 'overview'")
-
-
-@needs_node
-def test_expanded_description_scrolls_by_steps_to_the_end_and_back(tmp_path):
-    js = _read('tv-lite.js')
-    fns = '\n'.join(_js_function(js, n) for n in ('detailsMaxScroll', 'applyDetailsScroll', 'scrollOverview', 'followDetailsFocus'))
-    consts = 'var DETAILS_VIEW_H = 612; var DETAILS_SCROLL_STEP = 280;'
-    script = tmp_path / 'scroll.js'
-    script.write_text('"use strict";\n' + consts + r'''
-var sheet = { style: {} };
-var info = { offsetHeight: 1200 };
-var card = { offsetTop: 700, offsetHeight: 400 };
-var document = { getElementById: function (id) { return id === 'lite-details-sheet' ? sheet : (id === 'lite-details-info' ? info : null); } };
-function $(id) { return id === 'lite-details-overview-card' ? card : null; }
-var det = { rows: [[{ id: 'back' }], [{ id: 'play' }], [{ id: 'overview' }]], row: 2, col: 0, scrollY: 0, overviewExpanded: true };
-''' + fns + r'''
-var seen = [];
-followDetailsFocus(); seen.push(det.scrollY);
-var guard = 0;
-while (scrollOverview(1) && guard++ < 20) seen.push(det.scrollY);
-var atEnd = det.scrollY; var max = detailsMaxScroll();
-var back = []; guard = 0;
-while (scrollOverview(-1) && guard++ < 20) back.push(det.scrollY);
-det.row = 1; followDetailsFocus();
-console.log(JSON.stringify({ seen: seen, atEnd: atEnd, max: max, back: back, top: det.scrollY, tr: sheet.style.transform }));
-''', encoding='utf-8')
-    out = subprocess.run([NODE, str(script)], capture_output=True, text=True, timeout=30)
-    assert out.returncode == 0, out.stderr
-    import json
-    res = json.loads(out.stdout.strip().splitlines()[-1])
-    assert res['atEnd'] == res['max'] == 588           # the very last line of the text is reachable
-    assert res['seen'][0] > 0 and res['seen'] == sorted(res['seen'])
-    assert res['back'][-1] == 0 and res['top'] == 0 and res['tr'] == 'translate3d(0, 0px, 0)'
-
-
 # ------------------------------------------------------------- review fixes (3 small points) --------------
 @needs_node
 def test_abandon_drops_the_early_discover_phase_too_and_audio_choice_resumes_a_busy_release(tmp_path):
@@ -208,60 +149,118 @@ console.log(JSON.stringify({ a: a, same: same, stillActive: det.prep.active }));
     assert '!p.sourceId' not in _js_function(js, 'abandonForeignPrep')
 
 
-@needs_node
-def test_a_description_taller_than_the_screen_is_read_from_its_first_line(tmp_path):
+# ------------------------------------------------------------- 4. description --------------------------------
+# 0.4.13 (TZ tv-lite redesign §2.3): the 0.4.2 «description plate + arrow» became section 2 of the details card:
+# the double chevron under screen 1 leads to the whole description and the facts; the Orsay-safe CSS rules stay.
+MORE_FNS = ('detailsMaxScroll', 'applyDetailsScroll', 'detailsFocusId', 'scrollOverview', 'followDetailsFocus')
+
+
+def _more_vm(tmp_path, more_h, body, hidden=False):
     js = _read('tv-lite.js')
-    fns = '\n'.join(_js_function(js, n) for n in ('detailsMaxScroll', 'applyDetailsScroll', 'scrollOverview', 'followDetailsFocus'))
-    script = tmp_path / 'tall.js'
-    script.write_text('"use strict";\nvar DETAILS_VIEW_H = 612; var DETAILS_SCROLL_STEP = 280;' + r"""
+    for name, value in (('DETAILS_VIEW_H', 720), ('DETAILS_MORE_TOP', 720), ('DETAILS_SCROLL_STEP', 280)):
+        assert 'var %s = %d;' % (name, value) in js, name
+    fns = '\n'.join(_js_function(js, n) for n in MORE_FNS)
+    script = tmp_path / 'more.js'
+    script.write_text('"use strict";\nvar DETAILS_VIEW_H = 720; var DETAILS_MORE_TOP = 720; var DETAILS_SCROLL_STEP = 280;\n'
+                      + 'var MORE_H = %d; var MORE_CLASS = %s;' % (more_h, json.dumps('lite-details-more is-hidden' if hidden else 'lite-details-more'))
+                      + r'''
 var sheet = { style: {} };
-var info = { offsetHeight: 1500 };
-var card = { offsetTop: 300, offsetHeight: 1100 };   /* the expanded card alone is taller than the 612 px window */
-var document = { getElementById: function (id) { return id === 'lite-details-sheet' ? sheet : (id === 'lite-details-info' ? info : null); } };
-function $(id) { return id === 'lite-details-overview-card' ? card : null; }
-var det = { rows: [[{ id: 'play' }], [{ id: 'overview' }]], row: 1, col: 0, scrollY: 0, overviewExpanded: true };
-""" + fns + r"""
-followDetailsFocus();
-var first = det.scrollY;                       /* card top (300) - 24 margin: the first lines stay visible */
-var steps = [];
-var guard = 0;
-while (scrollOverview(1) && guard++ < 20) steps.push(det.scrollY);
-det.overviewExpanded = false; det.scrollY = 0; card.offsetHeight = 200;   /* a short collapsed card still scrolls just enough */
-followDetailsFocus();
-console.log(JSON.stringify({ first: first, steps: steps, max: detailsMaxScroll(), collapsed: det.scrollY }));
-""", encoding='utf-8')
+var more = { offsetTop: 744, offsetHeight: MORE_H, className: MORE_CLASS };   /* .lite-details-more { top: 744px } */
+var document = { getElementById: function (id) { return id === 'lite-details-sheet' ? sheet : null; } };
+function $(id) { return id === 'lite-details-more' ? more : null; }
+function hasClass(node, c) { return (' ' + node.className + ' ').indexOf(' ' + c + ' ') >= 0; }
+var det = { rows: [[{ id: 'back' }], [{ id: 'play' }], [{ id: 'more' }], [{ id: 'overview' }]], row: 3, col: 0, scrollY: 0 };
+''' + fns + '\n' + body, encoding='utf-8')
     out = subprocess.run([NODE, str(script)], capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
-    import json
-    res = json.loads(out.stdout.strip().splitlines()[-1])
-    assert res['first'] == 276                      # not 1100+300-612+16 = 804: no jump to the bottom
-    assert res['steps'][-1] == res['max'] == 888    # ... and ↓ still pages down to the very end
-    assert res['collapsed'] == 0 or res['collapsed'] <= 276
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def test_description_section_and_scroll_exist_without_unsafe_css():
+    css = _read('tv-lite.css')
+    html = _read('index.html')
+    more = _css_block(css, '.lite-details-more')
+    assert 'top: 744px' in more and 'rgba(9, 13, 20, 0.9)' in more and 'border-radius: 22px' in more
+    text = _css_block(css, '.lite-details-overview')
+    assert 'font-size: 20px' in text and 'line-height: 31px' in text and 'white-space: pre-line' in text
+    assert 'line-clamp' not in text and 'max-height' not in text and 'overflow' not in text  # the whole text, never cut
+    bare = re.sub(r'/\*.*?\*/', '', css, flags=re.S)
+    # 0.4.7 (TZ 057): blur only inside the @supports block of the in-player audio popup (WebKit 537 skips it)
+    assert 'var(' not in bare and 'clamp(' not in bare
+    assert 'backdrop-filter' not in _without_blur_supports(bare)
+    supports = bare[bare.index(BLUR_SUPPORTS):]
+    assert '.lite-track-card' in supports[:400] and 'blur(18px)' in supports[:400]
+    assert 'backdrop-filter' not in _css_block(css, '.lite-track-card') and 'rgba(15, 23, 42, 0.8)' in _css_block(css, '.lite-track-card')
+    assert 'id="lite-act-more"' in html and 'id="lite-details-more"' in html and 'id="lite-details-overview"' in html
+    assert 'id="lite-act-overview"' not in html and 'id="lite-details-overview-card"' not in html
+    assert 'id="lite-details-sheet"' in html and '-webkit-transition: -webkit-transform' in css
+    js = _read('tv-lite.js')
+    assert "'chevron-down'" in js and "'chevron-up'" in js
+    card = _js_function(js, 'renderWatchCard')
+    # the chevron and the description are the LAST rows: the order of up / down is the visual order
+    assert card.index('rows.push(lNodes)') < card.index("id: 'more'") < card.index("id: 'overview'")
 
 
 @needs_node
-@pytest.mark.parametrize('text,overflow,expected', [
-    ('short', 0, False),
-    ('x' * 201, 0, True),
-    ('a\nb\nc\nd\ne', 0, True),        # more than 3 line breaks
-    ('a\nb\nc', 0, False),
-    ('short but wraps', 40, True),         # real overflow: scrollHeight > clientHeight
+def test_description_section_scrolls_by_steps_to_the_end_and_back(tmp_path):
+    res = _more_vm(tmp_path, 1400, r'''
+followDetailsFocus();
+var first = det.scrollY, seen = [first], guard = 0;
+while (guard++ < 20) { var before = det.scrollY; if (!scrollOverview(1) || det.scrollY === before) break; seen.push(det.scrollY); }
+var max = detailsMaxScroll(), back = [];
+guard = 0;
+while (scrollOverview(-1) && guard++ < 20) back.push(det.scrollY);
+var handedOver = det.scrollY;            /* ↑ at the top of section 2 is not used here: closeMoreSection takes it */
+det.row = 1; followDetailsFocus();
+console.log(JSON.stringify({ first: first, seen: seen, max: max, back: back, handedOver: handedOver, top: det.scrollY, tr: sheet.style.transform }));
+''')
+    assert res['first'] == 720                                   # section 2 starts right below screen 1
+    assert res['max'] == 744 + 1400 - 720 == 1424 and res['seen'] == [720, 1000, 1280, 1424]  # the last line is reachable
+    assert res['back'] == [1144, 864, 720] and res['handedOver'] == 720
+    assert res['top'] == 0 and res['tr'] == 'translate3d(0, 0px, 0)'
+
+
+@needs_node
+def test_a_long_description_starts_at_its_first_line_and_a_short_or_empty_one_never_overscrolls(tmp_path):
+    body = r'''
+followDetailsFocus();
+console.log(JSON.stringify({ first: det.scrollY, max: detailsMaxScroll() }));
+'''
+    assert _more_vm(tmp_path, 2600, body) == {'first': 720, 'max': 2624}   # not 2624: no jump to the bottom
+    assert _more_vm(tmp_path, 696, body) == {'first': 720, 'max': 720}     # min-height: exactly one more screen
+    assert _more_vm(tmp_path, 696, body, hidden=True) == {'first': 0, 'max': 0}  # no section 2: screen 1 stays
+
+
+@needs_node
+@pytest.mark.parametrize('text,facts,shown', [
+    ('Короткое описание.', [], 'Короткое описание.'),
+    ('x' * 2000, [], 'x' * 2000),                                   # never cut: section 2 scrolls instead
+    ('a\nb\nc\nd\ne', [['Жанры', 'драма']], 'a\nb\nc\nd\ne'),
+    ('', [['Жанры', 'драма']], 'Описание пока не добавлено.'),
+    ('', [], None),                                                 # nothing to show: no chevron, no section 2
 ])
-def test_description_arrow_for_long_multiline_or_really_overflowing_text(tmp_path, text, overflow, expected):
+def test_section_two_shows_the_whole_description_or_hides_with_its_chevron(tmp_path, text, facts, shown):
     js = _read('tv-lite.js')
-    script = tmp_path / 'arrow.js'
-    script.write_text('"use strict";\nvar OVERVIEW_PREVIEW_CHARS = 200;\nvar TEXT = ' + json.dumps(text) + ';\nvar OVERFLOW = ' + str(overflow) + ';' + r"""
-var body = { scrollHeight: 78 + OVERFLOW, clientHeight: 78 };
-var cardNode = {}; var toggleNode = {};
-function $(id) { return id === 'lite-details-overview-card' ? cardNode : (id === 'lite-act-overview' ? toggleNode : (id === 'lite-details-overview' ? body : { })); }
-function show() {} function hide() {} function addClass() {} function removeClass() {} function setIcon() {} function setText() {}
-var det = { info: { overview: TEXT }, overviewExpanded: false, overviewCanToggle: false };
-""" + _js_function(js, 'renderOverviewCard') + r"""
-var node = renderOverviewCard();
-console.log(JSON.stringify({ can: det.overviewCanToggle, row: node === toggleNode }));
+    script = tmp_path / 'render_more.js'
+    script.write_text('"use strict";\nvar TEXT = ' + json.dumps(text) + ';\nvar FACTS = ' + json.dumps(facts) + ';' + r"""
+var nodes = {};
+function node(id) { return nodes[id] || (nodes[id] = { id: id, text: null, hidden: false, children: [], innerHTML: '', appendChild: function (c) { this.children.push(c); } }); }
+function $(id) { return node(id); }
+function show(n) { n.hidden = false; } function hide(n) { n.hidden = true; }
+function setText(n, t) { n.text = t; }
+function el(tag, cls, text) { return { tag: tag, cls: cls, text: text || '', children: [], appendChild: function (c) { this.children.push(c); } }; }
+function detailsFacts() { return FACTS; }
+var det = { card: { title: 'Декстер' }, info: { overview: TEXT }, moreSig: '' };
+""" + _js_function(js, 'renderMoreSection') + r"""
+var focus = renderMoreSection();
+console.log(JSON.stringify({ focus: focus ? focus.id : null, text: node('lite-details-overview').text, name: node('lite-details-more-name').text,
+  moreHidden: node('lite-details-more').hidden, chevronHidden: node('lite-act-more').hidden, facts: node('lite-details-facts').children.length }));
 """, encoding='utf-8')
     out = subprocess.run([NODE, str(script)], capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
-    import json as _json
-    res = _json.loads(out.stdout.strip().splitlines()[-1])
-    assert res == {'can': expected, 'row': expected}
+    res = json.loads(out.stdout.strip().splitlines()[-1])
+    if shown is None:
+        assert res['focus'] is None and res['moreHidden'] and res['chevronHidden']
+    else:
+        assert res['text'] == shown and res['focus'] == 'lite-details-more-body' and res['name'] == 'Декстер'
+        assert not res['moreHidden'] and not res['chevronHidden'] and res['facts'] == len(facts)
