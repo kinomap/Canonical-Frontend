@@ -2,11 +2,15 @@
 import { computed, onMounted, onBeforeUnmount, nextTick, ref } from 'vue'
 import axios from 'axios'
 import ServiceVersion from './ServiceVersion.vue'
+import IndexerProxyModal from './IndexerProxyModal.vue'
 
 // Last real search through Jackett for one tracker (stored on the backend).
 type Check = { checked_at: string; ok: boolean; result_count: number | null; error_code: string | null; duration_ms?: number | null; source?: string }
 // search_use: whether viewer searches use it now; a failed check leaves it out for up to 24 h.
-type Indexer = { id: string; name: string; type: string; language: string; configured: boolean; has_error: boolean; check?: Check | null; search_use?: 'used' | 'skipped' | null; mirrors?: string[]; site_link_scheme?: 'http' | 'https' | 'other'; https_supported?: boolean; active_job?: { kind: string; step?: string; elapsed_ms?: number | null; own?: boolean; job_id?: string } | null }
+type Indexer = { id: string; name: string; type: string; language: string; configured: boolean; has_error: boolean; check?: Check | null; search_use?: 'used' | 'skipped' | null; mirrors?: string[]; site_link_scheme?: 'http' | 'https' | 'other'; https_supported?: boolean; active_job?: { kind: string; step?: string; elapsed_ms?: number | null; own?: boolean; job_id?: string } | null; proxy?: ProxyBinding }
+// 0.6.8: per-indexer outbound proxy (torrent-egress-proxy); no credentials ever reach the page.
+type ProxyView = { id: string; name: string | null; protocol: string; host: string; port: number; masked: string; has_auth: boolean; status: 'ok' | 'error' | 'unknown'; exit_ip: string | null; country_code: string | null; country_name: string | null; region: string | null; city: string | null; timezone: string | null; flag: string | null; latency_ms: number | null; error_code: string | null; checked_at: string | null; bound_indexers: number }
+type ProxyBinding = { mode: 'direct' } | ({ mode: 'proxy' } & ProxyView)
 type Field = { id: string; label: string; type: string; value: any; options?: Record<string, string>; mirrors?: string[]; secret?: boolean; saved?: boolean }
 type Form = { fields: Field[]; revision: string; unsupported: string[]; warnings?: string[] }
 // Per-row lock: a slow tracker never freezes the others. kind = what holds the row.
@@ -17,6 +21,9 @@ const base = '/api/v1/admin/torrent-search/instances'
 const instances = ref<{ id: string; name: string }[]>([])
 const selected = ref('')
 const indexers = ref<Indexer[]>([])
+const proxyRouting = ref<string | null>(null)
+const proxyTarget = ref<Indexer | null>(null)
+const proxyChecking = ref<Record<string, boolean>>({})
 const query = ref('')
 const filter = ref('configured')
 const page = ref(1)
@@ -300,6 +307,7 @@ async function loadIndexers(runAuto = true, silent = false) {
     if (!alive || token !== generation) return
     // The list is replaced atomically: it never goes through an empty state.
     indexers.value = data.indexers; observed.value = new Date(data.observed_at).toLocaleString()
+    proxyRouting.value = typeof data.proxy_routing === 'string' ? data.proxy_routing : null
     if (!silent) page.value = 1
     syncServerJobs(data.indexers)
     if (runAuto) void autoCheck()
@@ -610,6 +618,25 @@ onBeforeUnmount(() => {
 function setUpdating(service: 'jackett' | 'flaresolverr', value: boolean) { updating.value = { ...updating.value, [service]: value } }
 // After an update of Jackett/FlareSolverr the indexers are read again from the restarted service.
 async function afterUpdate() { if (alive && selected.value) await loadIndexers() }
+// 0.6.8: proxy block of a row (status, exit IP, flag, city), ⇄ re-check and ✏️ modal.
+const proxyOf = (row: Indexer) => row.proxy?.mode === 'proxy' ? row.proxy : null
+function proxyStatus(p: ProxyView) { return p.status === 'ok' ? 'Прокси работает' : p.status === 'error' ? 'Прокси не прошёл проверку' : 'Прокси ещё не проверен' }
+function proxyPlace(p: ProxyView) { return p.city || p.country_name || p.country_code || '' }
+async function recheckProxy(row: Indexer) {
+  const p = proxyOf(row)
+  if (!p || proxyChecking.value[p.id]) return
+  proxyChecking.value = { ...proxyChecking.value, [p.id]: true }
+  try {
+    const { data } = await axios.post(`/api/v1/admin/torrent-search/proxies/${encodeURIComponent(p.id)}/check`, {}, { ...authShort(), timeout: 30000 })
+    if (data?.proxy?.id === p.id) for (const item of indexers.value) if (proxyOf(item)?.id === p.id) item.proxy = { mode: 'proxy', ...data.proxy }
+  } catch (e) { error.value = failure(e); noteRow.value = row.id }
+  finally { const next = { ...proxyChecking.value }; delete next[p.id]; proxyChecking.value = next }
+}
+function proxySaved(binding: ProxyBinding) {
+  const target = proxyTarget.value
+  if (target) { const item = indexers.value.find(x => x.id === target.id); if (item) item.proxy = binding }
+  void loadIndexers(false, true)
+}
 defineExpose({ reloadInstances })
 </script>
 
@@ -638,6 +665,18 @@ defineExpose({ reloadInstances })
         <li v-for="row in visible" :key="row.id">
           <div class="jackett-row-main">
             <div class="jackett-name"><strong>{{ row.name }}</strong><span>{{ row.type }} · {{ row.language }} · <span :class="['jackett-status', statusKind(row)]">{{ status(row) }}</span></span></div>
+            <div class="jackett-proxy" :class="proxyOf(row)?.status || 'direct'" role="group" :aria-label="`Прокси ${row.name}`">
+              <span class="jackett-proxy-label">Proxy</span>
+              <template v-if="proxyOf(row)">
+                <span :class="['jackett-proxy-dot', proxyOf(row)!.status]" :title="proxyStatus(proxyOf(row)!)"></span>
+                <span class="jackett-proxy-flag" :title="proxyOf(row)!.country_name || ''">{{ proxyOf(row)!.flag || '🌐' }}</span>
+                <span class="jackett-proxy-ip">{{ proxyOf(row)!.exit_ip || proxyOf(row)!.host }}</span>
+                <span v-if="proxyPlace(proxyOf(row)!)" class="jackett-proxy-city">{{ proxyPlace(proxyOf(row)!) }}</span>
+                <button type="button" class="jackett-icon" :disabled="!!proxyChecking[proxyOf(row)!.id]" title="Перепроверить прокси" aria-label="Перепроверить прокси" @click="recheckProxy(row)">{{ proxyChecking[proxyOf(row)!.id] ? '…' : '⇄' }}</button>
+              </template>
+              <span v-else class="jackett-proxy-direct">DIRECT · без прокси</span>
+              <button type="button" class="jackett-icon" title="Настроить прокси" aria-label="Настроить прокси" @click="proxyTarget = row">✏️</button>
+            </div>
             <div class="jackett-actions">
               <button type="button" :disabled="busy || serviceBusy || !!busyRows[row.id]" @click="open(row)">{{ activeJob?.indexerId === row.id ? (activeJob.kind === 'config' ? `Открытие… ${activeJob.elapsedSec} с` : `Сохранение… ${activeJob.elapsedSec} с`) : (row.configured ? 'Настроить' : 'Подключить') }}</button>
               <button v-if="row.configured" type="button" :disabled="serviceBusy || !!checking[row.id] || holdsWrite(row)" @click="check(row, 'manual')">{{ checking[row.id] ? 'Проверка…' : 'Проверить' }}</button>
@@ -691,12 +730,19 @@ defineExpose({ reloadInstances })
         </li>
       </ul>
       <p v-if="!busy && !visible.length">{{ filter === 'configured' && !connected ? 'Подключённых трекеров пока нет. Выберите «Все доступные», чтобы добавить индексатор.' : 'Индексаторы не найдены.' }}</p>
+      <IndexerProxyModal v-if="proxyTarget" :instance="selected" :indexer="proxyTarget" :routing="proxyRouting" @close="proxyTarget = null" @saved="proxySaved" />
       <nav v-if="pages > 1" class="jackett-actions" aria-label="Страницы индексаторов"><button :disabled="busy || page <= 1" @click="setPage(page - 1)">Назад</button><span>{{ Math.min(page, pages) }} / {{ pages }}</span><button :disabled="busy || page >= pages" @click="setPage(page + 1)">Далее</button></nav>
     </template>
   </section>
 </template>
 
 <style scoped>
+.jackett-proxy{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:4px 10px;border:1px solid var(--ui-border,#39404b);border-radius:999px;font-size:13px;background:rgba(255,255,255,.03);min-width:0}
+.jackett-proxy-label{font-weight:700;letter-spacing:.04em;color:var(--ui-text-muted,#b9c1cf);text-transform:uppercase;font-size:11px}
+.jackett-proxy-dot{width:9px;height:9px;border-radius:50%;background:#7f8794;flex:0 0 9px}.jackett-proxy-dot.ok{background:#2ecc71;box-shadow:0 0 6px #2ecc71}.jackett-proxy-dot.error{background:#e74c3c}
+.jackett-proxy-flag{font-size:17px;line-height:1}.jackett-proxy-ip{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}.jackett-proxy-city,.jackett-proxy-direct{color:var(--ui-text-muted,#b9c1cf)}
+.jackett-proxy.error{border-color:#c2474f}.jackett-proxy.ok{border-color:rgba(46,204,113,.55)}
+.jackett-icon{border:1px solid var(--ui-border,#39404b);border-radius:8px;background:transparent;color:inherit;min-width:34px;padding:2px 8px;cursor:pointer;line-height:1.6}.jackett-icon:disabled{opacity:.5;cursor:not-allowed}
 .jackett-status.ok{color:#7ee2a8}.jackett-hint{font-size:13px;color:var(--ui-text-muted,#b9c1cf)}.jackett-wait,.jackett-inline-wait{color:#8fc3ff;border-left:3px solid #8fc3ff;padding:8px 12px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;background:rgba(143,195,255,.06);border-radius:0 8px 8px 0}.jackett-status.bad{color:#ff9b9b}.jackett-check-all{margin-left:12px}
 .jackett-panel{margin:0 0 24px;padding:24px;border:1px solid var(--ui-border,#39404b);border-radius:12px;background:var(--ui-surface,#171d27);color:var(--ui-text,#f5f6f8);font-size:16px;line-height:1.5;min-width:0}.jackett-panel *{box-sizing:border-box}.jackett-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}.jackett-heading h2{margin:0;font-size:20px}.jackett-heading h3{margin:0;font-size:18px}.jackett-panel p{margin:8px 0 16px;color:var(--ui-text-muted,#b9c1cf)}.jackett-panel button,.jackett-panel input:not([type=checkbox]),.jackett-panel select{font:inherit;border:1px solid var(--ui-border,#4e5869);border-radius:8px;background:var(--ui-surface,#171d27);color:var(--ui-text,#f5f6f8);min-height:44px;padding:8px 12px;max-width:100%}.jackett-panel button{cursor:pointer;white-space:normal}.jackett-panel button:disabled{opacity:.55;cursor:wait}.jackett-panel :focus-visible{outline:2px solid #f6cf4b;outline-offset:3px}.jackett-panel input[type=checkbox]{width:20px;height:20px;accent-color:#f6cf4b}.jackett-toolbar{display:flex;flex-wrap:wrap;gap:16px;margin:20px 0 8px}.jackett-toolbar label{display:grid;gap:8px;flex:1;min-width:180px}.jackett-meta{font-size:14px}.jackett-list{list-style:none;margin:16px 0;padding:0}.jackett-list li{display:flex;flex-direction:column;gap:12px;padding:16px 0;border-bottom:1px solid var(--ui-border,#39404b)}.jackett-row-main{display:flex;align-items:center;justify-content:space-between;gap:16px;width:100%}.jackett-name{min-width:0;overflow-wrap:anywhere}.jackett-name span{display:block;font-size:14px;color:var(--ui-text-muted,#b9c1cf)}.jackett-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.jackett-panel .danger{color:#ffaaa5}.jackett-panel .jackett-error{color:#ffb6af;border-left:3px solid #ff8a80;padding-left:12px}.jackett-panel .jackett-notice{color:#a8e8bc;border-left:3px solid #71ce90;padding-left:12px}.jackett-reload{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-left:3px solid #f6cf4b;background:rgba(246,207,75,.08);border-radius:0 8px 8px 0}.jackett-panel .jackett-warning{color:#ffe08a;padding:10px 12px;border-left:3px solid #f6cf4b;border-radius:0 8px 8px 0;background:rgba(246,207,75,.1)}.jackett-cancel{min-height:36px;padding:6px 12px;font-size:14px}.jackett-form,.jackett-confirm{margin-top:8px;padding-top:16px;border-top:1px dashed var(--ui-border,#39404b)}.jackett-form fieldset{border:0;padding:0;margin:16px 0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.jackett-field{min-width:0;display:flex;flex-direction:column;gap:8px}.jackett-field>label{overflow-wrap:anywhere}.jackett-captcha{max-width:100%;height:auto;align-self:flex-start;background:#fff;border-radius:6px;padding:4px}.jackett-clear{display:flex;align-items:center;gap:8px;font-size:14px;min-height:44px}.jackett-panel .primary{background:#f6cf4b;border-color:#f6cf4b;color:#171717}.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}.jackett-info{grid-column:1/-1;min-width:0;padding:10px 12px;border-left:3px solid #8fc3ff;border-radius:0 8px 8px 0;background:rgba(143,195,255,.08);overflow-wrap:anywhere}.jackett-info strong{display:block;font-size:14px}.jackett-panel .jackett-info p{margin:4px 0 0;white-space:pre-line;font-size:14px}.jackett-panel .jackett-cookie{color:var(--ui-text,#f5f6f8);padding:10px 12px;border-left:3px solid #f6cf4b;border-radius:0 8px 8px 0;background:rgba(246,207,75,.08)}@media(max-width:640px){.jackett-panel{padding:16px}.jackett-heading{flex-wrap:wrap}.jackett-row-main{align-items:flex-start;flex-direction:column}.jackett-form fieldset{grid-template-columns:1fr}.jackett-toolbar label{min-width:100%;width:100%}.jackett-actions{width:100%}.jackett-actions button{flex:1}.jackett-form .primary{width:100%}}
 </style>
