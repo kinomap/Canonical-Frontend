@@ -32,8 +32,8 @@ html, body {
     height: 720px;
     z-index: 10;
     background-color: #080b11;
-    background-image: -webkit-linear-gradient(top, rgba(8, 11, 17, 0.96) 0%, rgba(8, 11, 17, 0.9) 62%, rgba(8, 11, 17, 0.55) 100%), url("bg-soti.jpg?v=44");
-    background-image: linear-gradient(to bottom, rgba(8, 11, 17, 0.96) 0%, rgba(8, 11, 17, 0.9) 62%, rgba(8, 11, 17, 0.55) 100%), url("bg-soti.jpg?v=44");
+    background-image: -webkit-linear-gradient(top, rgba(8, 11, 17, 0.96) 0%, rgba(8, 11, 17, 0.9) 62%, rgba(8, 11, 17, 0.55) 100%), url("bg-soti.jpg?v=45");
+    background-image: linear-gradient(to bottom, rgba(8, 11, 17, 0.96) 0%, rgba(8, 11, 17, 0.9) 62%, rgba(8, 11, 17, 0.55) 100%), url("bg-soti.jpg?v=45");
     background-repeat: no-repeat;
     background-position: 0 0, 0 0;
     border-right: 1px solid rgba(255, 206, 33, 0.28);
@@ -217,8 +217,8 @@ html, body {
     box-sizing: border-box;
     z-index: 5;
     background-color: #080b11;
-    background-image: -webkit-linear-gradient(left, rgba(8, 11, 17, 0.97) 0%, rgba(8, 11, 17, 0.9) 55%, rgba(8, 11, 17, 0.7) 100%), url("bg-soti.jpg?v=44");
-    background-image: linear-gradient(to right, rgba(8, 11, 17, 0.97) 0%, rgba(8, 11, 17, 0.9) 55%, rgba(8, 11, 17, 0.7) 100%), url("bg-soti.jpg?v=44");
+    background-image: -webkit-linear-gradient(left, rgba(8, 11, 17, 0.97) 0%, rgba(8, 11, 17, 0.9) 55%, rgba(8, 11, 17, 0.7) 100%), url("bg-soti.jpg?v=45");
+    background-image: linear-gradient(to right, rgba(8, 11, 17, 0.97) 0%, rgba(8, 11, 17, 0.9) 55%, rgba(8, 11, 17, 0.7) 100%), url("bg-soti.jpg?v=45");
     background-repeat: no-repeat;
     background-position: 0 0, 0 0;
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
@@ -471,7 +471,7 @@ html, body {
     border-radius: 12px;
     overflow: hidden;
     background-color: #141b29;
-    background-image: url("mascot.png?v=44");
+    background-image: url("mascot.png?v=45");
     background-repeat: no-repeat;
     background-position: 196px 12px;
     background-size: 50px 48px;
@@ -671,29 +671,104 @@ html, body {
     padding: 0 48px;
 }
 
-#lite-search-results .lite-card {
-    margin-bottom: 22px;
+/* 0.4.14: the 52px gap between rows holds the compact «more» plate under the first row
+   (top 288px = 282px card + 6px); 36 + 282 + 52 + 282 = 652px: two full rows fit the 660px */
+#lite-search-results {
+    position: relative;
 }
 
-#lite-search-results .lite-card:nth-child(6n) {
+#lite-search-results .lite-card {
+    margin-bottom: 52px;
+}
+
+#lite-search-results .lite-card.is-row-end {
     margin-right: 0;
 }
 
+/* header of the results: «Результаты поиска: «<запрос>»» left, «Найдено: N» right */
+.lite-search-head {
+    position: relative;
+    height: 30px;
+    line-height: 30px;
+    margin: 0 48px 6px 48px;
+    white-space: nowrap;
+    overflow: hidden;
+}
+
+.lite-search-head-title { font-size: 20px; font-weight: bold; color: #ffffff; }
+.lite-search-head-query { color: #ffce21; }
+.lite-search-head-count { position: absolute; top: 0; right: 0; font-size: 18px; color: #9ca3af; }
+
+.lite-search-more {
+    position: absolute;
+    top: 288px;
+    left: 434px;
+    width: 340px;
+    height: 32px;
+    line-height: 30px;
+    border: 1px solid rgba(96, 165, 250, 0.45);
+    border-radius: 16px;
+    background: #0d1b2d;
+    color: #dbe4f0;
+    font-size: 16px;
+    text-align: center;
+    white-space: nowrap;
+}
+
+.lite-search-more .lite-ico { vertical-align: middle; position: relative; top: -1px; margin-right: 8px; color: #ffce21; }
+
 /* ── Search Bar & Keyboard ── */
 .lite-search-bar {
-    margin: 14px 48px;
-    padding: 12px 20px;
+    position: relative;
+    height: 44px;
+    line-height: 44px;
+    margin: 8px 48px 10px 48px;
+    padding: 0 56px 0 20px;
     background: #0d1b2d;
-    border: 2px solid rgba(255, 255, 255, 0.14);
-    border-radius: 8px;
+    border: 2px solid rgba(255, 206, 33, 0.85);
+    border-radius: 24px;
+    box-shadow: 0 0 14px rgba(255, 206, 33, 0.25);
     font-size: 20px;
     color: #e2e8f0;
+    white-space: nowrap;
+    overflow: hidden;
 }
+
+/* a gold caret after the typed text, a clear cross at the right end while something is typed */
+.lite-search-caret {
+    display: inline-block;
+    width: 2px;
+    height: 24px;
+    margin-left: 2px;
+    vertical-align: middle;
+    position: relative;
+    top: -2px;
+    background: #ffce21;
+}
+
+.lite-search-placeholder { margin-left: 8px; font-weight: normal; color: #6b7a90; }
+
+.lite-search-clear {
+    position: absolute;
+    top: 8px;
+    right: 12px;
+    width: 28px;
+    height: 28px;
+    line-height: 28px;
+    border-radius: 14px;
+    background: rgba(255, 255, 255, 0.16);
+    color: #e2e8f0;
+    text-align: center;
+}
+
+.lite-search-clear .lite-ico { vertical-align: middle; position: relative; top: -2px; }
 
 .lite-search-icon {
     margin-right: 12px;
     display: inline-block;
     vertical-align: middle;
+    position: relative;
+    top: -3px;
 }
 
 /* 0.4.1: vector icons and flags (no emoji: Samsung fonts draw them as empty boxes). Fixed px only (WebKit 537). */
@@ -749,21 +824,25 @@ html, body {
     font-weight: bold;
 }
 
+/* 0.4.14: a wide keyboard centred in the 1112px work width: 11 x (70 + 8) = 858px,
+   digits 10 x (78 + 8) = 860px, service row 104 + 72 + 150 + 250 + 90 + 154 + 6 x 8 = 868px (+ 1px borders) */
 .lite-keyboard {
-    margin: 0 48px 16px 48px;
+    margin: 0 48px 10px 48px;
+    text-align: center;
 }
 
 .lite-kb-row {
-    margin-bottom: 8px;
+    height: 38px;
+    margin-bottom: 6px;
     white-space: nowrap;
 }
 
 .lite-kb-key {
     display: inline-block;
-    width: 44px;
-    height: 42px;
-    line-height: 42px;
-    margin-right: 6px;
+    width: 70px;
+    height: 36px;
+    line-height: 36px;
+    margin: 0 4px;
     text-align: center;
     background: #111e30;
     border: 1px solid rgba(255, 255, 255, 0.14);
@@ -776,9 +855,18 @@ html, body {
     transform: translate3d(0, 0, 0);
 }
 
-.lite-kb-key.is-wide {
-    width: 96px;
-}
+.lite-kb-key.is-digit { width: 78px; }
+.lite-kb-key.is-lang { width: 104px; }
+.lite-kb-key.is-lang-en { width: 72px; }
+.lite-kb-key.is-clear { width: 150px; }
+.lite-kb-key.is-space { width: 250px; }
+.lite-kb-key.is-bksp { width: 90px; }
+/* «Найти» rests in a deeper gold, so the focused state (white face, gold ring, larger) reads at a glance */
+.lite-kb-key.is-find { width: 154px; background: #c8961a; border-color: #e0ad2a; color: #0b0f17; }
+.lite-kb-key.is-active { border-color: #60a5fa; color: #93c5fd; box-shadow: inset 0 0 0 1px #60a5fa; }
+.lite-kb-key .lite-ico { vertical-align: middle; position: relative; top: -2px; }
+.lite-kb-label { margin-left: 8px; font-size: 16px; }
+.lite-kb-label.is-bare { margin-left: 0; }
 
 .lite-kb-key.is-focused {
     background: #ffce21;
@@ -787,6 +875,15 @@ html, body {
     -webkit-transform: scale(1.04);
     transform: scale(1.04);
     box-shadow: 0 0 16px rgba(255, 206, 33, 0.7);
+}
+
+.lite-kb-key.is-find.is-focused {
+    background: #ffffff;
+    border-color: #ffffff;
+    color: #080b11;
+    -webkit-transform: scale(1.08);
+    transform: scale(1.08);
+    box-shadow: 0 0 0 3px #ffce21, 0 0 24px rgba(255, 206, 33, 0.95);
 }
 
 /* ── Genres Grid ── */
@@ -849,7 +946,7 @@ html, body {
     height: 720px;
     z-index: 100;
     background-color: #080b11;
-    background-image: url("bg-soti.jpg?v=44");
+    background-image: url("bg-soti.jpg?v=45");
     background-repeat: no-repeat;
     background-position: 0 0;
     overflow: hidden;
@@ -1931,11 +2028,12 @@ body.lite-native-plane .lite-video {
 .lite-card-flag.is-on svg { fill: #ffce21; stroke: #ffce21; }
 .lite-card.is-focused .lite-card-flag { box-shadow: 0 0 0 2px rgba(255, 206, 33, 0.55); }
 
-/* Quick categories under the hero (like the site's QuickCategories). */
+/* Quick categories under the hero. 0.4.14: ten equal tiles with SVG icons,
+   10 x 104 + 9 x 8 = 1112px from x 48 to x 1160, flush with the hero and the shelves. */
 .lite-quick {
     position: relative;
     width: 1144px;
-    height: 76px;
+    height: 104px;
     margin: 4px 0 0 32px;
     padding: 10px 0 0 16px;
     box-sizing: border-box;
@@ -1943,7 +2041,38 @@ body.lite-native-plane .lite-video {
     overflow: hidden;
 }
 
-.lite-quick .lite-pill { margin-right: 12px; }
+.lite-quick-tile {
+    display: inline-block;
+    vertical-align: top;
+    width: 104px;
+    height: 88px;
+    margin-right: 8px;
+    border-radius: 14px;
+    background: #0f1c33;
+    box-shadow: inset 0 0 0 1px rgba(96, 165, 250, 0.38);
+    color: #dbe4f0;
+    text-align: center;
+    cursor: pointer;
+}
+
+.lite-quick-tile.is-last { margin-right: 0; }
+.lite-quick-tile .lite-ico { display: block; margin: 14px auto 8px auto; color: #e2e8f0; }
+.lite-quick-label {
+    display: block;
+    height: 22px;
+    line-height: 22px;
+    padding: 0 4px;
+    font-size: 15px;
+    font-weight: bold;
+    white-space: nowrap;
+    overflow: hidden;
+}
+.lite-quick-tile.is-focused {
+    background: #3b2e07;
+    color: #ffffff;
+    box-shadow: inset 0 0 0 2px #ffce21, 0 0 16px rgba(255, 206, 33, 0.45);
+}
+.lite-quick-tile.is-focused .lite-ico { color: #ffce21; }
 
 /* Кинотека: kind + sort pills reuse .lite-filter-line; counters inside the pills. */
 .lite-pill-count {
@@ -2077,29 +2206,46 @@ body.lite-native-plane .lite-video {
 }
 
 .lite-audio-list {
+    position: relative;
     margin-top: 18px;
     max-height: 340px;
     overflow: hidden;
 }
 
+/* 0.4.14: two-line items, nothing floats over the title */
 .lite-audio-item {
-    height: 48px;
-    line-height: 48px;
+    height: 44px;
     margin-bottom: 8px;
-    padding: 0 18px;
+    padding: 8px 18px;
     border-radius: 12px;
     background: rgba(255, 255, 255, 0.07);
     color: #e2e8f0;
-    font-size: 18px;
-    font-weight: bold;
-    white-space: nowrap;
     overflow: hidden;
     cursor: pointer;
 }
 
 .lite-audio-item.is-active { color: #ffce21; box-shadow: inset 0 0 0 2px #ffce21; }
 .lite-audio-item.is-focused { background: #ffce21; color: #000000; }
-.lite-audio-item .lite-audio-meta { float: right; font-size: 14px; font-weight: normal; opacity: 0.8; }
+.lite-audio-item .lite-audio-name {
+    height: 24px;
+    line-height: 24px;
+    font-size: 18px;
+    font-weight: bold;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.lite-audio-item .lite-audio-name .lite-ico { margin-right: 8px; vertical-align: -3px; }
+.lite-audio-item .lite-audio-meta {
+    height: 20px;
+    line-height: 20px;
+    font-size: 14px;
+    font-weight: normal;
+    opacity: 0.8;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
 
 .lite-audio-hint {
     margin-top: 12px;

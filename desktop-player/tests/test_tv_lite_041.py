@@ -371,6 +371,8 @@ var state = { searchQuery: '', searchCards: [], searchNodes: [], resIndex: 0 };
 var nodes = {};
 function $(id) { return nodes[id] || (nodes[id] = { id: id, text: '', children: [], innerHTML: '', appendChild: function (c) { this.children.push(c); } }); }
 function setText(n, t) { n.text = t; }
+function addClass(n, c) { n.cls = ((n.cls || '') + ' ' + c).replace(/^ +/, ''); }
+function removeClass(n, c) { n.cls = (' ' + (n.cls || '') + ' ').replace(' ' + c + ' ', ' ').replace(/^ +| +$/g, ''); }
 function clip(t) { return t; }
 function el(tag, cls, text) { return { tag: tag, cls: cls, text: text || '', children: [], appendChild: function (c) { this.children.push(c); } }; }
 function mapList(list, mapper) { var out = []; for (var i = 0; i < list.length; i++) out.push(mapper(list[i])); return out; }
@@ -390,7 +392,7 @@ var api = {
 };
 var sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
 '''
-SEARCH_FUNCS = ['interleaveLists', 'searchTorrents', 'performSearch']
+SEARCH_FUNCS = ['interleaveLists', 'searchTorrents', 'renderSearchHead', 'performSearch']
 
 
 @needs_node
@@ -469,7 +471,7 @@ def test_shelf_window_holds_exactly_six_whole_posters_on_the_48px_gutter():
     assert 'row.col - (visible - 1)' in js and '-start * (row.step || CARD_STEP)' in js
     assert js.count('visible: ') == 1 and 'visible: CONTINUE_VISIBLE, step: CONTINUE_STEP' in js
     assert 'var SHELF_ROW_H = 348;' in js and _px(_rule(css, '.lite-shelf'), 'height') + 14 == 348
-    assert 'var QUICK_ROW_H = 80;' in js
+    assert 'var QUICK_ROW_H = 108;' in js
 
 
 def test_chip_row_starts_on_the_same_48px_line_and_has_glow_room():
@@ -477,7 +479,7 @@ def test_chip_row_starts_on_the_same_48px_line_and_has_glow_room():
     quick = _rule(css, '.lite-quick')
     assert _px(quick, 'margin') == 4 or 'margin: 4px 0 0 32px' in quick
     assert 'padding: 10px 0 0 16px' in quick and 'width: 1144px' in quick and 'box-sizing: border-box' in quick
-    assert 32 + 16 == 48 and _px(quick, 'height') == 76
+    assert 32 + 16 == 48 and _px(quick, 'height') == 104
 
 
 def test_grids_have_six_columns_with_no_right_margin_on_the_last_poster():
@@ -487,7 +489,7 @@ def test_grids_have_six_columns_with_no_right_margin_on_the_last_poster():
     item = _rule(css, '.lite-grid-cards .lite-card')
     assert _px(item, 'margin-right') == 22
     assert 'margin-right: 0' in _rule(css, '.lite-grid-cards .lite-card:nth-child(6n)')
-    assert 'margin-right: 0' in _rule(css, '#lite-search-results .lite-card:nth-child(6n)')
+    assert 'margin-right: 0' in _rule(css, '#lite-search-results .lite-card.is-row-end')
     # 6 * 167 + 5 * 22 = 1112 = the inner width of the container: the 6th poster does not wrap
     assert 6 * 167 + 5 * 22 == 1208 - 96
     genres = _rule(css, '.lite-genre-tile')

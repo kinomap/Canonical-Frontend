@@ -902,10 +902,20 @@
         return out;
     }
 
+    /* 0.4.14: the Orsay / NetCast fonts have no glyphs for emoji, pictographs, arrows and
+       many symbol blocks, so they render as empty squares. Displayed titles drop them. */
+    var TV_TITLE_STRIP = /[\uD800-\uDFFF\u2190-\u21FF\u2300-\u23FF\u2460-\u27BF\u2900-\u297F\u2B00-\u2BFF\u3030\u303D\u3297\u3299\uFE00-\uFE0F\u200D\u20E3]/g;
+    function cleanTvTitle(value) {
+        return String(value == null ? '' : value)
+            .replace(TV_TITLE_STRIP, '')
+            .replace(/\s{2,}/g, ' ')
+            .replace(/^[\s\-\u2013\u2014:|]+|[\s\-\u2013\u2014:|]+$/g, '');
+    }
+
     function movieCard(movie) {
         return {
             key: 'movie-' + movie.id,
-            title: movie.title || '',
+            title: cleanTvTitle(movie.title),
             year: movie.year || null,
             rating: ratingOf(movie.rating),
             quality: movie.quality || '1080p',
@@ -920,15 +930,18 @@
     }
 
     function seriesCard(series) {
+        /* 0.4.14: /series lists send poster_url, /search sends poster: series cards in the
+           search results lost their posters; take whichever field the answer has */
+        var art = series.poster_url || series.poster || '';
         return {
             key: 'series-' + series.id,
-            title: series.title || '',
+            title: cleanTvTitle(series.title),
             year: series.year || null,
             rating: ratingOf(series.rating),
             quality: 'FHD',
             lang: 'RU',
-            poster: tmdbSize(series.poster_url, 'w185'),
-            posterHd: tmdbSize(series.poster_url, 'w500'),
+            poster: tmdbSize(art, 'w185'),
+            posterHd: tmdbSize(art, 'w500'),
             overview: series.overview || '',
             tmdbId: series.tmdb_id || null,
             lib: catalogRefOf('series', series.id),
@@ -939,7 +952,7 @@
     function torrentCard(item) {
         return {
             key: 'torrent-' + item.kind + '-' + item.tmdb_id,
-            title: item.title || '',
+            title: cleanTvTitle(item.title),
             year: item.year || null,
             rating: ratingOf(item.rating),
             quality: '4K',
@@ -1005,7 +1018,27 @@
         bookmark: '<path d="M6 3h12v18l-6-4.5L6 21z"/>',
         'chevron-down': '<path class="lite-ico-line" d="M5 9l7 7 7-7"/>',
         'chevron-up': '<path class="lite-ico-line" d="M5 15l7-7 7 7"/>',
-        refresh: '<path class="lite-ico-line" d="M20 6v5h-5M4 18v-5h5M19 11a7 7 0 0 0-12-3.5L4 11M5 13a7 7 0 0 0 12 3.5L20 13"/>'
+        refresh: '<path class="lite-ico-line" d="M20 6v5h-5M4 18v-5h5M19 11a7 7 0 0 0-12-3.5L4 11M5 13a7 7 0 0 0 12 3.5L20 13"/>',
+        /* 0.4.14: keys of the search keyboard, the audio check and the home quick tiles */
+        check: '<path class="lite-ico-line" d="M5 12.5l4.5 4.5L19 7.5"/>',
+        backspace: '<path class="lite-ico-line" d="M9 6h11v12H9l-6-6zM12 9.5l5 5M17 9.5l-5 5"/>',
+        space: '<path class="lite-ico-line" d="M4 10v4h16v-4"/>',
+        search: '<path class="lite-ico-line" d="M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM15.5 15.5L20 20"/>',
+        globe: '<path class="lite-ico-line" d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>',
+        trash: '<path class="lite-ico-line" d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/>',
+        close: '<path class="lite-ico-line" d="M7 7l10 10M17 7L7 17"/>',
+        'q-new': '<path d="M12 3l2.6 5.8 6.4.6-4.8 4.3 1.4 6.3L12 16.8 6.4 20l1.4-6.3L3 9.4l6.4-.6z"/>',
+        'q-popular': '<path d="M12 2c.6 3.6 4.6 6 5.9 9.8C19.3 16 16.7 21 12 21s-7.3-3.8-6.1-8c.6-2.1 2-3.4 2.7-5.2.7 1.7 1.5 2.7 2.5 3.2C11.3 8.4 10.6 5 12 2z"/>',
+        'q-film': '<path class="lite-ico-line" d="M4 5h16v14H4zM8 5v14M16 5v14M4 9h4M4 15h4M16 9h4M16 15h4"/>',
+        'q-tv': '<path class="lite-ico-line" d="M3 7h18v11H3zM8 3l4 4 4-4M9 21h6"/>',
+        'q-action': '<path d="M12 1.5l2.1 6.2 5.6-3.4-2.6 6 5.4 1.7-5.4 1.7 2.6 6-5.6-3.4L12 22.5l-2.1-6.2-5.6 3.4 2.6-6L1.5 12l5.4-1.7-2.6-6 5.6 3.4z"/>',
+        'q-comedy': '<path fill-rule="evenodd" d="M2 3h11v6.5a5.5 5.5 0 0 1-11 0zM4.5 6.4h2.2v1.4H4.5zM8.3 6.4h2.2v1.4H8.3zM4.6 10.4c1 1.7 4.8 1.7 5.8 0z"/>'
+            + '<path class="lite-ico-line" d="M14.5 9H21v6a4.5 4.5 0 0 1-8.4 2.3M15.6 12.3h1.6M18.4 12.3h1.6M15.6 17c.9-.9 2.5-.9 3.4 0"/>',
+        'q-scifi': '<path fill-rule="evenodd" d="M12 2c3.2 2.4 4.5 6 4.5 10v4h-9v-4C7.5 8 8.8 4.4 12 2zM12 7.2a1.9 1.9 0 1 0 0 3.8 1.9 1.9 0 0 0 0-3.8z"/>'
+            + '<path d="M7.5 12.5L4.5 16v4l3-2.2zM16.5 12.5l3 3.5v4l-3-2.2zM10 17h4l-2 5z"/>',
+        'q-horror': '<path fill-rule="evenodd" d="M12 2.5a8.3 8.3 0 0 0-8.3 8.3c0 2.8 1.3 4.7 3.2 5.9V21h10.2v-4.3c1.9-1.2 3.2-3.1 3.2-5.9A8.3 8.3 0 0 0 12 2.5zM8.7 9.6a2.1 2.1 0 1 0 0 4.2 2.1 2.1 0 0 0 0-4.2zM15.3 9.6a2.1 2.1 0 1 0 0 4.2 2.1 2.1 0 0 0 0-4.2zM12 14.3l-1.3 2.3h2.6zM9.9 18.2h1.3V21H9.9zM12.8 18.2h1.3V21h-1.3z"/>',
+        'q-thriller': '<path d="M3 10h18v10.5H3z"/><path fill-rule="evenodd" d="M2.4 5.6L19.6 2l.8 3.9L3.2 9.5zM6.5 4.7l2.4 3.8 2.4-.5-2.4-3.8zM11.6 3.6l2.4 3.8 2.4-.5L14 3.1z"/>',
+        'q-genres': '<path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/>'
     };
     function iconHtml(name, size) {
         size = size || 20;
@@ -1087,11 +1120,17 @@
             ['Z', 'X', 'C', 'V', 'B', 'N', 'M', ',', '.', '!', '?']
         ]
     };
-    var KB_CLEAR = 'Очистить';
+    /* 0.4.14: service keys are ASCII tokens (never typed), drawn with SVG icons by kbKeyNode */
+    var KB_RU = 'LANG_RU';
+    var KB_EN = 'LANG_EN';
+    var KB_CLEAR = 'CLEAR';
+    var KB_SPACE = 'SPACE';
+    var KB_BKSP = 'BKSP';
+    var KB_FIND = 'FIND';
     function buildKeyboard(layout) {
-        return [['1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '⌫']]
+        return [['1', '2', '3', '4', '5', '6', '7', '8', '9', '0']]
             .concat(KB_LAYOUTS[layout])
-            .concat([[layout === 'ru' ? 'EN' : 'RU', '␣', KB_CLEAR]]);
+            .concat([[KB_RU, KB_EN, KB_CLEAR, KB_SPACE, KB_BKSP, KB_FIND]]);
     }
     var KB_ROWS = buildKeyboard('ru');
     var SEARCH_COLS = 6;
@@ -1162,12 +1201,15 @@
             view = next === 'torrents' ? 'torrents' : 'home';
         }
         state.backTo = '';
-        switchView(view);
+        state.mode = 'menu';
+        switchView(view, true);
         state.mode = 'menu';
         renderMenu();
     }
 
-    function switchView(viewName) {
+    /* keepMenu (0.4.14): the KINOSOTA / Torrents switch rebuilds the view behind the open
+       sidebar; the sidebar closes only on an explicit key of the viewer. */
+    function switchView(viewName, keepMenu) {
         if (viewName === 'auth') {
             openAuthModal();
             return;
@@ -1183,6 +1225,7 @@
         state.filterRowCount = 0;
         state.shelfLayout = false;
         state.backTo = '';
+        var nextMode = keepMenu ? 'menu' : 'browse';
         var titles = { home: 'Главная', movies: 'Фильмы', series: 'Сериалы', torrents: 'Главная', genres: 'Жанры', library: 'Кинотека', search: 'Поиск' };
         /* the active portal is always named in the header */
         setText($('lite-view-title'), (titles[viewName] || 'KINOSOTA TV') + ' · ' + portalLabel());
@@ -1197,33 +1240,33 @@
         if (viewName === 'home') {
             ++gridLoadId;
             show($('lite-view-home'));
-            state.mode = 'browse';
+            state.mode = nextMode;
             /* 0.4.0: the shelves container is shared with the «Торренты» front page — rebuild home from cache */
             if (state.homeBuild) buildHomeRows(state.homeBuild.hero, state.homeBuild.shelves, true);
             else if (!loadingHome) loadHome();
             applyFocus();
         } else if (viewName === 'library') {
-            state.mode = 'browse';
+            state.mode = nextMode;
             loadLibraryView(null);
         } else if (viewName === 'movies') {
-            state.mode = 'browse';
+            state.mode = nextMode;
             state.filters = defaultFilters();
             if (portal.mode === 'torrents') loadCatalogGrid('torrents', 'Торрент-фильмы', api.torrents, torrentCard, true);
             else loadCatalogGrid('movies', 'Каталог фильмов', api.movies, movieCard, true);
         } else if (viewName === 'series') {
-            state.mode = 'browse';
+            state.mode = nextMode;
             state.filters = defaultFilters();
             if (portal.mode === 'torrents') loadCatalogGrid('torrents', 'Торрент-сериалы', api.torrentsTv, torrentCard, true);
             else loadCatalogGrid('series', 'Каталог сериалов', api.series, seriesCard, true);
         } else if (viewName === 'torrents') {
-            state.mode = 'browse';
+            state.mode = nextMode;
             state.filters = defaultFilters();
             loadTorrentHome();
         } else if (viewName === 'genres') {
-            state.mode = 'browse';
+            state.mode = nextMode;
             loadGenresView();
         } else if (viewName === 'search') {
-            openSearchView();
+            openSearchView(keepMenu);
         }
         renderMenu();
     }
@@ -1232,6 +1275,9 @@
     function applyFocus(skipScroll) {
         if (state.mode === 'menu') {
             renderMenu();
+            /* 0.4.14: a view rebuilt behind the open sidebar (KINOSOTA / Torrents switch)
+               still gets its on-screen posters, not only after the sidebar closes */
+            scheduleLazy();
             return;
         }
         renderMenu();
@@ -1815,7 +1861,12 @@
     var SHELF_ROW_H = 348;  /* .lite-shelf height 334 + margin 14 */
     var HERO_ROW_H = 312;   /* 0.4.13: .lite-hero 300 + margin 12 */
     var CONTINUE_ROW_H = 220; /* .lite-cw 206 + margin 14 */
-    var QUICK_ROW_H = 80;   /* .lite-quick 76 + margin 4 */
+    var QUICK_ROW_H = 108;  /* 0.4.14: .lite-quick 104 + margin 4 */
+    /* 0.4.14: one SVG icon per quick tile (both portals use the same ids) */
+    var QUICK_ICONS = {
+        'new': 'q-new', popular: 'q-popular', movies: 'q-film', series: 'q-tv', boevik: 'q-action',
+        komedija: 'q-comedy', fantastika: 'q-scifi', uzhasy: 'q-horror', triller: 'q-thriller', genres: 'q-genres'
+    };
 
     /* ES5 port of frontend/src/utils/homeGenres.ts mergeHomeGenreCollections: legacy aliases with the same
        display name are merged, the first genre link and the API order stay, duplicate titles are dropped. */
@@ -1861,10 +1912,13 @@
         var line = el('div', 'lite-quick');
         var row = { id: 'quick', node: line, items: [], cards: [], track: null, col: 0, noWrap: true };
         var chips = portal.mode === 'torrents' ? TORRENT_QUICK_CATEGORIES : QUICK_CATEGORIES;
+        /* 0.4.14: ten equal tiles, 10 x 104 + 9 x 8 = 1112px, flush with the hero and the shelves */
         for (var i = 0; i < chips.length; i++) {
-            var pill = el('span', 'lite-pill', chips[i].label);
-            line.appendChild(pill);
-            row.items.push(pill);
+            var tile = el('div', 'lite-quick-tile' + (i === chips.length - 1 ? ' is-last' : ''));
+            tile.appendChild(iconNode(QUICK_ICONS[chips[i].id] || 'q-genres', 30));
+            tile.appendChild(el('span', 'lite-quick-label', chips[i].label));
+            line.appendChild(tile);
+            row.items.push(tile);
             row.cards.push({ quick: chips[i].id });
         }
         $('lite-shelves').appendChild(line);
@@ -2065,7 +2119,7 @@
             state.hasFilters = false;
             state.filterRowCount = 0;
             libraryNotice(container, 'Войдите, чтобы открыть Кинотеку', 'Нажмите на флажок у фильма или сериала, чтобы сохранить его.', 'Войти', 'auth');
-            state.mode = 'browse';
+            if (state.mode !== 'menu') state.mode = 'browse'; /* a late load never closes the open sidebar */
             applyFocus();
             return;
         }
@@ -2110,7 +2164,7 @@
             } else if (!keep) {
                 state.row = filterRows.length;
             }
-            state.mode = 'browse';
+            if (state.mode !== 'menu') state.mode = 'browse'; /* a late load never closes the open sidebar */
             applyFocus();
         })['catch'](function (error) {
             if (myLoad !== gridLoadId) return;
@@ -2302,7 +2356,7 @@
                 state.rows.push({ id: viewId + '-' + r, node: rowItems[0], items: rowItems, cards: rowCards, track: null, col: 0 });
             }
             if (!keep) state.row = filterRows.length;
-            state.mode = 'browse';
+            if (state.mode !== 'menu') state.mode = 'browse'; /* a late load never closes the open sidebar */
             syncRowFlags();
             applyFocus();
         })['catch'](function () {
@@ -2390,7 +2444,7 @@
                 state.rows.push({ id: 'genre-row-' + r, node: rowItems[0], items: rowItems, cards: rowData, track: null, col: 0 });
             }
             state.row = 0;
-            state.mode = 'browse';
+            if (state.mode !== 'menu') state.mode = 'browse'; /* a late load never closes the open sidebar */
             applyFocus();
         })['catch'](function () {
             setText(status, 'Не удалось загрузить жанры.');
@@ -2399,8 +2453,9 @@
     }
 
     /* ── Search View with On-Screen Keyboard ── */
-    function openSearchView() {
+    function openSearchView(keepMenu) {
         show($('lite-view-search'));
+        setTransform($('lite-scroll'), 0, 0);
         setText($('lite-search-note'), '');
         searchGen += 1;
         state.searchQuery = '';
@@ -2409,19 +2464,75 @@
         state.searchNodes = [];
         state.resIndex = 0;
         state.kbLayout = 'ru';
+        state.searchDone = '';
+        state.searchJump = false;
         KB_ROWS = buildKeyboard('ru');
         updateSearchInput();
         renderKeyboard();
         $('lite-search-results').innerHTML = '';
-        state.mode = 'search';
+        renderSearchHead('', 0);
+        state.mode = keepMenu ? 'menu' : 'search';
         state.kbRow = 0;
         state.kbCol = 0;
         applyKeyboardFocus();
     }
 
+    /* 0.4.14: the typed text with a gold caret, the clear cross while something is typed */
     function updateSearchInput() {
         var input = $('lite-search-input');
-        setText(input, state.searchQuery ? state.searchQuery : 'Введите название фильма…');
+        if (!input) return;
+        input.innerHTML = '';
+        if (state.searchQuery) {
+            input.appendChild(el('span', 'lite-search-text', state.searchQuery));
+            input.appendChild(el('span', 'lite-search-caret'));
+        } else {
+            input.appendChild(el('span', 'lite-search-caret'));
+            input.appendChild(el('span', 'lite-search-placeholder', 'Введите название фильма или сериала'));
+        }
+        var clear = $('lite-search-clear');
+        if (clear) {
+            if (!clear.firstChild) clear.appendChild(iconNode('close', 18));
+            if (state.searchQuery) removeClass(clear, 'is-hidden');
+            else addClass(clear, 'is-hidden');
+        }
+    }
+
+    /* 0.4.14: service keys are drawn with SVG icons: the Orsay font has no glyphs for
+       the backspace / space symbols (they used to show as empty squares). */
+    var KB_SERVICE = {
+        LANG_RU: { icon: 'globe', label: 'RU', cls: 'is-lang' },
+        LANG_EN: { icon: '', label: 'EN', cls: 'is-lang is-lang-en' },
+        CLEAR: { icon: 'trash', label: 'Очистить', cls: 'is-clear' },
+        SPACE: { icon: 'space', label: 'Пробел', cls: 'is-space' },
+        BKSP: { icon: 'backspace', label: '', cls: 'is-bksp' },
+        FIND: { icon: 'search', label: 'Найти', cls: 'is-find' }
+    };
+    function kbKeyNode(keyChar) {
+        var spec = KB_SERVICE.hasOwnProperty(keyChar) ? KB_SERVICE[keyChar] : null;
+        if (!spec) return el('span', /^[0-9]$/.test(keyChar) ? 'lite-kb-key is-digit' : 'lite-kb-key', keyChar);
+        var node = el('span', 'lite-kb-key is-service ' + spec.cls);
+        if ((keyChar === KB_RU && state.kbLayout !== 'en') || (keyChar === KB_EN && state.kbLayout === 'en')) addClass(node, 'is-active');
+        if (spec.icon) node.appendChild(iconNode(spec.icon, spec.label ? 20 : 24));
+        if (spec.label) node.appendChild(el('span', spec.icon ? 'lite-kb-label' : 'lite-kb-label is-bare', spec.label));
+        return node;
+    }
+
+    /* Up / Down on the keyboard land on the key straight above / below (rows have different widths) */
+    function kbNearestCol(fromRow, fromCol, toRow) {
+        var fallback = Math.min(fromCol, KB_ROWS[toRow].length - 1);
+        var rows = $('lite-keyboard') ? $('lite-keyboard').querySelectorAll('.lite-kb-row') : [];
+        if (!rows[fromRow] || !rows[toRow]) return fallback;
+        var from = rows[fromRow].querySelectorAll('.lite-kb-key')[fromCol];
+        var keys = rows[toRow].querySelectorAll('.lite-kb-key');
+        if (!from || !keys.length || !from.offsetWidth) return fallback;
+        var x = from.offsetLeft + from.offsetWidth / 2;
+        var best = fallback;
+        var bestGap = -1;
+        for (var k = 0; k < keys.length; k++) {
+            var gap = Math.abs(keys[k].offsetLeft + keys[k].offsetWidth / 2 - x);
+            if (bestGap < 0 || gap < bestGap) { bestGap = gap; best = k; }
+        }
+        return best;
     }
 
     function renderKeyboard() {
@@ -2431,9 +2542,7 @@
             var rowEl = el('div', 'lite-kb-row');
             for (var c = 0; c < KB_ROWS[r].length; c++) {
                 var keyChar = KB_ROWS[r][c];
-                var keyEl = el('span', 'lite-kb-key', keyChar);
-                if (keyChar === '␣' || keyChar === KB_CLEAR || keyChar === 'EN' || keyChar === 'RU') addClass(keyEl, 'is-wide');
-                if (keyChar === '␣') addClass(keyEl, 'is-space');
+                var keyEl = kbKeyNode(keyChar);
                 rowEl.appendChild(keyEl);
             }
             kb.appendChild(rowEl);
@@ -2453,14 +2562,16 @@
 
     function onSearchKeySelect() {
         var char = KB_ROWS[state.kbRow][state.kbCol];
-        if (char === '⌫') {
+        if (char === KB_FIND) { searchNow(); return; }
+        state.searchJump = false;
+        if (char === KB_BKSP) {
             if (state.searchQuery.length > 0) state.searchQuery = state.searchQuery.slice(0, -1);
-        } else if (char === '␣') {
+        } else if (char === KB_SPACE) {
             state.searchQuery += ' ';
         } else if (char === KB_CLEAR) {
             state.searchQuery = '';
-        } else if (char === 'EN' || char === 'RU') {
-            state.kbLayout = char === 'EN' ? 'en' : 'ru';
+        } else if (char === KB_RU || char === KB_EN) {
+            state.kbLayout = char === KB_EN ? 'en' : 'ru';
             KB_ROWS = buildKeyboard(state.kbLayout);
             renderKeyboard();
             state.kbCol = Math.min(state.kbCol, KB_ROWS[state.kbRow].length - 1);
@@ -2471,6 +2582,25 @@
         }
         updateSearchInput();
         performSearch();
+    }
+
+    /* «Найти»: no debounce wait, then the focus goes straight to the results (when there are any) */
+    function searchNow() {
+        var q = state.searchQuery.replace(/^\s+|\s+$/g, '');
+        if (!q) return;
+        if (state.searchDone === q && state.searchCards && state.searchCards.length) {
+            focusFirstResult();
+            return;
+        }
+        state.searchJump = true;
+        performSearch(true);
+    }
+
+    function focusFirstResult() {
+        state.searchJump = false;
+        state.searchFocus = 'results';
+        state.resIndex = 0;
+        applySearchResultFocus();
     }
 
     var searchTimer = null;
@@ -2487,15 +2617,30 @@
         });
     }
 
-    function performSearch() {
+    function renderSearchHead(q, count) {
+        var head = $('lite-search-head');
+        if (!head) return;
+        head.innerHTML = '';
+        if (!count) { addClass(head, 'is-hidden'); return; }
+        removeClass(head, 'is-hidden');
+        var title = el('span', 'lite-search-head-title', 'Результаты поиска: ');
+        title.appendChild(el('span', 'lite-search-head-query', '«' + clip(q, 40) + '»'));
+        head.appendChild(title);
+        head.appendChild(el('span', 'lite-search-head-count', 'Найдено: ' + count));
+    }
+
+    function performSearch(now) {
         clearTimeout(searchTimer);
-        var q = state.searchQuery.trim();
+        var q = state.searchQuery.replace(/^\s+|\s+$/g, '');
         var gen = ++searchGen;  /* an answer of an older query is dropped */
         setText($('lite-search-note'), '');
+        state.searchDone = '';
         if (!q) {
             $('lite-search-results').innerHTML = '';
+            renderSearchHead('', 0);
             state.searchCards = [];
             state.searchNodes = [];
+            state.searchJump = false;
             return;
         }
         searchTimer = setTimeout(function () {
@@ -2513,25 +2658,46 @@
                 syncLibraryFlags(cards);
                 state.searchNodes = [];
                 state.resIndex = 0;
+                state.searchDone = q;
+                if (state.view === 'search') {
+                    if (state.searchFocus === 'results') { state.searchFocus = 'kb'; applyKeyboardFocus(); }
+                    setTransform($('lite-scroll'), 0, 0);
+                    state.searchScrollY = 0;
+                }
+                renderSearchHead(q, cards.length);
                 if (!cards.length) {
+                    state.searchJump = false;
                     container.appendChild(el('p', 'lite-status', 'По запросу «' + q + '» ничего не найдено.'));
                     return;
                 }
+                /* 0.4.14: the header lives outside the grid; the 6th card of every row is marked
+                   explicitly, so the row width stays 6 x 167 + 5 x 22 = 1112px whatever follows */
                 for (var i = 0; i < cards.length; i++) {
-                    var cardNode = el('div', 'lite-card');
+                    var cardNode = el('div', i % SEARCH_COLS === SEARCH_COLS - 1 ? 'lite-card is-row-end' : 'lite-card');
                     cardNode.appendChild(posterNode(cards[i]));
                     cardNode.appendChild(el('div', 'lite-card-title', cards[i].title));
                     container.appendChild(cardNode);
                     state.searchNodes.push(cardNode);
                 }
+                if (cards.length > SEARCH_COLS) {
+                    /* the compact «more» plate right under the first row, in the gap before the second one */
+                    var more = el('div', 'lite-search-more');
+                    more.appendChild(iconNode('chevron-down', 18));
+                    more.appendChild(el('span', 'lite-search-more-label', 'Показать ещё результаты (' + (cards.length - SEARCH_COLS) + ')'));
+                    container.appendChild(more);
+                }
+                if (state.searchJump && state.mode === 'search' && state.view === 'search') focusFirstResult();
+                state.searchJump = false;
                 scheduleLazy();
             })['catch'](function () {
                 if (gen !== searchGen) return;
+                state.searchJump = false;
+                renderSearchHead('', 0);
                 var failed = $('lite-search-results');
                 failed.innerHTML = '';
                 failed.appendChild(el('p', 'lite-status', 'Не удалось выполнить поиск. Попробуйте ещё раз.'));
             });
-        }, SEARCH_DEBOUNCE);
+        }, now ? 0 : SEARCH_DEBOUNCE);
     }
 
     function applySearchResultFocus() {
@@ -2543,11 +2709,40 @@
         if (state.searchFocus === 'results') {
             var kbKeys = $('lite-keyboard').querySelectorAll('.lite-kb-key');
             for (var k = 0; k < kbKeys.length; k++) removeClass(kbKeys[k], 'is-focused');
-            var node = nodes[state.resIndex];
-            var results = $('lite-search-results');
-            if (node && results) results.scrollTop = Math.max(0, node.offsetTop - results.offsetTop - 20);
         }
+        scrollSearchView();
         scheduleLazy();
+    }
+
+    function pageTop(node) {
+        var y = 0;
+        while (node) { y += node.offsetTop || 0; node = node.offsetParent; }
+        return y;
+    }
+
+    /* 0.4.14: the whole search view moves (like the shelves), so every lower row of results
+       can be reached. Row 1 stays under the keyboard; from row 2 on two full rows are on screen:
+       the focused one and the one above it (38 + 282 + 52 + 282 = 654 <= 660px; the 38px lead
+       is the 30px results header + its 6px margin + 2px of air, so on row 2 the header stands
+       whole right under the opaque topbar and no clipped strip of it ever shows there).
+       Up / Back on row 1 bring the keyboard back. Only a translate of #lite-scroll: no scrollTop. */
+    var SEARCH_ROW_LEAD = 38;
+    function scrollSearchView() {
+        var scroller = $('lite-scroll');
+        if (!scroller) return;
+        var y = 0;
+        var nodes = state.searchNodes || [];
+        var row = Math.floor(state.resIndex / SEARCH_COLS);
+        if (state.searchFocus === 'results' && row >= 1 && nodes[(row - 1) * SEARCH_COLS]) {
+            y = Math.max(0, pageTop(nodes[(row - 1) * SEARCH_COLS]) - pageTop(scroller) - SEARCH_ROW_LEAD);
+        }
+        state.searchScrollY = y;
+        setTransform(scroller, 0, -y);
+        var more = $('lite-search-results') ? $('lite-search-results').querySelector('.lite-search-more') : null;
+        if (more) {
+            if (y > 0) addClass(more, 'is-hidden');
+            else removeClass(more, 'is-hidden');
+        }
     }
 
     function onSearchResultsKey(action) {
@@ -2587,7 +2782,7 @@
         { code: 'en', api: 'en', label: 'EN', name: 'английский' }
     ];
     var det = {
-        episodes: [], epStart: -1, fileSize: 0,
+        episodes: [], epStart: -1, ssStart: -1, fileSize: 0,
         card: null, token: 0, tmdb: null, tmdbKind: null, info: null, view: null, sources: [],
         selected: null, quality: null, lang: null, saved: false, busy: false,
         /* 0.4.0: preparation polling on «Смотреть», the audio track / voice picked in the «Аудио» popup */
@@ -2988,9 +3183,13 @@
         var list = $('lite-audio-list');
         list.innerHTML = '';
         for (var i = 0; i < options.length; i++) {
+            /* 0.4.14: two lines (title, then meta) instead of a floated meta over the title */
             var node = el('div', 'lite-audio-item' + (options[i].active ? ' is-active' : ''));
-            node.appendChild(el('span', 'lite-audio-meta', options[i].meta));
-            node.appendChild(document.createTextNode((options[i].active ? '✓ ' : '') + clip(options[i].title, 44)));
+            var head = el('div', 'lite-audio-name');
+            if (options[i].active) head.appendChild(iconNode('check', 18));
+            head.appendChild(document.createTextNode(clip(cleanTvTitle(options[i].title) || String(options[i].title || ''), 60)));
+            node.appendChild(head);
+            if (options[i].meta) node.appendChild(el('div', 'lite-audio-meta', options[i].meta));
             list.appendChild(node);
             audioModal.nodes.push(node);
             if (options[i].active) audioModal.index = i;
@@ -3005,7 +3204,14 @@
             if (i === audioModal.index) addClass(audioModal.nodes[i], 'is-focused'); else removeClass(audioModal.nodes[i], 'is-focused');
         }
         var list = $('lite-audio-list');
-        if (list) list.scrollTop = Math.max(0, (audioModal.index - 4) * 56);
+        var node = audioModal.nodes[audioModal.index];
+        if (!list || !node) return;
+        /* scroll by the real item geometry: the focused item is always fully inside the list */
+        var top = node.offsetTop;
+        var bottom = top + (node.offsetHeight || 60);
+        var view = list.clientHeight || 340;
+        if (top < list.scrollTop) list.scrollTop = top;
+        else if (bottom > list.scrollTop + view) list.scrollTop = bottom - view;
     }
 
     function closeAudioModal(silent) {
@@ -3362,7 +3568,7 @@
         var series = entry.kind === 'series' || entry.kind === 'tv';
         var card = {
             key: 'cw-' + entry.key,
-            title: entry.title || 'Без названия',
+            title: cleanTvTitle(entry.title) || 'Без названия',
             year: entry.year || null,
             rating: null,
             poster: continueUrlIn(entry.poster),
@@ -3425,7 +3631,7 @@
         play.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M7 4.5v15l12-7.5z"/></svg>';
         item.appendChild(play);
         var text = el('div', 'lite-cw-text');
-        text.appendChild(el('div', 'lite-cw-title', entry.title || 'Без названия'));
+        text.appendChild(el('div', 'lite-cw-title', cleanTvTitle(entry.title) || 'Без названия'));
         text.appendChild(el('div', 'lite-cw-sub', continueSubtitle(entry)));
         item.appendChild(text);
         var bar = el('div', 'lite-cw-bar');
@@ -3474,6 +3680,8 @@
 
     /* ── Series: season / episode choice (as on the site). The chosen episode lives on card.play.pick. ── */
     var EP_WINDOW = 7;
+    /* 0.4.14: seasons page like episodes, so 7-15 seasons stay inside the card frame */
+    var SEASON_WINDOW = 5;
 
     function isSeriesCard(card) {
         return !!(card && card.play && (card.play.kind === 'tv' || card.play.kind === 'series'));
@@ -3538,6 +3746,7 @@
         if (!current) current = det.episodes[0];
         det.card.play.pick = current;
         det.epStart = -1;
+        det.ssStart = -1;
     }
 
     function episodeLabel(ep) { return 'S' + ep.season + ' · Серия ' + ep.episode; }
@@ -3568,6 +3777,22 @@
         renderWatchCard(delta < 0 ? 'ep:prev' : 'ep:next');
     }
 
+    /* first season of the visible page: det.ssStart, else the page of the picked season */
+    function seasonPageStart(seasons, picked, start) {
+        if (start >= 0 && start < seasons.length) return start;
+        var at = 0;
+        for (var i = 0; i < seasons.length; i++) if (seasons[i] === picked) at = i;
+        return Math.floor(at / SEASON_WINDOW) * SEASON_WINDOW;
+    }
+
+    function pageSeasons(delta) {
+        var count = seasonNumbers().length;
+        var last = Math.max(0, Math.floor((count - 1) / SEASON_WINDOW) * SEASON_WINDOW);
+        var start = (det.ssStart >= 0 ? det.ssStart : 0) + delta * SEASON_WINDOW;
+        det.ssStart = Math.max(0, Math.min(last, start));
+        renderWatchCard(delta < 0 ? 'ss:prev' : 'ss:next');
+    }
+
     /* Next episode of the same season, else the first of the next season; null at the end. */
     function nextEpisodeOf(card) {
         if (!card || !card.play || !card.play.pick || !det.episodes.length || !det.card || !det.card.play) return null;
@@ -3594,10 +3819,22 @@
             return { seasons: seasonNodes, episodes: epNodes };
         }
         var seasons = seasonNumbers();
-        for (var i = 0; i < seasons.length; i++) {
+        var sStart = seasonPageStart(seasons, pick.season, det.ssStart);
+        det.ssStart = sStart;
+        if (sStart > 0) {
+            var sPrev = pillNode('‹', false, false);
+            seasonWrap.appendChild(sPrev);
+            seasonNodes.push({ node: sPrev, id: 'ss:prev' });
+        }
+        for (var i = sStart; i < Math.min(seasons.length, sStart + SEASON_WINDOW); i++) {
             var sNode = pillNode('Сезон ' + seasons[i], seasons[i] === pick.season, false);
             seasonWrap.appendChild(sNode);
             seasonNodes.push({ node: sNode, id: 's:' + seasons[i] });
+        }
+        if (sStart + SEASON_WINDOW < seasons.length) {
+            var sNext = pillNode('›', false, false);
+            seasonWrap.appendChild(sNext);
+            seasonNodes.push({ node: sNext, id: 'ss:next' });
         }
         var list = episodesOfSeason(pick.season);
         var start = det.epStart;
@@ -4164,6 +4401,7 @@
         det.hdAlt = null;
         det.episodes = [];
         det.epStart = -1;
+        det.ssStart = -1;
         det.fileSize = 0;
         det.catalogAudio = null;
         det.moreSig = '';
@@ -4372,6 +4610,8 @@
         else if (id === 'top:library') detailsTopAction('library');
         else if (id === 'ep:prev') pageEpisodes(-1);
         else if (id === 'ep:next') pageEpisodes(1);
+        else if (id === 'ss:prev') pageSeasons(-1);
+        else if (id === 'ss:next') pageSeasons(1);
         else if (id.indexOf('s:') === 0) selectSeason(Number(id.slice(2)));
         else if (id.indexOf('e:') === 0) { var parts = id.split(':'); selectEpisode(Number(parts[1]), Number(parts[2])); }
         else if (id.indexOf('q:') === 0) selectQuality(id.slice(2));
@@ -8679,6 +8919,7 @@
             if (det.card && det.card.play) {
                 det.card.play.pick = upcoming;
                 det.epStart = -1;
+                det.ssStart = -1;
                 renderWatchCard('play');
             }
             toast('Следующая серия: ' + episodeLabel(upcoming) + ' — нажмите «Смотреть»');
@@ -8980,8 +9221,10 @@
            keeps the cache current for the next Play. */
         var cachedIntro = readIntroCache();
         if (introEnabledForCard(cachedIntro, card)) {
-            showIntroPoster(cachedIntro.poster_url || cachedIntro.still_url, false);
-            setVeil(false, false, true);
+            /* 0.4.14: no static still frame at Play: the dark veil holds until RENDERING_START
+               (event 7) and lifts there, so the intro fades in straight into live video */
+            hideIntroPoster();
+            setVeil(true, false, true);
             player.introShownAt = new Date().getTime();
             reportTvDiag('poster_shown', '');
             playerMessage('');
@@ -9040,8 +9283,10 @@
             player.introConfig = intro;
             var enabled = introEnabledForCard(intro, card);
             if (enabled && !player.introShownAt) {
-                showIntroPoster(intro.poster_url || intro.still_url, false);
-                setVeil(false, false, true);
+                /* 0.4.14: no static still frame at Play: the dark veil holds until RENDERING_START
+                   (event 7) and lifts there, so the intro fades in straight into live video */
+                hideIntroPoster();
+                setVeil(true, false, true);
                 player.introShownAt = new Date().getTime();
                 playerMessage('');
             } else if (!enabled) {
@@ -9407,16 +9652,16 @@
         }
         if (action === 'up') {
             if (state.kbRow > 0) {
+                state.kbCol = kbNearestCol(state.kbRow, state.kbCol, state.kbRow - 1);
                 state.kbRow -= 1;
-                state.kbCol = Math.min(state.kbCol, KB_ROWS[state.kbRow].length - 1);
                 applyKeyboardFocus();
             }
             return true;
         }
         if (action === 'down') {
             if (state.kbRow < KB_ROWS.length - 1) {
+                state.kbCol = kbNearestCol(state.kbRow, state.kbCol, state.kbRow + 1);
                 state.kbRow += 1;
-                state.kbCol = Math.min(state.kbCol, KB_ROWS[state.kbRow].length - 1);
                 applyKeyboardFocus();
             } else if (state.searchCards && state.searchCards.length) {
                 /* Down from the last keyboard row jumps straight to the first result */
@@ -9602,7 +9847,7 @@
 
     function isInteractive(node) {
         return hasClass(node, 'lite-card') || hasClass(node, 'lite-menu-item') || hasClass(node, 'lite-btn') ||
-            hasClass(node, 'lite-pill') || hasClass(node, 'lite-back') || hasClass(node, 'lite-kb-key') ||
+            hasClass(node, 'lite-pill') || hasClass(node, 'lite-quick-tile') || hasClass(node, 'lite-back') || hasClass(node, 'lite-kb-key') ||
             hasClass(node, 'lite-genre-tile') || hasClass(node, 'lite-progress') || hasClass(node, 'lite-player-audio') ||
             hasClass(node, 'lite-audio-item') || hasClass(node, 'lite-track-item') || hasClass(node, 'lite-cw-card') ||
             hasClass(node, 'lite-icon-btn') || hasClass(node, 'lite-details-chevron');
