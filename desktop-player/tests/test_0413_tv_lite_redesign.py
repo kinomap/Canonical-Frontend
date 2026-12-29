@@ -44,9 +44,9 @@ def _run(tmp_path, name, source):
 
 # ------------------------------------------------------------------ version / assets ---------------------------
 def test_version_is_0413_and_the_tv_lite_cache_busters_move():
-    assert __version__ == '0.4.14'
+    assert __version__ == '0.4.15'
     html = _read('index.html')
-    assert 'tv-lite.js?v=45' in html and 'tv-lite.css?v=45' in html and 'v=44' not in html
+    assert 'tv-lite.js?v=46' in html and 'tv-lite.css?v=46' in html and 'v=45' not in html and 'v=44' not in html
 
 
 def test_mascot_and_honeycomb_background_are_bundled_and_typed():
@@ -58,8 +58,8 @@ def test_mascot_and_honeycomb_background_are_bundled_and_typed():
     # small enough for the Orsay memory budget (the TV keeps both decoded for the whole session)
     assert len(png) < 200 * 1024 and len(jpg) < 400 * 1024
     css = _read('tv-lite.css')
-    assert 'url("bg-soti.jpg?v=45")' in css and 'url("mascot.png?v=45")' in css
-    assert 'src="mascot.png?v=45"' in _read('index.html')
+    assert 'url("bg-soti.jpg?v=46")' in css and 'url("mascot.png?v=46")' in css
+    assert 'src="mascot.png?v=46"' in _read('index.html')
     for name in ('index.html', 'tv-lite.css', 'tv-lite.js'):
         assert '.webp' not in _read(name), name
 
@@ -185,7 +185,7 @@ def test_rail_has_search_on_top_then_the_portal_switch():
     toggle = _js_function(js, 'togglePortal')
     assert 'setPortalMode(' in toggle
     # the mascot + KINOSOTA logo stays in the expanded rail
-    assert 'src="mascot.png?v=45"' in html
+    assert 'src="mascot.png?v=46"' in html
 
 
 # ------------------------------------------------------------------ details: two sections ----------------------
