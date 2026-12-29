@@ -238,6 +238,8 @@ defineExpose({ tab, pool, chosen, error, notice })
 .ipx-modal{width:min(760px,100%);border:1px solid var(--ui-border,#39404b);border-radius:14px;background:var(--ui-surface,#171d27);color:var(--ui-text,#f5f6f8);box-shadow:0 24px 64px rgba(0,0,0,.5);padding:22px 24px;font-size:15px;line-height:1.5}
 .ipx-head{display:flex;justify-content:space-between;gap:16px}.ipx-head h3{margin:0 0 4px;font-size:20px}.ipx-head p{margin:0;color:var(--ui-text-muted,#b9c1cf);font-size:13px}.ipx-now{margin-top:6px!important}
 .ipx-x{border:0;background:transparent;color:inherit;font-size:26px;line-height:1;cursor:pointer;padding:0 4px}
+/* Compact square close button, never stretched to the header height (#app beats the global `#app button` sizing). */
+.ipx-x,#app .ipx-x{align-self:flex-start;flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;width:38px;height:38px;min-width:36px;min-height:36px;padding:0;font-size:24px;line-height:1}
 .ipx-tabs{display:flex;gap:4px;margin:18px 0 14px;padding:4px;border-radius:10px;background:rgba(255,255,255,.05)}
 .ipx-tabs button{flex:1;border:0;border-radius:8px;padding:9px 12px;background:transparent;color:var(--ui-text-muted,#b9c1cf);font-weight:600;cursor:pointer}
 .ipx-tabs button.active{background:#6c5ce7;color:#fff;box-shadow:0 2px 10px rgba(108,92,231,.45)}

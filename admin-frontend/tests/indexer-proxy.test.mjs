@@ -131,3 +131,17 @@ test('re-check (⇄) refreshes status; delete asks for confirmation and reports 
  assert.deepEqual(requests.at(-1), { method: 'DELETE', url: '/api/v1/admin/torrent-search/proxies/p-de' })
  assert.match(state.notice.value, /DIRECT индексаторов: 1/); assert.deepEqual(plain(emitted.at(-1)), ['saved', { mode: 'direct' }])
 })
+
+test('0.6.8 layout: one-line proxy capsule (long city ellipsized, ✏️/row actions never wrap) and a compact modal close button', () => {
+ const css = settings.source.slice(settings.source.indexOf('<style'))
+ assert.match(css, /\.jackett-proxy\{[^}]*flex-wrap:nowrap/)
+ assert.doesNotMatch(css, /\.jackett-proxy\{[^}]*flex-wrap:wrap/)
+ assert.match(css, /\.jackett-proxy \.jackett-proxy-city\{[^}]*max-width:\d+px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap/)
+ assert.match(css, /\.jackett-proxy \.jackett-icon,#app \.jackett-proxy \.jackett-icon\{flex-shrink:0;white-space:nowrap\}/)
+ assert.match(css, /\.jackett-row-main>\.jackett-actions\{flex:0 0 auto;flex-wrap:nowrap\}\.jackett-row-main>\.jackett-actions button,#app \.jackett-row-main>\.jackett-actions button\{flex-shrink:0;white-space:nowrap\}/)
+ // Phones keep the stacked layout and may wrap the row buttons.
+ assert.match(css, /@media\(max-width:640px\)\{[^@]*\.jackett-row-main>\.jackett-actions\{flex-wrap:wrap\}/)
+ const mcss = modal.source.slice(modal.source.indexOf('<style'))
+ // `#app button` (admin-theme.css) has min-width:44px/min-height:40px: the #app selector must win.
+ assert.match(mcss, /\.ipx-x,#app \.ipx-x\{align-self:flex-start;[^}]*width:38px;height:38px;min-width:36px;min-height:36px;padding:0/)
+})
