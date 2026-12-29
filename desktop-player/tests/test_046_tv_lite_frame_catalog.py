@@ -24,7 +24,7 @@ def _api_method(name):
 
 
 def test_version_is_046_and_the_ceiling_is_full_hd():
-    assert __version__ == '0.4.14'
+    assert __version__ == '0.4.15'
     assert (TV_MAX_WIDTH, TV_MAX_HEIGHT) == (1920, 1080)
     assert "var LITE_FRAME_QUERY = 'max_width=' + LITE_MAX_WIDTH + '&max_height=' + LITE_MAX_HEIGHT;" in JS
     assert 'var LITE_MAX_WIDTH = 1920;' in JS and 'var LITE_MAX_HEIGHT = 1080;' in JS
@@ -39,9 +39,17 @@ def test_every_telegram_catalogue_list_sends_the_ceiling():
 
 
 def test_torrent_requests_never_send_the_ceiling():
+    # 0.4.15: the one exception is GET /torrents/sources (Backend 0.6.7): the ceiling only picks the default
+    # release (selected_source_id) Watch starts on a Full-HD TV, every release stays listed. Torrent lists never get it.
+    sources = 0
     for line in JS.splitlines():
         if "request('GET', '/torrents" in line or "request('POST', '/torrents" in line:
+            if "torrentSources: function (kind, id) { return request('GET', '/torrents/sources/'" in line:
+                sources += 1
+                assert line.rstrip().endswith("+ '?' + LITE_FRAME_QUERY); },"), line
+                continue
             assert 'LITE_FRAME_QUERY' not in line, line
+    assert sources == 1
 
 
 def test_bridge_lists_match_the_javascript_lists():

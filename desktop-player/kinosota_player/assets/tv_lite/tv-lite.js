@@ -581,7 +581,9 @@
         /* Capped view: only episodes with a <= 1920x1080 Telegram source are listed. */
         seriesDetail: function (id) { return request('GET', '/series/' + encodeURIComponent(id) + '?' + LITE_FRAME_QUERY); },
         torrentDetail: function (kind, id) { return request('GET', '/torrents/detail/' + kind + '/' + encodeURIComponent(id)); },
-        torrentSources: function (kind, id) { return request('GET', '/torrents/sources/' + kind + '/' + encodeURIComponent(id)); },
+        /* 0.4.15: the Full-HD frame ceiling makes selected_source_id the release Watch starts on this TV
+           (Backend 0.6.7); every release stays listed for a manual pick. */
+        torrentSources: function (kind, id) { return request('GET', '/torrents/sources/' + kind + '/' + encodeURIComponent(id) + '?' + LITE_FRAME_QUERY); },
         startPlayback: function (movieId) { return request('POST', '/playback/start', { movie_id: movieId, tv: true, max_width: LITE_MAX_WIDTH, max_height: LITE_MAX_HEIGHT }); },
         heartbeat: function (sessionId) { return request('POST', '/playback/heartbeat', { session_id: sessionId }); },
         stopPlayback: function (sessionId) { return request('POST', '/playback/stop', { session_id: sessionId }); },
@@ -912,13 +914,21 @@
             .replace(/^[\s\-\u2013\u2014:|]+|[\s\-\u2013\u2014:|]+$/g, '');
     }
 
+    /* 0.4.15: the quality badge of a poster is the real frame of the title (Backend 0.6.7 max_quality /
+       quality): 2160p is 4K, 1080p, 720p and 480p stay as they are; null, empty or unknown is no badge at all. */
+    var QUALITY_BADGES = { '2160p': '4K', '4k': '4K', 'uhd': '4K', '1080p': '1080p', 'fhd': '1080p', '720p': '720p', '480p': '480p' };
+    function qualityBadgeOf(raw) {
+        var key = String(raw == null ? '' : raw).replace(/\s+/g, '').toLowerCase();
+        return Object.prototype.hasOwnProperty.call(QUALITY_BADGES, key) ? QUALITY_BADGES[key] : '';
+    }
+
     function movieCard(movie) {
         return {
             key: 'movie-' + movie.id,
             title: cleanTvTitle(movie.title),
             year: movie.year || null,
             rating: ratingOf(movie.rating),
-            quality: movie.quality || '1080p',
+            quality: qualityBadgeOf(movie.quality || movie.max_quality),
             lang: 'RU',
             poster: tmdbSize(movie.poster, 'w185'),
             posterHd: tmdbSize(movie.poster, 'w500'),
@@ -938,7 +948,7 @@
             title: cleanTvTitle(series.title),
             year: series.year || null,
             rating: ratingOf(series.rating),
-            quality: 'FHD',
+            quality: qualityBadgeOf(series.max_quality || series.quality),
             lang: 'RU',
             poster: tmdbSize(art, 'w185'),
             posterHd: tmdbSize(art, 'w500'),
@@ -955,7 +965,7 @@
             title: cleanTvTitle(item.title),
             year: item.year || null,
             rating: ratingOf(item.rating),
-            quality: '4K',
+            quality: qualityBadgeOf(item.max_quality),
             lang: 'RU',
             poster: tmdbSize(item.poster, 'w185'),
             posterHd: tmdbSize(item.poster, 'w500'),
@@ -4840,11 +4850,14 @@
         return null;
     }
 
+    var ORSAY_TRACK_MAX = 32;
+
     function readOrsayTracks(call) {
         var list = [];
         var total = 0;
         try { total = Number(call('GetTotalNumOfStreamID', 1)) || 0; } catch (e0) { total = 0; }
-        if (total > 16) total = 16;
+        /* 0.4.15: a 20-track film lists all 20 (0.4.14 cut at 16); the cap still guards against a junk number */
+        if (total > ORSAY_TRACK_MAX) total = ORSAY_TRACK_MAX;
         for (var i = 0; i < total; i++) {
             var lang = '';
             try { lang = orsayLangName(call('GetStreamLanguageInfo', 1, i)); } catch (e1) {}
@@ -5018,7 +5031,16 @@
     }
 
     function isGenericTrackLabel(label) {
-        return !label || /^Аудио \d+/.test(String(label));
+        var text = String(label == null ? '' : label).replace(/^\s+|\s+$/g, '');
+        if (!text || /^Аудио \d+/.test(text)) return true;
+        /* 0.4.15: an engine label that is only a language (Russian, English, und, RUS) or a track number */
+        if (/^[A-Za-z]{2,3}$/.test(text) || /^(?:audio|track|stream)\s*\d*$/i.test(text)) return true;
+        if (/^(?:undetermined|undefined|unknown|russian|english|ukrainian|русский|английский|украинский)$/i.test(text)) return true;
+        var lower = text.toLowerCase();
+        for (var key in ORSAY_LANGS) {
+            if (Object.prototype.hasOwnProperty.call(ORSAY_LANGS, key) && String(ORSAY_LANGS[key]).toLowerCase() === lower) return true;
+        }
+        return false;
     }
 
     /* metadata tracks in the order the running stream plays them (?a=N puts track N first) */
@@ -5084,10 +5106,18 @@
         var ordered = metaInPlayOrder(meta, ordinal);
         var i;
         if (engine.length >= 2) {
+            /* 0.4.15: engine track i is metadata track i in play order even when the engine lists fewer tracks
+               (an Orsay sees 16 of 20): a generic engine label takes the real voice-over name */
             for (i = 0; i < engine.length; i++) {
-                var m = engine.length === ordered.length ? ordered[i] : null;
-                var label = m && isGenericTrackLabel(engine[i].label) ? m.title : engine[i].label;
+                var m = i < ordered.length ? ordered[i] : null;
+                var label = m && m.title && isGenericTrackLabel(engine[i].label) ? m.title : engine[i].label;
                 out.push({ kind: 'engine', listIndex: i, title: label, short: label, meta: m ? m.lang : '', active: !!engine[i].active });
+            }
+            /* the tracks the engine does not list are reached through the Media Node's ?a=N */
+            if (ordered.length > engine.length && audioVariantCapable()) {
+                for (i = engine.length; i < ordered.length; i++) {
+                    out.push({ kind: 'node', ordinal: ordered[i].ordinal, title: ordered[i].title, short: ordered[i].title, meta: ordered[i].lang, active: false });
+                }
             }
         } else if (meta.length >= 2 && audioVariantCapable()) {
             for (i = 0; i < meta.length; i++) {
@@ -5194,7 +5224,7 @@
         /* the engine refused: the same track through the Media Node's ?a=N, reopened at the same second */
         var card = player.card || {};
         var meta = metaInPlayOrder(card.audioMeta || [], player.audioOrdinal || 1);
-        var same = meta.length === player.tracks.length ? meta[option.listIndex] : null;
+        var same = option.listIndex < meta.length ? meta[option.listIndex] : null;
         if (same && audioVariantCapable()) switchAudioNode(same.ordinal, option.title);
         else toast('Телевизор не переключил дорожку');
     }
@@ -5718,8 +5748,66 @@
     var SEEK_DIAG_MAX = 40;
     var RESUME_SEEK_DELAY_MS = 1200;
     var RESUME_SEEK_TRIES = 3;
-    var seekCtl = { busy: false, target: -1, from: 0, queued: -1, sentAt: 0, method: '', buffering: false, retried: false, timer: null, holdTarget: -1, holdUntil: 0 };
+    var seekCtl = { busy: false, target: -1, from: 0, queued: -1, sentAt: 0, method: '', via: '', buffering: false, sawBuffering: false, retried: false, timer: null, holdTarget: -1, holdUntil: 0 };
     var seekSeries = { dir: 0, count: 0, last: 0, pending: false, target: 0, delta: 0, timer: null, osdTimer: null };
+    /* 0.4.15: soft seek recovery. A jump the Orsay / Tizen engine refuses (JumpForward fails while a cold Range
+       of a heavy file buffers) or one that never lands no longer leaves a frozen film: the running stream is
+       reopened at the target second through restartFilmAt (the audio-switch path: no intro, no pre-roll, no ad
+       counters), at most SEEK_RECOVER_MAX times per seek gesture and never twice within SEEK_RECOVER_GAP_MS. */
+    var SEEK_RECOVER_MAX = 2;
+    var SEEK_RECOVER_GAP_MS = 4000;
+    var seekRecover = { gesture: 0, owner: -1, count: 0, at: 0, active: false };
+
+    function seekRecoverReset() {
+        seekRecover.gesture = 0;
+        seekRecover.owner = -1;
+        seekRecover.count = 0;
+        seekRecover.at = 0;
+        seekRecover.active = false;
+    }
+
+    /* a viewer's seek of the running film on a native engine (a plain resume after an audio switch or of
+       «Продолжить просмотр» is not a gesture; the resume of a seek recovery is) */
+    function seekRecoverable(via) {
+        if (via === 'resume' && !seekRecover.active) return false;
+        var kind = nativeSession.kind;
+        if (!kind || kind === 'html5') return false;
+        return !!(player.card && player.phase === 'film' && !player.problem && player.stream && player.stream.url);
+    }
+
+    function seekRecoverTo(target, via, reason) {
+        if (!seekRecoverable(via)) return false;
+        var now = new Date().getTime();
+        if (seekRecover.owner !== seekRecover.gesture) {
+            seekRecover.owner = seekRecover.gesture;
+            seekRecover.count = 0;
+        }
+        if (seekRecover.count >= SEEK_RECOVER_MAX || (seekRecover.at && now - seekRecover.at < SEEK_RECOVER_GAP_MS)) {
+            seekDiag('seek_rec_stop', reason + '|n=' + seekRecover.count);
+            seekRecover.active = false;
+            return false;
+        }
+        seekRecover.count += 1;
+        seekRecover.at = now;
+        seekRecover.active = true;
+        clearTimeout(seekCtl.timer);
+        seekCtl.timer = null;
+        seekCtl.busy = false;
+        seekCtl.queued = -1;
+        /* a jump refused while the stream buffered says nothing about the method: the reopened film tries all */
+        player.seekBad = {};
+        var stream = {};
+        for (var key in player.stream) if (Object.prototype.hasOwnProperty.call(player.stream, key)) stream[key] = player.stream[key];
+        stream.sessionId = player.sessionId;
+        seekDiag('seek_rec', nativeSession.kind + '|' + reason + '|to=' + Math.round(target) + '|n=' + seekRecover.count);
+        toast('Перемотка: переоткрываем поток на ' + formatTime(target));
+        restartFilmAt(stream, target);
+        seekCtl.holdTarget = target;
+        seekCtl.holdUntil = now + SEEK_HOLD_MAX_MS;
+        player.currentTime = target;
+        updateProgress();
+        return true;
+    }
 
     function seekDiag(tag, detail) {
         if (player.seekLogs >= SEEK_DIAG_MAX) return;
@@ -5756,6 +5844,7 @@
         seekCtl.buffering = false;
         seekCtl.retried = false;
         clearTimeout(seekSeries.timer);
+        seekCtl.sawBuffering = false;
         seekSeries.timer = null;
         seekSeries.pending = false;
         seekSeries.dir = 0;
@@ -5797,7 +5886,7 @@
     }
 
     function seekNoteBuffering() {
-        if (seekCtl.busy) seekCtl.buffering = true;
+        if (seekCtl.busy) { seekCtl.buffering = true; seekCtl.sawBuffering = true; }
     }
 
     function seekLanded(sec) {
@@ -5806,6 +5895,8 @@
         seekDiag('seek_ok', seekCtl.method + '|to=' + Math.round(seekCtl.target) + '|at=' + Math.round(sec) + '|t=' + (new Date().getTime() - seekCtl.sentAt));
         seekCtl.busy = false;
         seekCtl.buffering = false;
+        if (seekCtl.method && player.seekBad[seekCtl.method]) delete player.seekBad[seekCtl.method];   /* it lands again */
+        seekRecover.active = false;
         if (seekCtl.queued >= 0) {
             var next = seekCtl.queued;
             seekCtl.queued = -1;
@@ -5826,16 +5917,21 @@
         var at = player.engineTime || 0;
         var moved = Math.abs(at - seekCtl.from) > SEEK_TOLERANCE + (now - seekCtl.sentAt) / 1000;
         seekDiag('seek_miss', seekCtl.method + '|to=' + Math.round(seekCtl.target) + '|at=' + Math.round(at) + '|moved=' + (moved ? 1 : 0));
-        if (!moved && seekCtl.method) player.seekBad[seekCtl.method] = true;
+        /* 0.4.15: a jump that buffered (a cold Range, a dropped connection) does not mark its method bad for the film */
+        if (!moved && seekCtl.method && !seekCtl.sawBuffering) player.seekBad[seekCtl.method] = true;
         seekCtl.busy = false;
         var queued = seekCtl.queued;
         seekCtl.queued = -1;
         if (queued >= 0) { seekDispatch(queued, 'queue', false); return; }
         if (!moved && !seekCtl.retried && seekMethodsLeft() > 0) { seekDispatch(seekCtl.target, 'retry', true); return; }
+        if (!moved && seekRecoverTo(seekCtl.target, seekCtl.via, 'stuck')) return;
         seekCtl.holdTarget = -1;
         player.currentTime = at;
         updateProgress();
-        if (!moved) toast('Телевизор не перемотал этот поток');
+        if (!moved) {
+            seekRecover.active = false;
+            toast('Телевизор не перемотал этот поток');
+        }
     }
 
     /* One absolute seek for every input: the remote series, the ▲ cursor, a click / drag on the timeline, the HUD
@@ -5843,6 +5939,11 @@
     function seekTo(target, via) {
         if (!seekable()) return false;
         target = seekClamp(target);
+        if (via !== 'resume') {
+            /* 0.4.15: a new seek gesture of the viewer: a fresh seek-recovery budget */
+            seekRecover.gesture += 1;
+            seekRecover.active = false;
+        }
         var ok = true;
         if (seekCtl.busy) {
             seekCtl.queued = target;
@@ -5880,16 +5981,22 @@
         if (!res.ok) {
             seekCtl.holdTarget = -1;
             player.currentTime = from;
+            /* 0.4.15: no frozen film: the same stream reopens at the target (bounded), else an honest message */
+            if (seekRecoverTo(target, via, 'refused')) return true;
+            seekCtl.busy = false;
+            seekRecover.active = false;
             if (via !== 'resume') toast('Перемотка недоступна для этого потока');
             return false;
         }
         if (res.sync) { player.engineTime = target; return true; }
         seekCtl.busy = true;
         seekCtl.retried = !!isRetry;
+        if (!isRetry) seekCtl.via = via;
         seekCtl.target = target;
         seekCtl.from = from;
         seekCtl.method = res.method;
         seekCtl.buffering = false;
+        seekCtl.sawBuffering = false;
         seekCtl.sentAt = new Date().getTime();
         clearTimeout(seekCtl.timer);
         seekCtl.timer = setTimeout(seekWatchdog, SEEK_CONFIRM_MS);
@@ -9163,6 +9270,7 @@
         if (typeof continueRestart === 'function') continueRestart();
         player.seekBad = {};
         player.seekLogs = 0;
+        seekRecoverReset();
         player.fwdErrLogged = false;
         player.streamDone = false;
         player.streamError = null;
