@@ -44,7 +44,7 @@ def _run(tmp_path, name, source):
 
 # ------------------------------------------------------------------ version / assets ---------------------------
 def test_version_is_0413_and_the_tv_lite_cache_busters_move():
-    assert __version__ == '0.4.16'
+    assert __version__ == '0.4.17'
     html = _read('index.html')
     assert 'tv-lite.js?v=47' in html and 'tv-lite.css?v=47' in html and 'v=46' not in html and 'v=45' not in html and 'v=44' not in html
 

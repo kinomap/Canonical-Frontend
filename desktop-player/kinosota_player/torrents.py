@@ -645,7 +645,7 @@ class TorrentPage(QWidget):
         self.list_generation = self.detail_generation = 0
         self.loaded = False
         self.item = self.view = None
-        self.selected_id = self.lang = self.season = self.episode = None
+        self.selected_id = self.preferred_quality = self._pinned_source_id = self.lang = self.season = self.episode = None
         self.audio_track = self.audio_dialog = None  # 0.2.0: the dialog's start track, the open dialog.
         self.busy, self.hint, self.load_failed = '', '', False
         self.poll = QTimer(self)
@@ -1138,7 +1138,8 @@ class TorrentPage(QWidget):
                                              'poster', 'rating', 'overview')}
         self.meta, self.meta_loaded, self.backdrop_url = {}, False, ''
         self.view, self.load_failed, self.busy, self.hint = None, False, '', ''
-        self.selected_id = prefs.get('source_id') or None
+        self.selected_id = self._pinned_source_id = prefs.get('source_id') or None
+        self.preferred_quality = None
         self.lang = prefs.get('audio_lang') if prefs.get('audio_lang') in LANGUAGES else None
         self.audio_track = None
         tv = row.get('kind') == 'tv' and type(prefs.get('season')) is int and type(prefs.get('episode')) is int
@@ -1223,6 +1224,7 @@ class TorrentPage(QWidget):
             self.load_failed = False
             if changed:
                 self.ensure_episode()
+                self.follow_episode(from_refresh=True)
                 self.render()
             delay = poll_delay(self.view, self.selected())
             if delay is not None:
@@ -1363,6 +1365,8 @@ class TorrentPage(QWidget):
             self.prepare(source)
 
     def pick_quality(self, quality):
+        self.preferred_quality = quality
+        self._pinned_source_id = None
         selected = self.selected()
         if not selected or selected.get('quality') != quality:
             options = [s for s in self.sources() if s.get('quality') == quality and s.get('state') != 'failed']
@@ -1372,19 +1376,33 @@ class TorrentPage(QWidget):
     def pick_language(self, language):
         self.lang = language
         self.audio_track = None  # A language click starts with that language's first track again.
+        self._pinned_source_id = None
         selected = self.selected()
         if not selected or language not in (selected.get('languages') or []):
             options = [s for s in self.sources() if language in (s.get('languages') or []) and s.get('state') != 'failed']
-            self.choose(best_source(options, quality=(selected or {}).get('quality'), episode=self.current_episode()))
+            self.choose(best_source(options, quality=self.preferred_quality or (selected or {}).get('quality'),
+                                    episode=self.current_episode()))
         self.render()
 
-    def follow_episode(self):
+    def follow_episode(self, from_refresh=False):
         episode, selected = self.current_episode(), self.selected()
-        if not episode or not selected or has_episode(selected, episode):
+        if not episode or not selected:
             return
+        if from_refresh and selected.get('state') in ('candidate', 'queued', 'loading'):
+            return
+        has_cur = has_episode(selected, episode)
+        if has_cur:
+            if self.picked_audio_track():
+                return
+            if self.selected_id is None or (self._pinned_source_id and self.selected_id == self._pinned_source_id):
+                return
         options = [s for s in self.sources() if s.get('state') == 'ready' and has_episode(s, episode)]
-        alternative = best_source(options, quality=selected.get('quality'), language=self.audio_language())
-        if alternative:
+        alternative = best_source(options, quality=self.preferred_quality or selected.get('quality'),
+                                  language=self.lang or self.audio_language())
+        if alternative and alternative.get('source_id') != selected.get('source_id'):
+            if not has_cur:
+                self.audio_track = None
+                self._pinned_source_id = None
             self.selected_id = alternative.get('source_id')
 
     def pick_season(self, index):
@@ -1392,6 +1410,7 @@ class TorrentPage(QWidget):
         if type(value) is not int:
             return
         self.season = value
+        self._pinned_source_id = None
         own = [e for s, e in _episodes(self.selected()) if s == value]
         known = [e for s, e in self.known_episodes() if s == value]
         self.episode = own[0] if own else (known[0] if known else 1)
@@ -1403,6 +1422,7 @@ class TorrentPage(QWidget):
         if type(value) is not int or value < 1:
             return
         self.episode = value
+        self._pinned_source_id = None
         self.follow_episode()
         self.render()
 
