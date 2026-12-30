@@ -97,6 +97,7 @@ const messages: Record<string, string> = {
   invalid_jackett_response: 'Jackett вернул неожиданный ответ. Форма сохранена: повторите сохранение или обновите форму.',
   upstream_tracker_unreachable: 'Трекер сейчас не отвечает (Error 522 / источник недоступен). Проверьте доступность сайта трекера или рабочее зеркало.',
   cloudflare_challenge: 'Сайт закрыт проверкой Cloudflare / требуется FlareSolverr или прокси.',
+  proxy_error: 'Ошибка соединения с прокси (прокси недоступен или отклонил подключение) — это не Cloudflare. Проверьте прокси трекера.',
   captcha_required: 'Введите символы с новой картинки и нажмите «Сохранить / продолжить настройку». Если вход снова не удастся, проверьте логин и пароль.',
   connection_field_locked: 'Адреса и прокси трекера задаются его проверенным определением в Jackett.',
   indexer_not_found: 'Индексатор не найден в Jackett. Обновите список.',
@@ -108,6 +109,7 @@ const messages: Record<string, string> = {
 }
 const checkMessages: Record<string, string> = {
   cloudflare_403: 'Cloudflare 403 — сайт закрыт проверкой Cloudflare',
+  proxy_error: 'Ошибка соединения с прокси — не Cloudflare. Проверьте прокси трекера',
   auth_failed: 'Ошибка авторизации на трекере',
   captcha_required: 'Ошибка авторизации: трекер требует ввести капчу',
   timeout: 'Timeout — трекер не ответил вовремя',
@@ -661,6 +663,8 @@ defineExpose({ reloadInstances })
       </div>
       <p v-if="observed" class="jackett-count" role="status">Подключено индексаторов: <strong>{{ connected }}</strong><span v-if="query.trim()"> · Найдено по фильтру: {{ matched.length }} <button type="button" :disabled="busy" @click="query = ''; page = 1">Сбросить поиск</button></span><button v-if="connected" type="button" class="jackett-check-all" :disabled="busy || checkingAll || serviceBusy" @click="checkAll">{{ checkingAll ? 'Проверка…' : 'Проверить все' }}</button></p>
       <p v-if="observed" class="jackett-meta">Состояние Jackett: {{ observed }}. Статус — результат реального поиска через Jackett по каждому трекеру (сохранение настроек тоже подтверждается таким поиском); результаты старше 30 минут перепроверяются автоматически. Рабочие трекеры сами используются поиском раздач; трекер с ошибкой проверки исключается из него до успешной проверки (не дольше 24 ч). Это не проверка воспроизведения.</p>
+      <p v-if="proxyRouting === 'egress'" class="jackett-meta" role="status" data-proxy-routing="egress">Прокси-контур: Jackett и FlareSolverr изолированы через маршрутизатор (без split-IP).</p>
+      <p v-else-if="proxyRouting === 'egress_legacy'" class="jackett-warning" role="note" data-proxy-routing="egress_legacy">Прокси-контур: FlareSolverr ещё не изолирован (split-IP). Обновите список или примените прокси любого трекера — он будет переведён на шлюз маршрутизатора.</p>
       <ul class="jackett-list" aria-label="Индексаторы">
         <li v-for="row in visible" :key="row.id">
           <div class="jackett-row-main">

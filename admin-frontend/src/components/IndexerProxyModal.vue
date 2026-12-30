@@ -10,6 +10,8 @@ type ProxyView = { id: string; name: string | null; protocol: string; host: stri
 type Binding = { mode: 'direct' } | ({ mode: 'proxy' } & ProxyView)
 type CheckView = { ok: boolean; status: string; exit_ip: string | null; country_code: string | null; country_name: string | null; region: string | null; city: string | null; flag: string | null; latency_ms: number | null; error_code: string | null }
 type Tab = 'direct' | 'new' | 'saved'
+// 0.6.9: end-to-end route probe (router health, scoped exit IP vs DIRECT, one tracker request). Never secrets.
+type ProbeView = { mode: 'proxy' | 'direct'; exit_ip?: string | null; direct_exit_ip?: string | null; routed_via_proxy?: boolean; country_code?: string | null; flag?: string | null; proxy_routing?: string | null; solver_isolated?: boolean; route?: string | null; tracker_host?: string | null; tracker_http_status?: number | null; cf_challenge_detected?: boolean; proxy_error_code?: string | null; tracker_error_code?: string | null; latency_ms?: number | null }
 
 const props = defineProps<{ instance: string; indexer: { id: string; name: string; configured?: boolean; proxy?: Binding | null }; routing?: string | null }>()
 const emit = defineEmits<{ (e: 'close'): void; (e: 'saved', binding: Binding): void }>()
@@ -33,6 +35,8 @@ const needsReplace = ref(false)
 const confirmDelete = ref<ProxyView | null>(null)
 const geoip = ref(true)
 const loaded = ref(false)
+const probe = ref<ProbeView | null>(null)
+const probing = ref(false)
 
 const messages: Record<string, string> = {
   invalid_proxy: 'Не удалось разобрать прокси. Форматы: host:port, host:port:login:password, login:password@host:port или схема://login:password@host:port.',
@@ -54,6 +58,12 @@ const messages: Record<string, string> = {
   jackett_unavailable: 'Jackett не отвечает. Повторите позже.',
   instance_not_found: 'Поисковый сервис не найден.',
   invalid_proxy_binding: 'Некорректный запрос привязки.',
+  proxy_error: 'Ошибка соединения с прокси (прокси недоступен или отклонил подключение) — это не Cloudflare.',
+  proxy_unavailable: 'Прокси этого трекера сейчас непригоден (повреждён или не загружен): запросы трекера заблокированы, напрямую не уходят.',
+  route_not_loaded: 'Маршрутизатор ещё не применил эту привязку. Повторите проверку через несколько секунд.',
+  probe_in_progress: 'Проверка маршрута этого трекера уже идёт.',
+  probe_timeout: 'Проверка маршрута не уложилась во время. Повторите позже.',
+  tracker_unreachable: 'Трекер не ответил через этот маршрут.',
 }
 function failure(e: any) {
   if (e?.response?.status === 403) return 'Нужны права администратора.'
@@ -66,6 +76,22 @@ function latency(ms: number | null) { return typeof ms === 'number' ? `${ms} м�
 const currentText = computed(() => current.value.mode === 'proxy' ? `${current.value.flag || '🌐'} ${current.value.exit_ip || current.value.host} · ${place(current.value)}` : 'DIRECT — напрямую с VPS 1')
 function reset() { error.value = ''; notice.value = ''; needsReplace.value = false }
 function select(next: Tab) { tab.value = next; reset(); confirmDelete.value = null }
+
+async function runProbe() {
+  reset(); probing.value = true
+  try {
+    const { data } = await axios.post(`${base}/instances/${encodeURIComponent(props.instance)}/indexers/${encodeURIComponent(props.indexer.id)}/proxy/probe`, {}, { ...auth(), timeout: 60000 })
+    probe.value = data?.probe || null
+  } catch (e: any) { error.value = failure(e) } finally { probing.value = false }
+}
+const probeVerdict = computed(() => {
+  const p = probe.value
+  if (!p) return ''
+  if (p.proxy_error_code) return reasonText(p.proxy_error_code)
+  if (p.mode === 'proxy') return p.routed_via_proxy ? 'Маршрут подтверждён: трекер и FlareSolverr выходят через прокси' : 'Выход через прокси не подтверждён'
+  return 'DIRECT: трекер идёт напрямую с VPS 1'
+})
+const probeOk = computed(() => !!probe.value && !probe.value.proxy_error_code && (probe.value.mode === 'direct' || !!probe.value.routed_via_proxy))
 
 async function loadPool() {
   try {
@@ -167,6 +193,19 @@ defineExpose({ tab, pool, chosen, error, notice })
         <button type="button" role="tab" :aria-selected="tab === 'saved'" :class="{ active: tab === 'saved' }" @click="select('saved')">Сохранённые <span class="ipx-count">{{ pool.length }}</span></button>
       </nav>
       <p v-if="routing === 'other'" class="ipx-warn" role="note">У этого экземпляра Jackett задан собственный прокси. При первом применении его можно заменить маршрутизатором torrent-egress-proxy.</p>
+      <p v-else-if="routing === 'egress_legacy'" class="ipx-warn" role="note">FlareSolverr этого экземпляра ещё не изолирован (split-IP): при первом применении прокси он будет переведён на шлюз маршрутизатора.</p>
+      <div class="ipx-probe">
+        <button type="button" :disabled="probing || busy" @click="runProbe">{{ probing ? 'Проверяем маршрут…' : 'Проверить маршрут' }}</button>
+        <div v-if="probe" :class="['ipx-result', probeOk ? 'ok' : 'bad']" role="status" data-probe>
+          <strong>{{ probeVerdict }}</strong>
+          <span v-if="probe.exit_ip"><span class="ipx-flag">{{ probe.flag || '🌐' }}</span> выход {{ probe.exit_ip }}<template v-if="probe.country_code"> · {{ probe.country_code }}</template></span>
+          <span v-if="probe.mode === 'proxy' && probe.direct_exit_ip" class="ipx-muted">VPS 1: {{ probe.direct_exit_ip }}</span>
+          <span>FlareSolverr: {{ probe.solver_isolated ? 'изолирован (тот же маршрут)' : 'не изолирован' }}</span>
+          <span v-if="probe.tracker_http_status">Трекер: HTTP {{ probe.tracker_http_status }}<template v-if="probe.cf_challenge_detected"> · проверка Cloudflare</template></span>
+          <span v-else-if="probe.tracker_error_code" class="ipx-muted">{{ reasonText(probe.tracker_error_code) }}</span>
+          <span class="ipx-muted">{{ latency(probe.latency_ms ?? null) }}</span>
+        </div>
+      </div>
 
       <div v-if="tab === 'direct'" class="ipx-body">
         <p>Трекер будет работать напрямую с IP-адреса VPS 1, как раньше. Сохранённые прокси останутся в списке.</p>
@@ -184,6 +223,7 @@ defineExpose({ tab, pool, chosen, error, notice })
           <label class="ipx-label" for="ipx-line">Прокси</label>
           <input id="ipx-line" v-model.trim="line" type="text" autocomplete="off" spellcheck="false" maxlength="1024" placeholder="host:port:login:password или socks5://login:password@host:port" />
           <small>Форматы: host:port · host:port:login:password · login:password@host:port · http/https/socks4/socks5://login:password@host:port. Тип из строки важнее переключателя.</small>
+          <small>Для Cloudflare-трекеров (RuTracker, 1337x) нужен sticky residential-прокси: один IP на всю сессию. Ротация IP между запросами сбрасывает cf_clearance.</small>
         </div>
         <div class="ipx-field">
           <label class="ipx-label" for="ipx-name">Название (необязательно)</label>
@@ -250,6 +290,9 @@ defineExpose({ tab, pool, chosen, error, notice })
 .ipx-seg{display:flex;gap:6px;flex-wrap:wrap}.ipx-seg button{border:1px solid var(--ui-border,#39404b);border-radius:8px;padding:6px 14px;background:transparent;color:inherit;cursor:pointer}
 .ipx-seg button.active{border-color:#6c5ce7;background:rgba(108,92,231,.22);color:#fff}
 .ipx-actions{display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;margin-top:4px}
+.ipx-probe{display:flex;flex-direction:column;gap:8px;margin:4px 0 8px}
+.ipx-probe>button{align-self:flex-start;border:1px solid var(--ui-border,#39404b);border-radius:8px;padding:6px 12px;background:rgba(255,255,255,.04);color:inherit;cursor:pointer;font-weight:600}
+.ipx-probe .ipx-result{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center}
 .ipx-actions button,.ipx-row-actions button,.ipx-confirm button,.ipx-error button{border:1px solid var(--ui-border,#39404b);border-radius:8px;padding:8px 14px;background:rgba(255,255,255,.04);color:inherit;cursor:pointer;font-weight:600}
 button.primary{background:#6c5ce7;border-color:#6c5ce7;color:#fff}button.danger{border-color:#c2474f;color:#ff9aa0}button:disabled{opacity:.5;cursor:not-allowed}
 .ipx-result{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:8px;background:rgba(255,255,255,.04)}.ipx-result.ok{border-left:3px solid #2ecc71}.ipx-result.bad{border-left:3px solid #e74c3c}
