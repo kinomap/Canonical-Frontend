@@ -12,6 +12,23 @@ from .motion import smooth
 # Below the artwork: two title lines and the year / kind line (ends 58 px under the poster), then 8 px of air.
 TEXT_H = 74
 
+# 0.4.16: unified honest poster quality labels matching tv-lite (4K / FHD / HD / SD); unknown or empty -> no badge.
+QUALITY_BADGES = {
+    '2160p': '4K', '4k': '4K', 'uhd': '4K',
+    '1080p': 'FHD', 'fhd': 'FHD',
+    '720p': 'HD', 'hd': 'HD',
+    '480p': 'SD', 'sd': 'SD',
+}
+
+
+def quality_badge(movie):
+    """Honest short quality badge for a desktop poster card: 4K / FHD / HD / SD or '' (never invented)."""
+    if not isinstance(movie, dict):
+        return ''
+    raw = movie.get('max_quality') if movie.get('_source') == 'tmdb' else (movie.get('max_quality') or movie.get('quality'))
+    key = ''.join(str(raw or '').split()).lower()
+    return QUALITY_BADGES.get(key, '')
+
 class Posters:
     def __init__(self, view, origin, size=(440,660)):
         self.view=view;self.origin=origin;self.size=size;self.cache=OrderedDict();self.pending={}
@@ -66,7 +83,7 @@ def meta_text(movie,language='ru'):
     parts=[str(movie.get('year'))] if movie.get('year') else []
     if movie.get('_series'):parts.append(translate('Сериал',language))  # 0.2.3: KINOSOTA Telegram series.
     elif movie.get('_source')=='tmdb':parts.append(translate('Сериал' if movie.get('kind')=='tv' else 'Торрент',language))
-    elif movie.get('quality'):parts.append(str(movie.get('quality')))
+    elif quality_badge(movie) or movie.get('quality'):parts.append(quality_badge(movie) or str(movie.get('quality')))
     return ' · '.join(parts)
 
 def device_ratio(p):
@@ -125,6 +142,21 @@ class TileDelegate(QStyledItemDelegate):
     @staticmethod
     def badge(p,rect,rating,size=10):
         p.setPen(QPen(QColor('#806624'),1));p.setBrush(QColor('#10151e'));p.drawRoundedRect(crisp(rect,1),6,6);p.setPen(QColor('#ffdc6c'));p.setFont(QFont('Manrope',size,QFont.Weight.Bold));p.drawText(rect,Qt.AlignmentFlag.AlignCenter,f'{float(rating):.1f}')
+    @staticmethod
+    def quality_pill(p,left,bottom,max_width,label,small=False,align_right=False,center_y=None):
+        """Compact dark-glass quality badge (4K / FHD / HD / SD), sized to the actual glyph width."""
+        font=QFont('Manrope',7 if small else 8,QFont.Weight.Bold);p.setFont(font)
+        pad=10 if small else 14;height=18 if small else 22
+        width=min(max(28 if small else 36,p.fontMetrics().horizontalAdvance(label)+pad),max(28,int(max_width)))
+        x=left-width if align_right else left
+        y=(center_y-height/2) if center_y is not None else (bottom-height)
+        rect=QRectF(x,y,width,height)
+        if label=='4K':border,text=QColor('#c99d2e'),QColor('#ffd95a')
+        elif label=='FHD':border,text=QColor('#5c7fa3'),QColor('#eaf2ff')
+        else:border,text=QColor('#465466'),QColor('#cfd8e3')
+        p.setPen(QPen(border,1));p.setBrush(QColor(11,17,24,220));p.drawRoundedRect(crisp(rect,1),5,5)
+        p.setPen(text);p.drawText(rect,Qt.AlignmentFlag.AlignCenter,label)
+        return width
     def paint(self,p,option,index):
         movie=index.data(Qt.ItemDataRole.UserRole) or {}
         if getattr(self.parent(),'list_mode',False):return self.paint_row(p,option,movie)
@@ -137,10 +169,14 @@ class TileDelegate(QStyledItemDelegate):
         if selected:
             p.fillRect(poster,QColor(0,0,0,75));c=poster.center();p.setPen(QPen(QColor('#ffcc32'),1));p.setBrush(QColor('#090e12'));p.drawEllipse(c,27,27)
             p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor('#ffffff'));p.drawPolygon(QPolygonF([QPointF(c.x()-6,c.y()-10),QPointF(c.x()-6,c.y()+10),QPointF(c.x()+12,c.y())]))
+        small=width<120  # Smallest windows: badges must not hide the artwork.
         rating=movie.get('rating')
         if rating:
-            small=width<120  # Smallest windows: the badge must not hide the artwork.
             self.badge(p,QRectF(poster.right()-(36 if small else 46),poster.top()+(6 if small else 8),30 if small else 38,20 if small else 26),rating,8 if small else 10)
+        qlabel=quality_badge(movie)
+        if qlabel:
+            pad=6 if small else 8
+            self.quality_pill(p,poster.left()+pad,poster.bottom()-pad,width-pad*2,qlabel,small=small)
         if bookmarkable(movie):self.ribbon(p,bookmark_rect(option.rect),bool(movie.get('_saved')))
         line=2 if selected else 1
         p.setClipping(False);p.setPen(QPen(QColor('#ffd34d' if selected else '#303943'),line));p.setBrush(Qt.BrushStyle.NoBrush);p.drawRoundedRect(crisp(poster,line),10-line/2,10-line/2)
@@ -156,7 +192,7 @@ class TileDelegate(QStyledItemDelegate):
             p.drawText(QRectF(r.left(),poster.bottom()+6+i*17,width,18),Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter,metrics.elidedText(text,Qt.TextElideMode.ElideRight,maxw))
         p.setPen(QColor('#9faebe'));p.setFont(QFont('Manrope',8));p.drawText(QRectF(r.left(),poster.bottom()+41,width,17),Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter,meta_text(movie,getattr(self.parent(),'language','ru')));p.restore()
     def paint_row(self,p,option,movie):
-        """List view: thumbnail, title, year · quality, rating on the right."""
+        """List view: thumbnail, title, year · quality, quality badge + rating on the right."""
         r=QRectF(option.rect).adjusted(8,5,-8,-5);thumb=QRectF(r.left(),r.top(),r.height()/1.5,r.height())
         selected=bool(option.state & (QStyle.StateFlag.State_Selected|QStyle.StateFlag.State_MouseOver|QStyle.StateFlag.State_HasFocus))
         p.save();render_hints(p)
@@ -164,11 +200,15 @@ class TileDelegate(QStyledItemDelegate):
         row=crisp(QRectF(option.rect).adjusted(2,2,-2,-2),line);p.setPen(QPen(QColor('#ffd34d') if selected else QColor('#1d262e'),line));p.setBrush(QColor('#0d151b') if selected else QColor('#0a1116'));p.drawRoundedRect(row,10,10)
         clip=QPainterPath();clip.addRoundedRect(thumb,6,6);p.setClipPath(clip);self.artwork(p,thumb,movie,0);p.setClipping(False)
         if bookmarkable(movie):self.ribbon(p,bookmark_rect(option.rect,True),bool(movie.get('_saved')))
-        text_left=thumb.right()+16;right=r.right()-(64 if movie.get('rating') else 8)
+        text_left=thumb.right()+16;right=r.right()-(54 if movie.get('rating') else 8)
+        qlabel=quality_badge(movie)
+        if qlabel:
+            pill_w=self.quality_pill(p,right,r.bottom(),64,qlabel,small=False,align_right=True,center_y=r.center().y())
+            right-=pill_w+10
         p.setPen(QColor('#f3f5f7'));p.setFont(QFont('Manrope',11,QFont.Weight.DemiBold));metrics=p.fontMetrics()
         title=movie_title(movie,getattr(self.parent(),'title_language','ru'))
-        p.drawText(QRectF(text_left,r.top()+r.height()/2-24,right-text_left,24),Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter,metrics.elidedText(title,Qt.TextElideMode.ElideRight,int(right-text_left)))
-        p.setPen(QColor('#9faebe'));p.setFont(QFont('Manrope',9));p.drawText(QRectF(text_left,r.top()+r.height()/2+2,right-text_left,20),Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter,meta_text(movie,getattr(self.parent(),'language','ru')))
+        p.drawText(QRectF(text_left,r.top()+r.height()/2-24,max(1,right-text_left),24),Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter,metrics.elidedText(title,Qt.TextElideMode.ElideRight,max(1,int(right-text_left))))
+        p.setPen(QColor('#9faebe'));p.setFont(QFont('Manrope',9));p.drawText(QRectF(text_left,r.top()+r.height()/2+2,max(1,right-text_left),20),Qt.AlignmentFlag.AlignLeft|Qt.AlignmentFlag.AlignVCenter,meta_text(movie,getattr(self.parent(),'language','ru')))
         if movie.get('rating'):self.badge(p,QRectF(r.right()-46,r.center().y()-13,38,26),movie['rating'])
         p.restore()
 
