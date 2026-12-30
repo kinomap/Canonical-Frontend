@@ -44,17 +44,17 @@ def _node(script):
 
 # ------------------------------------------------------------------ version ------------------------------------
 def test_version_and_cache_buster():
-    assert '__version__ = "0.4.15"' in INIT and __version__ == '0.4.15'
-    assert 'tv-lite.js?v=46' in HTML and 'tv-lite.css?v=46' in HTML and 'mascot.png?v=46' in HTML
-    assert 'bg-soti.jpg?v=46' in CSS and 'mascot.png?v=46' in CSS
-    assert 'v=45' not in HTML and 'v=45' not in CSS
+    assert '__version__ = "0.4.16"' in INIT and __version__ == '0.4.16'
+    assert 'tv-lite.js?v=47' in HTML and 'tv-lite.css?v=47' in HTML and 'mascot.png?v=47' in HTML
+    assert 'bg-soti.jpg?v=47' in CSS and 'mascot.png?v=47' in CSS
+    assert 'v=46' not in HTML and 'v=46' not in CSS and 'v=45' not in HTML and 'v=45' not in CSS
 
 
 # ------------------------------------------------------------------ 1. honest quality badges -------------------
 def test_no_invented_quality_on_the_card_mappers():
     cards = _between('    function movieCard(', '    function mapList(')
     assert "quality: '4K'" not in cards and "quality: 'FHD'" not in cards and "'1080p'" not in cards.split('function movieCard')[1]
-    assert 'quality: qualityBadgeOf(movie.quality || movie.max_quality),' in cards
+    assert 'quality: qualityBadgeOf(movie.max_quality || movie.quality),' in cards
     assert 'quality: qualityBadgeOf(series.max_quality || series.quality),' in cards
     assert 'quality: qualityBadgeOf(item.max_quality),' in cards
     # an empty badge is never drawn
@@ -72,19 +72,19 @@ function catalogRefOf() { return null; }
 function libraryRefOf() { return null; }
 function genreNamesFromIds() { return []; }
 ''' + block + '''
-var raw = ['2160p', '1080p', '720p', '480p', null, '', undefined, 'garbage', '4K', ' 1080P ', 'FHD'];
+var raw = ['2160p', '1080p', '720p', '480p', null, '', undefined, 'garbage', '4K', ' 1080P ', 'FHD', 'HD', 'SD'];
 var out = { map: raw.map(qualityBadgeOf) };
-out.torrent = [{ max_quality: '2160p' }, { max_quality: '1080p' }, { max_quality: '720p' }, { max_quality: null }, {}].map(function (x) {
+out.torrent = [{ max_quality: '2160p' }, { max_quality: '1080p' }, { max_quality: '720p' }, { max_quality: '480p' }, { max_quality: null }, {}].map(function (x) {
     x.kind = 'movie'; x.tmdb_id = 1; x.title = 't'; return torrentCard(x).quality; });
 out.series = [{ max_quality: '2160p' }, { quality: '720p' }, { max_quality: null }, {}].map(function (x) { x.id = 1; x.title = 's'; return seriesCard(x).quality; });
-out.movie = [{ quality: '1080p' }, { max_quality: '2160p' }, { quality: null }, {}].map(function (x) { x.id = 1; x.title = 'm'; return movieCard(x).quality; });
+out.movie = [{ quality: '1080p' }, { quality: 'HD', max_quality: '1080p' }, { quality: 'HD', max_quality: '480p' }, { max_quality: '2160p' }, { quality: null }, {}].map(function (x) { x.id = 1; x.title = 'm'; return movieCard(x).quality; });
 process.stdout.write(JSON.stringify(out));
 '''
     r = _node(script)
-    assert r['map'] == ['4K', '1080p', '720p', '480p', '', '', '', '', '4K', '1080p', '1080p']
-    assert r['torrent'] == ['4K', '1080p', '720p', '', '']
-    assert r['series'] == ['4K', '720p', '', '']
-    assert r['movie'] == ['1080p', '4K', '', '']
+    assert r['map'] == ['4K', 'FHD', 'HD', 'SD', '', '', '', '', '4K', 'FHD', 'FHD', 'HD', 'SD']
+    assert r['torrent'] == ['4K', 'FHD', 'HD', 'SD', '', '']
+    assert r['series'] == ['4K', 'HD', '', '']
+    assert r['movie'] == ['FHD', 'FHD', 'SD', '4K', '', '']
 
 
 @needs_node

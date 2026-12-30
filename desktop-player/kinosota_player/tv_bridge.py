@@ -429,6 +429,7 @@ class TvBridge:
         self.buffer = MediaBuffer(self)
         self.diag = DiagLog()
         self._media_roles = OrderedDict()   # media id -> warm role ('ad' / 'film') for the bridge HTTP log
+        self._media_upstream_status = OrderedDict()   # 0.4.16: media id -> last upstream HTTP status (e.g. 401/403)
         self._lock_pin = threading.Lock()
         self._pin = ''
         self._pin_used = False
@@ -588,6 +589,8 @@ class TvBridge:
     def drop_streams(self):
         """Cancel every running media transfer and free the RAM pre-fetch (sign-out, key reset, stop)."""
         self.buffer.clear()
+        with self._lock_pin:
+            self._media_upstream_status.clear()
         with self._lock:
             self._drop_epoch += 1
             streams = list(self._streams)
@@ -639,6 +642,20 @@ class TvBridge:
     def media_role(self, media_id):
         with self._lock_pin:
             return self._media_roles.get(media_id)
+
+    def remember_media_status(self, media_id, status):
+        """0.4.16: remember the latest upstream HTTP status for a media id so StreamRecovery spots 401/403."""
+        if not media_id or not isinstance(status, int) or status <= 0:
+            return
+        with self._lock_pin:
+            self._media_upstream_status[media_id] = status
+            self._media_upstream_status.move_to_end(media_id)
+            while len(self._media_upstream_status) > 32:
+                self._media_upstream_status.popitem(last=False)
+
+    def media_upstream_status(self, media_id):
+        with self._lock_pin:
+            return self._media_upstream_status.get(media_id, 0)
 
     def diag_text(self):
         """``bridge.diag`` as a plain-text timeline for the "Copy TV log" button (no URLs, no tokens)."""
@@ -1064,7 +1081,9 @@ def _make_handler(bridge):
                 return self._send(403, {'detail': dict(PAIRING_REQUIRED)}, cors=True)
             if path == 'bridge/warm/status' and self.command == 'GET':
                 media_id = dict(parse_qsl(query)).get('media_id', '')
-                return self._send(200, bridge.buffer.status(media_id), cors=True)
+                snapshot = dict(bridge.buffer.status(media_id))
+                snapshot['upstream_status'] = bridge.media_upstream_status(media_id)
+                return self._send(200, snapshot, cors=True)
             if path == 'bridge/diag' and self.command == 'GET':
                 return self._send(200, {'events': bridge.diag.events()}, cors=True)
             if self.command != 'POST':
@@ -1402,6 +1421,8 @@ def _make_handler(bridge):
                 bridge._open_stream(response, sock=self.connection)
                 try:
                     status = response.status_code
+                    if entry is not None:
+                        bridge.remember_media_status(entry.media_id, status)
                     if status != 206:
                         if status in TAIL_TRANSIENT:
                             continue
@@ -1411,12 +1432,12 @@ def _make_handler(bridge):
                         return current   # never splice foreign bytes into the promised body
                     # 0.4.9: a break after the first byte is resumed with Range as well (same file only).
                     return self._pump_resumable(response, url, current, end, total, response.headers.get('etag'),
-                                                entry=entry)
+                                                entry=entry, media_id=entry.media_id if entry is not None else None)
                 finally:
                     bridge._close_stream(response)
             return current
 
-        def _pump_resumable(self, response, url, start, end, total, etag, entry=None):
+        def _pump_resumable(self, response, url, start, end, total, etag, entry=None, media_id=None):
             """Write node bytes ``start..end`` to the TV from ``response``. When the node connection breaks before
             ``end`` (timeout, reset, short body) the rest is asked with Range and spliced into the same answer;
             the TV never sees a silent cut. Returns the first byte not delivered (``end + 1`` when complete).
@@ -1454,7 +1475,7 @@ def _make_handler(bridge):
                         resumes += 1
                         if epoch != bridge._drop_epoch:
                             return current
-                        following = self._open_continuation(url, current, end, total, etag)
+                        following = self._open_continuation(url, current, end, total, etag, media_id=media_id)
                     if source is not response:
                         bridge._close_stream(source)
                     source, resumed_at = following, current
@@ -1463,7 +1484,7 @@ def _make_handler(bridge):
                 if source is not response:
                     bridge._close_stream(source)
 
-        def _open_continuation(self, url, current, end, total, etag):
+        def _open_continuation(self, url, current, end, total, etag, media_id=None):
             """The node answer for bytes ``current..end`` when it is the exact continuation of the same file."""
             http = bridge._http
             if http is None:
@@ -1478,6 +1499,8 @@ def _make_handler(bridge):
             except httpx.HTTPError:
                 return None
             bridge._open_stream(following, sock=self.connection)
+            if media_id:
+                bridge.remember_media_status(media_id, following.status_code)
             match = CONTENT_RANGE_RE.match((following.headers.get('content-range') or '').strip())
             same = (following.status_code == 206 and match is not None and int(match.group(1)) == current
                     and (total is None or match.group(3) == '*' or int(match.group(3)) == total))
@@ -1551,6 +1574,7 @@ def _make_handler(bridge):
             bridge._open_stream(response, image=is_image, sock=self.connection)
             try:
                 status = response.status_code
+                bridge.remember_media_status(media_id, status)
                 if 300 <= status < 400:
                     return self._send(502, b'', 'text/plain; charset=utf-8')  # a redirect is never followed
                 self.send_response(status)
@@ -1577,7 +1601,7 @@ def _make_handler(bridge):
                 else:
                     # 0.4.9: a node connection that breaks mid-film is resumed with Range in the same answer.
                     first, last, total = span
-                    if self._pump_resumable(response, url, first, last, total, response.headers.get('etag')) <= last:
+                    if self._pump_resumable(response, url, first, last, total, response.headers.get('etag'), media_id=media_id) <= last:
                         self.close_connection = True   # the promised length was not delivered
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
                 self.close_connection = True  # the TV went away or drop_streams() aborted the socket

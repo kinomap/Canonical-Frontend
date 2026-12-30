@@ -914,9 +914,9 @@
             .replace(/^[\s\-\u2013\u2014:|]+|[\s\-\u2013\u2014:|]+$/g, '');
     }
 
-    /* 0.4.15: the quality badge of a poster is the real frame of the title (Backend 0.6.7 max_quality /
-       quality): 2160p is 4K, 1080p, 720p and 480p stay as they are; null, empty or unknown is no badge at all. */
-    var QUALITY_BADGES = { '2160p': '4K', '4k': '4K', 'uhd': '4K', '1080p': '1080p', 'fhd': '1080p', '720p': '720p', '480p': '480p' };
+    /* 0.4.16: unified short poster quality labels (4K / FHD / HD / SD) from real Backend max_quality /
+       quality; null, empty or unknown is no badge at all. Detail-screen picker buttons keep 2160p/1080p/... */
+    var QUALITY_BADGES = { '2160p': '4K', '4k': '4K', 'uhd': '4K', '1080p': 'FHD', 'fhd': 'FHD', '720p': 'HD', 'hd': 'HD', '480p': 'SD', 'sd': 'SD' };
     function qualityBadgeOf(raw) {
         var key = String(raw == null ? '' : raw).replace(/\s+/g, '').toLowerCase();
         return Object.prototype.hasOwnProperty.call(QUALITY_BADGES, key) ? QUALITY_BADGES[key] : '';
@@ -928,7 +928,7 @@
             title: cleanTvTitle(movie.title),
             year: movie.year || null,
             rating: ratingOf(movie.rating),
-            quality: qualityBadgeOf(movie.quality || movie.max_quality),
+            quality: qualityBadgeOf(movie.max_quality || movie.quality),
             lang: 'RU',
             poster: tmdbSize(movie.poster, 'w185'),
             posterHd: tmdbSize(movie.poster, 'w500'),
@@ -5254,7 +5254,7 @@
             if (id !== player.loadId || !player.card) return;
             reportTvDiag('aud_sw', nativeSession.kind + '|node|a=' + ordinal + '|at=' + Math.round(at));
             player.audioOrdinal = ordinal;
-            restartFilmAt({ url: url, sessionId: player.sessionId }, at);
+            restartFilmAt({ url: url, sessionId: player.sessionId, expiresAt: (player.stream && player.stream.expiresAt) || 0 }, at);
         };
         var mediaId = BRIDGE ? bridgeMediaId(base) : null;
         if (mediaId) {
@@ -5317,17 +5317,24 @@
          closePlayer();
        - errors and stalls (clock frozen STREAM_RECOVERY_STALL_MS while not paused / seeking) reopen the film at
          the same second with the same voice through restartFilmAt(); from the 2nd attempt (or after a lapsed
-         lease) the old lease is finished first and a fresh ticket / lease is asked;
+         lease, an expired ticket, or a Media Node 401/403) the old lease is finished first and a fresh ticket is asked;
        - backoff 1-2-4-8-15-30 s, at most 6 attempts per 15 min, a fresh budget after 2 min of healthy play;
        - a damaged spot that fails again and again is stepped over (+10 s) instead of looping on it.
        Before the first frame of a viewer's launch the existing start rescue (engine fallback) stays in charge. */
     var STREAM_RECOVERY_MARGIN_S = 45;
+    var STREAM_TOKEN_REFRESH_MARGIN_MS = 60000;
     var STREAM_RECOVERY_STALL_MS = 45000;
     var STREAM_RECOVERY_TICK_MS = 2000;
     var STREAM_RECOVERY_MAX = 6;
     var STREAM_RECOVERY_WINDOW_MS = 900000;
     var STREAM_RECOVERY_HEALTHY_MS = 120000;
     var STREAM_RECOVERY_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000, 30000];
+    function isStreamTokenExpired(stream, nowMs) {
+        var exp = stream && Number(stream.expiresAt) || 0;
+        if (!(exp > 0)) return false;
+        var current = typeof nowMs === 'number' ? nowMs : new Date().getTime();
+        return current >= exp - STREAM_TOKEN_REFRESH_MARGIN_MS;
+    }
     var StreamRecovery = (function () {
         var st = { attempts: [], timer: null, watch: null, pending: false, active: false, lastPos: -1, movedAt: 0,
                    armedAt: 0, resumeAt: -1, stuck: 0, leaseLost: false, giveUp: false };
@@ -5344,10 +5351,20 @@
             st.attempts = []; st.pending = false; st.active = false; st.lastPos = -1; st.movedAt = 0; st.armedAt = 0;
             st.resumeAt = -1; st.stuck = 0; st.leaseLost = false; st.giveUp = false;
         }
-        function endedEarly() {
+        function expectedFilmDuration() {
+            /* 0.4.16: guard against missing (0), stale pre-roll (< 120 s on a >= 10 min title), or broken MKV
+               duration smaller than current playback time so a mid-movie drop never closes the player. */
             var d = Number(player.duration) || 0, t = Number(player.currentTime) || 0;
+            var rt = player.card && Number(player.card.runtime) > 0 ? Number(player.card.runtime) * 60 : 0;
+            var bogus = !(d > 0) || d < t - 5 || (d < 120 && rt >= 600);
+            if (!bogus) return d;
+            if (rt > 0) return rt;
+            return 0;
+        }
+        function endedEarly() {
+            var d = expectedFilmDuration(), t = Number(player.currentTime) || 0;
             if (d > 0) return t < d - STREAM_RECOVERY_MARGIN_S;
-            return t >= 1;
+            return t >= 1 || isStreamTokenExpired(player.stream, now());
         }
         function nextDelay() {
             var t = now(), kept = [], i;
@@ -5368,7 +5385,7 @@
             } else {
                 st.stuck = 0;
             }
-            var d = Number(player.duration) || 0;
+            var d = expectedFilmDuration();
             if (d > 0 && target > d - 1) target = Math.max(0, d - 1);
             return Math.floor(target);
         }
@@ -5378,32 +5395,53 @@
             var mediaId = BRIDGE ? bridgeMediaId(stream.url) : null;
             if (mediaId) {
                 api.bridgeMediaVariant(mediaId, ordinal).then(function (data) {
-                    done(data && data.video_url ? { url: data.video_url, sessionId: stream.sessionId, heartbeat: stream.heartbeat } : stream);
+                    done(data && data.video_url ? { url: data.video_url, sessionId: stream.sessionId, heartbeat: stream.heartbeat, expiresAt: stream.expiresAt || 0 } : stream);
                 }, function () { done(stream); });
                 return;
             }
-            done({ url: withAudioParam(stream.url, ordinal), sessionId: stream.sessionId, heartbeat: stream.heartbeat });
+            done({ url: withAudioParam(stream.url, ordinal), sessionId: stream.sessionId, heartbeat: stream.heartbeat, expiresAt: stream.expiresAt || 0 });
         }
         function obtain(refresh, ok, fail) {
-            if (!refresh && player.stream && player.stream.url) { ok(player.stream); return; }
             var card = player.card, old = player.sessionId;
-            function ask() {
-                resolveStream(card.play).then(function (stream) {
-                    if (!stream || !stream.url) { fail(new Error('no stream')); return; }
-                    player.baseStreamUrl = stream.url;
-                    adoptStreamSession(stream);
-                    st.leaseLost = false;
-                    voice(stream, ok);
-                }, fail);
+            function askFresh() {
+                function ask() {
+                    resolveStream(card.play).then(function (stream) {
+                        if (!stream || !stream.url) { fail(new Error('no stream')); return; }
+                        player.baseStreamUrl = stream.url;
+                        adoptStreamSession(stream);
+                        st.leaseLost = false;
+                        voice(stream, ok);
+                    }, fail);
+                }
+                if (old) {
+                    /* finish the old lease first: the server never counts the reconnect as a second stream */
+                    clearInterval(player.heartbeat);
+                    player.sessionId = null;
+                    api.stopPlayback(old).then(ask, ask);
+                } else {
+                    ask();
+                }
             }
-            if (old) {
-                /* finish the old lease first: the server never counts the reconnect as a second stream */
-                clearInterval(player.heartbeat);
-                player.sessionId = null;
-                api.stopPlayback(old).then(ask, ask);
-            } else {
-                ask();
+            if (!refresh && player.stream && player.stream.url) {
+                /* 0.4.16: even when the TV clock is skewed, ask the PC bridge if the Media Node rejected
+                   this media_id with 401/403 so an expired ticket is replaced on attempt #1. */
+                var mediaId = BRIDGE && typeof bridgeMediaId === 'function' ? bridgeMediaId(player.stream.url) : '';
+                if (mediaId && api && typeof api.bridgeWarmStatus === 'function') {
+                    api.bridgeWarmStatus(mediaId).then(function (info) {
+                        var code = info && (Number(info.upstream_status) || Number(info.status) || 0);
+                        if (code === 401 || code === 403) {
+                            reportTvDiag('rec_auth', 'http_' + code);
+                            askFresh();
+                        } else {
+                            ok(player.stream);
+                        }
+                    }, function () { ok(player.stream); });
+                    return;
+                }
+                ok(player.stream);
+                return;
             }
+            askFresh();
         }
         function recover(reason) {
             if (!player.card || player.phase !== 'film') return false;
@@ -5416,10 +5454,11 @@
                 st.active = false; st.giveUp = true;
                 return false;
             }
-            var at = resumePoint(), id = player.loadId, refresh = st.attempts.length >= 2 || st.leaseLost;
+            var tokenExpired = isStreamTokenExpired(player.stream, now());
+            var at = resumePoint(), id = player.loadId, refresh = st.attempts.length >= 2 || st.leaseLost || tokenExpired;
             st.pending = true; st.active = true; st.resumeAt = at;
             stopWatch();
-            reportTvDiag('rec', String(reason) + '|at=' + at + '|n=' + st.attempts.length + '|d=' + delay + (refresh ? '|fresh' : ''));
+            reportTvDiag('rec', String(reason) + '|at=' + at + '|n=' + st.attempts.length + '|d=' + delay + (refresh ? '|fresh' : '') + (tokenExpired ? '|exp' : ''));
             stageMessage('Связь прервалась — переподключаемся…', 'film_reconnect');
             st.timer = setTimeout(function () {
                 st.timer = null;
@@ -6656,6 +6695,36 @@
         return null;
     }
 
+    /* 0.4.16: Orsay-safe ISO-8601 UTC timestamp parser (old WebKit rejects 6-digit fractional seconds / +00:00). */
+    function parseIsoUtcMs(raw) {
+        if (typeof raw === 'number' && isFinite(raw) && raw > 0) return raw < 1e12 ? raw * 1000 : raw;
+        if (typeof raw !== 'string' || !raw) return 0;
+        var m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$/.exec(raw.replace(/^\s+|\s+$/g, ''));
+        if (!m) {
+            var parsed = Date.parse(raw);
+            return isFinite(parsed) && parsed > 0 ? parsed : 0;
+        }
+        var ms = m[7] ? Number((m[7] + '000').slice(0, 3)) : 0;
+        var utc = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]), ms);
+        var tz = m[8];
+        if (tz && tz !== 'Z') {
+            var sign = tz.charAt(0) === '-' ? -1 : 1;
+            var clean = tz.slice(1).replace(':', '');
+            var offsetMin = Number(clean.slice(0, 2)) * 60 + Number(clean.slice(2, 4));
+            utc -= sign * offsetMin * 60000;
+        }
+        return isFinite(utc) && utc > 0 ? utc : 0;
+    }
+
+    function parseStreamExpiresAt(data) {
+        if (!data || typeof data !== 'object') return 0;
+        var at = parseIsoUtcMs(data.expires_at || data.stream_expires_at);
+        if (at > 0) return at;
+        var sec = Number(data.expires_in);
+        if (isFinite(sec) && sec > 0) return new Date().getTime() + Math.floor(sec * 1000);
+        return 0;
+    }
+
     function resolveStream(play) {
         if (play.src === 'torrent') {
             var tmdbId = Number(play.id);
@@ -6671,7 +6740,7 @@
                     var tvChoice = { kind: 'tv', tmdb_id: tmdbId, season: episode.season, episode: episode.episode };
                     var tvAuto = { kind: 'tv', tmdb_id: tmdbId, season: episode.season, episode: episode.episode };
                     if (play.sourceId) tvChoice.source_id = play.sourceId;
-                    var tvDone = function (ticket) { return { url: ticket && ticket.stream_url, adEpisode: episode }; };
+                    var tvDone = function (ticket) { return { url: ticket && ticket.stream_url, adEpisode: episode, expiresAt: parseStreamExpiresAt(ticket) }; };
                     if (!play.sourceId) return api.torrentTicket(tvChoice).then(tvDone);
                     /* The chosen release may lack this episode (file_not_found): fall back to the server's automatic pick. */
                     return api.torrentTicket(tvChoice).then(tvDone, function () { return api.torrentTicket(tvAuto).then(tvDone); });
@@ -6679,7 +6748,7 @@
             }
             var movieChoice = { kind: 'movie', tmdb_id: tmdbId };
             if (play.sourceId) movieChoice.source_id = play.sourceId;
-            return api.torrentTicket(movieChoice).then(function (ticket) { return { url: ticket && ticket.stream_url }; });
+            return api.torrentTicket(movieChoice).then(function (ticket) { return { url: ticket && ticket.stream_url, expiresAt: parseStreamExpiresAt(ticket) }; });
         }
         if (play.kind === 'series') {
             return api.seriesDetail(play.id).then(function (detail) {
@@ -6690,12 +6759,12 @@
                 }
                 if (!episode) throw noStream();
                 return api.startSeriesPlayback(episode.id).then(function (res) {
-                    return { url: res && res.media_url, adEpisode: episode };
+                    return { url: res && res.media_url, adEpisode: episode, sessionId: res && res.session_id, heartbeat: res && res.heartbeat_interval_seconds, expiresAt: parseStreamExpiresAt(res) };
                 });
             });
         }
         return api.startPlayback(play.id).then(function (res) {
-            return { url: res && res.media_url, sessionId: res && res.session_id, heartbeat: res && res.heartbeat_interval_seconds };
+            return { url: res && res.media_url, sessionId: res && res.session_id, heartbeat: res && res.heartbeat_interval_seconds, expiresAt: parseStreamExpiresAt(res) };
         });
     }
 
