@@ -605,6 +605,8 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
    * rebuild (a ready release of it wins over the server's new pick).
    */
   const selectedQuality = ref<string | null>(null)
+  /** 0.4.17: explicit quality click on desktop/TV too, so an episode fallback (e.g. E10 only in 1080p) restores 2160p on E9. */
+  const preferredQuality = ref<string | null>(null)
   /** Releases of the current quality pick that failed (one click = one set). */
   const triedSources = new Set<string>()
   let qualityAttempts = 0
@@ -1007,17 +1009,41 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     if (baseAction.value === 'wait') waitTimer = setTimeout(() => { waitStalled.value = true }, WAIT_STALL_MS)
   }, { immediate: true })
   /**
-   * Series: the default release lacks the chosen episode — switch to the best offered release that
-   * has it (no request is sent; a release that is not prepared yet offers «Подготовить раздачу»).
+   * 0.4.17: best offered release for episode `e` in the viewer's quality/language.
+   * Never stays stuck on a weaker fallback pack (e.g. 1080p WEBRip chosen only for E10) once the
+   * viewer switches to an episode covered by a higher-ranked release (1080p WEB-DL on E9).
+   * Preserves an explicit studio voice pick (`voicePicked`) and the initial server/phone auto-anchor
+   * (`selectedId === undefined`) while that release still carries the episode.
+   */
+  function episodeSwitchTarget(e: TorrentEpisode, cur: TorrentSource, fromWatch = false): TorrentSource | null {
+    if (fromWatch && (cur.state === 'queued' || cur.state === 'loading')) return null
+    const hasCur = hasEpisode(cur, e)
+    if (hasCur) {
+      if (voicePicked.value) return null
+      if (selectedId.value === undefined) return null
+      if (phone && selectedQuality.value && cur.quality === selectedQuality.value && cur.state !== 'failed') return null
+    }
+    const matching = offered.value.filter((s) => hasEpisode(s, e))
+    if (!matching.length) return null
+    const prefs: Prefs = { quality: preferredQuality.value ?? cur.quality, language: language.value, episode: e }
+    const alt = phone ? pickBest(matching, prefs) : bestSource(matching, prefs)
+    return alt && alt.source_id !== cur.source_id ? alt : null
+  }
+  /**
+   * Series: the current release lacks the chosen episode, or a better-ranked release covers it after
+   * an episode fallback / refresh — switch to the best offered release for it (no request is sent;
+   * a release that is not prepared yet offers «Подготовить раздачу»).
    */
   watch([currentEpisode, offered], () => {
     const e = currentEpisode.value
     const cur = selected.value
-    if (!e || !cur || hasEpisode(cur, e)) return
-    const alt = bestSource(offered.value.filter((s) => hasEpisode(s, e)), { quality: cur.quality, language: language.value, episode: e })
+    if (!e || !cur) return
+    const alt = episodeSwitchTarget(e, cur, true)
     if (alt && alt.source_id !== cur.source_id) {
+      if (!hasEpisode(cur, e)) voicePicked.value = false
+      const keepAuto = selectedId.value === undefined || selectedId.value === autoSelectedId.value
       selectedId.value = alt.source_id
-      autoSelectedId.value = alt.source_id
+      if (keepAuto) autoSelectedId.value = alt.source_id
       syncVoice(alt)
     }
   })
@@ -1095,6 +1121,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     message.value = ''
     if (current === 'ready') {
       selectedId.value = undefined
+      preferredQuality.value = null
       voicePicked.value = false
       selectedVoice.value = null
       const fresh = selected.value
@@ -1164,6 +1191,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     advanceQuality()
   })
   function pickQuality(q: string) {
+    preferredQuality.value = q
     if (phone) {
       // A new click on a quality pill: a fresh set of tries for it.
       selectedQuality.value = q
@@ -1253,12 +1281,14 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
   }
   function followEpisode() {
     const e = currentEpisode.value
-    if (!e || !selected.value || hasEpisode(selected.value, e)) return
-    const matching = offered.value.filter((s) => hasEpisode(s, e))
-    if (matching.length) {
-      const alt = bestSource(matching, { quality: selected.value?.quality, language: language.value, episode: e })
-      if (alt) choose(alt)
-    }
+    const cur = selected.value
+    if (!e || !cur) return
+    const alt = episodeSwitchTarget(e, cur)
+    if (!alt) return
+    if (!hasEpisode(cur, e)) voicePicked.value = false
+    const keepAuto = selectedId.value === undefined || selectedId.value === autoSelectedId.value
+    choose(alt)
+    if (keepAuto) autoSelectedId.value = alt.source_id
   }
   function pickSeason(value: number) {
     if (!Number.isInteger(value)) return
@@ -1324,6 +1354,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
       busy.value = ''
     }
     await refresh()
+    if (scope === 'episodes') followEpisode()
   }
 
   /**
@@ -1347,6 +1378,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
       loadError.value = false
       // Follow the server's new recommendation: the card and the player get the rebuilt release.
       selectedId.value = undefined
+      preferredQuality.value = null
       voicePicked.value = false
       waitStalled.value = false
       toast.value = ''
@@ -1496,6 +1528,7 @@ export function useTorrentWatch(item: Ref<TorrentItem | null>, access: Ref<boole
     loadError.value = false
     selectedId.value = undefined
     selectedQuality.value = null
+    preferredQuality.value = null
     triedSources.clear()
     qualityAttempts = 0
     attemptNote = ''

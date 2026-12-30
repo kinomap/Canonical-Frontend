@@ -39,7 +39,7 @@ def _px(body, prop):
 
 
 def test_version_and_cache_buster():
-    assert '__version__ = "0.4.16"' in INIT
+    assert '__version__ = "0.4.17"' in INIT
     assert 'tv-lite.js?v=47' in HTML and 'tv-lite.css?v=47' in HTML
     assert 'v=46' not in HTML and 'v=46' not in CSS and 'v=45' not in HTML and 'v=45' not in CSS
 
