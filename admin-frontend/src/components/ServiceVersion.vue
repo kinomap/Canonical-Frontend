@@ -32,7 +32,11 @@ let generation = 0
 let failures = 0
 let timer: ReturnType<typeof setTimeout> | undefined
 const auth = () => ({ headers: { Authorization: `Bearer ${localStorage.getItem('admin_token')}` }, timeout: 145000 })
-const title = computed(() => props.service === 'jackett' ? 'Jackett' : (props.service === 'flaresolverr' ? 'Byparr' : 'TorrServer'))
+// The server names the provider of a slot (0.7.0: API id 'flaresolverr' -> title 'Byparr');
+// the local names are only the fallback before the first answer or for an older backend.
+const TITLE = /^[A-Za-z][A-Za-z0-9 ._-]{0,39}$/
+const serverTitle = ref('')
+const title = computed(() => serverTitle.value || (props.service === 'jackett' ? 'Jackett' : (props.service === 'flaresolverr' ? 'Byparr' : 'TorrServer')))
 const autoId = computed(() => `sv-auto-${props.service}-${props.target}`.replace(/[^A-Za-z0-9_-]/g, '-'))
 const messages: Record<string, string> = {
   confirmation_required: 'Обновление не подтверждено.',
@@ -189,6 +193,7 @@ async function load(refresh = false) {
     const { data } = await axios.get(`${base}/versions?service=${encodeURIComponent(props.service)}${refresh ? '&refresh=1' : ''}`, auth())
     if (!alive || token !== generation) return
     const svc = data?.services?.[props.service]
+    serverTitle.value = typeof svc?.title === 'string' && TITLE.test(svc.title) ? svc.title : ''
     latest.value = svc?.latest || null
     item.value = (svc?.targets || []).find((x: Target) => x.target === props.target) || null
     const p = svc?.auto_update

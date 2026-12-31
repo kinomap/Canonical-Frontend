@@ -10,6 +10,9 @@ test('solver texts name Byparr, API ids stay flaresolverr', () => {
   for (const name of FILES) assert.equal(/FlareSolverr/.test(read(name)), false, `${name} still says FlareSolverr`)
   const sv = read('ServiceVersion.vue')
   assert.match(sv, /props\.service === 'flaresolverr' \? 'Byparr'/)
+  // The card title comes from /admin/services/versions (svc.title), 'Byparr' is the fallback.
+  assert.match(sv, /const title = computed\(\(\) => serverTitle\.value \|\| \(/)
+  assert.match(sv, /serverTitle\.value = typeof svc\?\.title === 'string' && TITLE\.test\(svc\.title\) \? svc\.title : ''/)
   assert.match(sv, /flaresolverr_unavailable: 'Byparr не отвечает — текущая версия неизвестна'/)
 })
 
