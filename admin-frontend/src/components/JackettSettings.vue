@@ -41,16 +41,16 @@ const cleared = ref<Record<string, boolean>>({})
 const confirming = ref<Indexer | null>(null)
 const checking = ref<Record<string, boolean>>({})
 const checkingAll = ref(false)
-// Jackett/FlareSolverr updates of the selected instance, as reported by their version cards.
+// Jackett/Byparr updates of the selected instance, as reported by their version cards.
 const updating = ref<Record<string, boolean>>({})
 const serviceBusy = computed(() => !!updating.value.jackett || !!updating.value.flaresolverr)
-const serviceBusyText = computed(() => `Идёт обновление ${[updating.value.jackett && 'Jackett', updating.value.flaresolverr && 'FlareSolverr'].filter(Boolean).join(' и ')}: операции с индексаторами временно недоступны и станут доступны сами после его завершения.`)
+const serviceBusyText = computed(() => `Идёт обновление ${[updating.value.jackett && 'Jackett', updating.value.flaresolverr && 'Byparr'].filter(Boolean).join(' и ')}: операции с индексаторами временно недоступны и станут доступны сами после его завершения.`)
 // Indexer work of this page: an update of the instance waits for it (and the backend enforces it).
 const indexerBusy = computed(() => busy.value || checkingAll.value || Object.keys(checking.value).length > 0 || Object.keys(busyRows.value).length > 0)
 const lockReason = (other: 'jackett' | 'flaresolverr') => updating.value[other]
-  ? `Обновление недоступно, пока идёт обновление ${other === 'jackett' ? 'Jackett' : 'FlareSolverr'} этого экземпляра.`
+  ? `Обновление недоступно, пока идёт обновление ${other === 'jackett' ? 'Jackett' : 'Byparr'} этого экземпляра.`
   : 'Обновление недоступно, пока выполняется операция с индексаторами этого экземпляра (настройка или проверка).'
-// Explicit status of long Jackett requests (Cloudflare-protected trackers are solved via FlareSolverr).
+// Explicit status of long Jackett requests (Cloudflare-protected trackers are solved via Byparr).
 const waiting = ref('')
 const activeJob = ref<ActiveJob | null>(null)
 const reloadTarget = ref<Indexer | null>(null)
@@ -86,8 +86,8 @@ const messages: Record<string, string> = {
   jackett_registry_invalid: 'Служебное подключение Jackett настроено некорректно. Проверьте установку общего поискового сервиса.',
   jackett_auth_failed: 'Backend не смог авторизоваться в Jackett. Требуется проверить служебные настройки.',
   jackett_busy: 'Сейчас выполняется другая операция с Jackett. Дождитесь её завершения.',
-  jackett_config_timeout: 'Jackett не успел открыть настройки трекера (защита Cloudflare решается через FlareSolverr). Ничего не изменено — повторите через минуту.',
-  service_update_in_progress: 'Идёт обновление Jackett или FlareSolverr этого экземпляра. Операции с индексаторами станут доступны после его завершения.',
+  jackett_config_timeout: 'Jackett не успел открыть настройки трекера (защита Cloudflare решается через Byparr). Ничего не изменено — повторите через минуту.',
+  service_update_in_progress: 'Идёт обновление Jackett или Byparr этого экземпляра. Операции с индексаторами станут доступны после его завершения.',
   jackett_timeout_outcome_unknown: 'Jackett не ответил вовремя. Результат операции неизвестен: обновите состояние перед повторной попыткой.',
   config_changed_reload: 'Настройки изменились. Форма обновлена; введите изменения заново.',
   interactive_challenge_required: 'Трекер требует интерактивной проверки, которая пока не поддерживается этой формой.',
@@ -96,7 +96,7 @@ const messages: Record<string, string> = {
   jackett_action_failed: 'Jackett не подтвердил операцию. Проверьте данные авторизации. Подключение не считается успешным.',
   invalid_jackett_response: 'Jackett вернул неожиданный ответ. Форма сохранена: повторите сохранение или обновите форму.',
   upstream_tracker_unreachable: 'Трекер сейчас не отвечает (Error 522 / источник недоступен). Проверьте доступность сайта трекера или рабочее зеркало.',
-  cloudflare_challenge: 'Сайт закрыт проверкой Cloudflare / требуется FlareSolverr или прокси.',
+  cloudflare_challenge: 'Сайт закрыт проверкой Cloudflare: нужен решатель Byparr или прокси.',
   proxy_error: 'Ошибка соединения с прокси (прокси недоступен или отклонил подключение) — это не Cloudflare. Проверьте прокси трекера.',
   captcha_required: 'Введите символы с новой картинки и нажмите «Сохранить / продолжить настройку». Если вход снова не удастся, проверьте логин и пароль.',
   connection_field_locked: 'Адреса и прокси трекера задаются его проверенным определением в Jackett.',
@@ -167,7 +167,7 @@ const siteWarning = computed(() => {
     return 'Внимание: трекер отвечал ошибкой доступности (Error 522 / источник недоступен). Проверьте сайт трекера и указанное зеркало.'
   }
   if (formErrorCode.value === 'cloudflare_challenge' || warnings.has('cloudflare_protected') || /cloudflare|flaresolverr/i.test(notes)) {
-    return 'Трекер защищён Cloudflare: запросы проходят через FlareSolverr и обычно занимают 45–75 секунд.'
+    return 'Трекер защищён Cloudflare: запросы проходят через Byparr и обычно занимают 45–75 секунд.'
   }
   return ''
 })
@@ -177,12 +177,12 @@ function jobStepText(job: ActiveJob | null) {
   if (job.step === 'queued') return `${job.indexerName}: ожидание очереди в Jackett…${sec}`
   if (job.step === 'requesting_jackett') {
     return job.elapsedSec >= 5
-      ? `${job.indexerName}: обход защиты Cloudflare через FlareSolverr (обычно 45–75 с)…${sec}`
+      ? `${job.indexerName}: обход защиты Cloudflare через Byparr (обычно 45–75 с)…${sec}`
       : `${job.indexerName}: запрос настроек у Jackett…${sec}`
   }
   if (job.step === 'saving_jackett') {
     return job.elapsedSec >= 5
-      ? `${job.indexerName}: сохранение и вход на трекер через FlareSolverr (может занять 1–2 мин)…${sec}`
+      ? `${job.indexerName}: сохранение и вход на трекер через Byparr (может занять 1–2 мин)…${sec}`
       : `${job.indexerName}: сохранение настроек в Jackett…${sec}`
   }
   if (job.step === 'testing_jackett') return `${job.indexerName}: тестовый запрос через Jackett…${sec}`
@@ -618,7 +618,7 @@ onBeforeUnmount(() => {
   cancelConfigKeepalive(); stopJobTimer(); close()
 })
 function setUpdating(service: 'jackett' | 'flaresolverr', value: boolean) { updating.value = { ...updating.value, [service]: value } }
-// After an update of Jackett/FlareSolverr the indexers are read again from the restarted service.
+// After an update of Jackett/Byparr the indexers are read again from the restarted service.
 async function afterUpdate() { if (alive && selected.value) await loadIndexers() }
 // 0.6.8: proxy block of a row (status, exit IP, flag, city), ⇄ re-check and ✏️ modal.
 const proxyOf = (row: Indexer) => row.proxy?.mode === 'proxy' ? row.proxy : null
@@ -663,8 +663,8 @@ defineExpose({ reloadInstances })
       </div>
       <p v-if="observed" class="jackett-count" role="status">Подключено индексаторов: <strong>{{ connected }}</strong><span v-if="query.trim()"> · Найдено по фильтру: {{ matched.length }} <button type="button" :disabled="busy" @click="query = ''; page = 1">Сбросить поиск</button></span><button v-if="connected" type="button" class="jackett-check-all" :disabled="busy || checkingAll || serviceBusy" @click="checkAll">{{ checkingAll ? 'Проверка…' : 'Проверить все' }}</button></p>
       <p v-if="observed" class="jackett-meta">Состояние Jackett: {{ observed }}. Статус — результат реального поиска через Jackett по каждому трекеру (сохранение настроек тоже подтверждается таким поиском); результаты старше 30 минут перепроверяются автоматически. Рабочие трекеры сами используются поиском раздач; трекер с ошибкой проверки исключается из него до успешной проверки (не дольше 24 ч). Это не проверка воспроизведения.</p>
-      <p v-if="proxyRouting === 'egress'" class="jackett-meta" role="status" data-proxy-routing="egress">Прокси-контур: Jackett и FlareSolverr изолированы через маршрутизатор (без split-IP).</p>
-      <p v-else-if="proxyRouting === 'egress_legacy'" class="jackett-warning" role="note" data-proxy-routing="egress_legacy">Прокси-контур: FlareSolverr ещё не изолирован (split-IP). Обновите список или примените прокси любого трекера — он будет переведён на шлюз маршрутизатора.</p>
+      <p v-if="proxyRouting === 'egress'" class="jackett-meta" role="status" data-proxy-routing="egress">Прокси-контур: Jackett и Byparr изолированы через маршрутизатор (без split-IP).</p>
+      <p v-else-if="proxyRouting === 'egress_legacy'" class="jackett-warning" role="note" data-proxy-routing="egress_legacy">Прокси-контур: Byparr ещё не изолирован (split-IP). Обновите список или примените прокси любого трекера — он будет переведён на шлюз маршрутизатора.</p>
       <ul class="jackett-list" aria-label="Индексаторы">
         <li v-for="row in visible" :key="row.id">
           <div class="jackett-row-main">

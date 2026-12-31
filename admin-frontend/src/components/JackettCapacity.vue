@@ -58,7 +58,7 @@ const advice: Record<string, string> = {
 }
 const phaseText: Record<string, string> = {
   claimed: 'задача принята сервером', precheck: 'проверка ресурсов сервера', copy: 'копирование трекеров',
-  starting: 'запуск Jackett и FlareSolverr', syncing: 'подключение к поиску', draining: 'вывод из поиска',
+  starting: 'запуск Jackett и Byparr', syncing: 'подключение к поиску', draining: 'вывод из поиска',
   removing: 'удаление контейнеров', rollback: 'откат изменений', done: 'готово',
 }
 const failureText: Record<string, string> = {
@@ -68,7 +68,7 @@ const failureText: Record<string, string> = {
   instance_exists: 'такой инстанс уже существует',
   instance_missing: 'инстанс не найден на сервере',
   copy_failed: 'не удалось скопировать трекеры',
-  start_failed: 'Jackett или FlareSolverr не запустились',
+  start_failed: 'Jackett или Byparr не запустились',
   health_failed: 'Backend не смог подключиться к новому инстансу',
   remove_failed: 'не удалось удалить контейнеры инстанса',
   rollback_failed: 'откат не завершён: нужна ручная проверка сервера',
@@ -105,7 +105,7 @@ const blockedText = computed(() => {
   const reason = c?.can_add?.reason
   if (!c || !reason || c.can_add?.ok) return ''
   if (reason === 'instance_limit_reached') return `Достигнут предел: ${c.max_instances ?? 16} инстансов.`
-  if (reason === 'insufficient_resources') return `Недостаточно памяти: нужно не меньше ${c.memory_required_mb ?? 1536} МБ свободной RAM.`
+  if (reason === 'insufficient_resources') return `Недостаточно памяти: нужно не меньше ${c.memory_required_mb ?? 2560} МБ свободной RAM.`
   return requestText[reason] || 'Добавление сейчас недоступно.'
 })
 const canAdd = computed(() => !!capacity.value?.can_add?.ok && !active.value && !sending.value)
@@ -279,7 +279,7 @@ defineExpose({ load })
 
       <div v-if="adding" class="capacity-dialog" role="dialog" aria-modal="true" aria-labelledby="add-title">
         <h3 id="add-title">Добавить инстанс Jackett</h3>
-        <p>Новый Jackett со своим FlareSolverr (около {{ capacity.memory_required_mb ?? 1536 }} МБ RAM) будет искать параллельно с остальными.</p>
+        <p>Новый Jackett со своим Byparr (около {{ capacity.memory_required_mb ?? 2560 }} МБ RAM) будет искать параллельно с остальными.</p>
         <label class="capacity-check"><input v-model="copyTrackers" type="checkbox"> Скопировать трекеры из основного инстанса</label>
         <label class="capacity-field">Прокси (необязательно)
           <input v-model="proxy" type="text" autocomplete="off" spellcheck="false" placeholder="socks5://логин:пароль@хост:порт">

@@ -210,7 +210,7 @@ test('Cloudflare block has an explicit operator message', async () => {
  const { state, response } = setup(); await state.open(row)
  response.error = { response: { status: 502, data: { code: 'cloudflare_challenge', error: 'Just a moment... raw' } } }
  await state.save()
- assert.equal(state.error.value, 'Сайт закрыт проверкой Cloudflare / требуется FlareSolverr или прокси.')
+ assert.equal(state.error.value, 'Сайт закрыт проверкой Cloudflare: нужен решатель Byparr или прокси.')
 })
 
 const AT = '2026-11-04T09:05:00Z'

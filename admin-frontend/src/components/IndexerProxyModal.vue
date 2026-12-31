@@ -88,7 +88,7 @@ const probeVerdict = computed(() => {
   const p = probe.value
   if (!p) return ''
   if (p.proxy_error_code) return reasonText(p.proxy_error_code)
-  if (p.mode === 'proxy') return p.routed_via_proxy ? 'Маршрут подтверждён: трекер и FlareSolverr выходят через прокси' : 'Выход через прокси не подтверждён'
+  if (p.mode === 'proxy') return p.routed_via_proxy ? 'Маршрут подтверждён: трекер и Byparr выходят через прокси' : 'Выход через прокси не подтверждён'
   return 'DIRECT: трекер идёт напрямую с VPS 1'
 })
 const probeOk = computed(() => !!probe.value && !probe.value.proxy_error_code && (probe.value.mode === 'direct' || !!probe.value.routed_via_proxy))
@@ -193,14 +193,14 @@ defineExpose({ tab, pool, chosen, error, notice })
         <button type="button" role="tab" :aria-selected="tab === 'saved'" :class="{ active: tab === 'saved' }" @click="select('saved')">Сохранённые <span class="ipx-count">{{ pool.length }}</span></button>
       </nav>
       <p v-if="routing === 'other'" class="ipx-warn" role="note">У этого экземпляра Jackett задан собственный прокси. При первом применении его можно заменить маршрутизатором torrent-egress-proxy.</p>
-      <p v-else-if="routing === 'egress_legacy'" class="ipx-warn" role="note">FlareSolverr этого экземпляра ещё не изолирован (split-IP): при первом применении прокси он будет переведён на шлюз маршрутизатора.</p>
+      <p v-else-if="routing === 'egress_legacy'" class="ipx-warn" role="note">Byparr этого экземпляра ещё не изолирован (split-IP): при первом применении прокси он будет переведён на шлюз маршрутизатора.</p>
       <div class="ipx-probe">
         <button type="button" :disabled="probing || busy" @click="runProbe">{{ probing ? 'Проверяем маршрут…' : 'Проверить маршрут' }}</button>
         <div v-if="probe" :class="['ipx-result', probeOk ? 'ok' : 'bad']" role="status" data-probe>
           <strong>{{ probeVerdict }}</strong>
           <span v-if="probe.exit_ip"><span class="ipx-flag">{{ probe.flag || '🌐' }}</span> выход {{ probe.exit_ip }}<template v-if="probe.country_code"> · {{ probe.country_code }}</template></span>
           <span v-if="probe.mode === 'proxy' && probe.direct_exit_ip" class="ipx-muted">VPS 1: {{ probe.direct_exit_ip }}</span>
-          <span>FlareSolverr: {{ probe.solver_isolated ? 'изолирован (тот же маршрут)' : 'не изолирован' }}</span>
+          <span>Byparr: {{ probe.solver_isolated ? 'изолирован (тот же маршрут)' : 'не изолирован' }}</span>
           <span v-if="probe.tracker_http_status">Трекер: HTTP {{ probe.tracker_http_status }}<template v-if="probe.cf_challenge_detected"> · проверка Cloudflare</template></span>
           <span v-else-if="probe.tracker_error_code" class="ipx-muted">{{ reasonText(probe.tracker_error_code) }}</span>
           <span class="ipx-muted">{{ latency(probe.latency_ms ?? null) }}</span>

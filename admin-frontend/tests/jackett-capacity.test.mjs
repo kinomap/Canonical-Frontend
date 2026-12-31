@@ -13,7 +13,7 @@ const compiled = ts.transpileModule(script.content, { compilerOptions: { module:
 const busy = { level: 'red', reasons: ['backlog', 'rate_limited'], recommendation: 'add_instance', instances: 1, pending: 12, searching: 1, due: 11, due_wait_seconds: 75, retrying: 0, blocked_scopes: 1 }
 const usage = { cpu_percent: 3.25, memory_mb: 612.4, jackett: { cpu_percent: 1, memory_mb: 300, memory_limit_mb: 512 }, flaresolverr: { cpu_percent: 2.25, memory_mb: 312.4, memory_limit_mb: 1024 } }
 const resources = { observed_at: '2026-11-27T12:00:00Z', stale: false, host: { cpus: 4, memory_total_mb: 7936, memory_available_mb: 5120, disk_available_mb: 40960 }, instances: { shared: usage } }
-const full = { ...busy, max_instances: 16, memory_required_mb: 1536, resources, can_add: { ok: true, reason: null }, job: null,
+const full = { ...busy, max_instances: 16, memory_required_mb: 2560, resources, can_add: { ok: true, reason: null }, job: null,
  instance_list: [{ id: 'shared', name: 'Shared Jackett', primary: true, removable: false, usage }, { id: 'shared-2', name: 'Shared Jackett 2', primary: false, removable: true, usage: null }] }
 const job = (over = {}) => ({ job_id: '00000001-0000-4000-8000-000000000001', action: 'add', instance_id: 'shared-2', copy_from: 'shared', has_proxy: false, status: 'queued', phase: null, error_code: null, instances: null, indexers: null, copied_indexers: null, ...over })
 function setup(answer, options = {}) {
@@ -95,7 +95,7 @@ test('add: copy trackers by default, proxy only in the request, then polling unt
  assert.match(t.state.jobTitle.value, /ждёт исполнителя/)
  await t.tick()
  assert.equal(t.requests.at(-1).url, '/api/v1/admin/torrent-search/instance-jobs/00000001-0000-4000-8000-000000000001')
- assert.match(t.state.jobTitle.value, /запуск Jackett и FlareSolverr/); assert.deepEqual(t.emitted, [])
+ assert.match(t.state.jobTitle.value, /запуск Jackett и Byparr/); assert.deepEqual(t.emitted, [])
  const before = t.requests.length
  await t.tick()
  assert.equal(t.state.active.value, false); assert.match(t.state.jobTitle.value, /готово, скопировано трекеров: 4/)
@@ -112,7 +112,7 @@ test('add without copy or proxy sends only the confirmation', async () => {
 })
 test('add is blocked with a reason from the server', async () => {
  const t = setup({ ...full, can_add: { ok: false, reason: 'insufficient_resources' } }); await t.hooks.mount()
- assert.equal(t.state.canAdd.value, false); assert.match(t.state.blockedText.value, /1536 МБ/)
+ assert.equal(t.state.canAdd.value, false); assert.match(t.state.blockedText.value, /2560 МБ/)
  t.state.openAdd(); assert.equal(t.state.adding.value, false)
  const limit = setup({ ...full, can_add: { ok: false, reason: 'instance_limit_reached' } }); await limit.hooks.mount()
  assert.match(limit.state.blockedText.value, /16 инстансов/)
@@ -138,7 +138,7 @@ test('remove asks first, sends a confirmed DELETE and follows the job; a rollbac
  assert.match(t.state.jobTitle.value, /не удалось \(не удалось удалить контейнеры инстанса\)/)
  assert.deepEqual(t.emitted, [['instances-changed']])
  const r = setup({ ...full, job: job({ status: 'rolled_back', error_code: 'start_failed' }) }); await r.hooks.mount()
- assert.match(r.state.jobTitle.value, /Jackett или FlareSolverr не запустились\), изменения отменены/)
+ assert.match(r.state.jobTitle.value, /Jackett или Byparr не запустились\), изменения отменены/)
  assert.equal(r.timeouts.length, 0)
 })
 test('an operation running on the server is followed after a page load; unmount stops polling', async () => {
