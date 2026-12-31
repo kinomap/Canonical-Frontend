@@ -32,7 +32,11 @@ let generation = 0
 let failures = 0
 let timer: ReturnType<typeof setTimeout> | undefined
 const auth = () => ({ headers: { Authorization: `Bearer ${localStorage.getItem('admin_token')}` }, timeout: 145000 })
-const title = computed(() => props.service === 'jackett' ? 'Jackett' : (props.service === 'flaresolverr' ? 'FlareSolverr' : 'TorrServer'))
+// The server names the provider of a slot (0.7.0: API id 'flaresolverr' -> title 'Byparr');
+// the local names are only the fallback before the first answer or for an older backend.
+const TITLE = /^[A-Za-z][A-Za-z0-9 ._-]{0,39}$/
+const serverTitle = ref('')
+const title = computed(() => serverTitle.value || (props.service === 'jackett' ? 'Jackett' : (props.service === 'flaresolverr' ? 'Byparr' : 'TorrServer')))
 const autoId = computed(() => `sv-auto-${props.service}-${props.target}`.replace(/[^A-Za-z0-9_-]/g, '-'))
 const messages: Record<string, string> = {
   confirmation_required: 'Обновление не подтверждено.',
@@ -42,7 +46,7 @@ const messages: Record<string, string> = {
   current_version_unknown: 'Текущая версия не получена — обновление недоступно, пока сервис не ответит.',
   already_latest: 'Уже установлена последняя версия.',
   update_in_progress: 'Обновление этого сервиса уже выполняется.',
-  service_update_in_progress: 'Обновление Jackett или FlareSolverr уже выполняется для этого экземпляра.',
+  service_update_in_progress: 'Обновление Jackett или Byparr уже выполняется для этого экземпляра.',
   indexer_operation_in_progress: 'Операция с индексатором уже выполняется для этого экземпляра.',
   soak_in_progress: 'Идёт пост-проверка предыдущего обновления этого сервиса — новое обновление станет доступно после её завершения.',
   policy_changed_reload: 'Настройка автообновления изменилась в другом окне. Данные обновлены — проверьте их и повторите.',
@@ -53,7 +57,7 @@ const messages: Record<string, string> = {
   unknown_target: 'Сервис не найден.',
   unknown_service: 'Неизвестный сервис.',
   jackett_not_connected: 'Jackett не подключён к Backend.',
-  flaresolverr_unavailable: 'FlareSolverr не отвечает — текущая версия неизвестна',
+  flaresolverr_unavailable: 'Byparr не отвечает — текущая версия неизвестна',
   jackett_registry_invalid: 'Служебное подключение Jackett настроено некорректно.',
   job_not_found: 'Задача обновления не найдена.',
 }
@@ -80,7 +84,7 @@ const phases: Record<string, string> = {
 const currentErrors: Record<string, string> = {
   jackett_unavailable: 'Jackett не отвечает — текущая версия неизвестна',
   jackett_auth_failed: 'Backend не авторизован в Jackett — текущая версия неизвестна',
-  flaresolverr_unavailable: 'FlareSolverr не отвечает — текущая версия неизвестна',
+  flaresolverr_unavailable: 'Byparr не отвечает — текущая версия неизвестна',
   telemetry_stale: 'Данные ноды устарели — текущая версия не подтверждена',
   version_unknown: 'Нода не сообщила версию TorrServer',
 }
@@ -189,6 +193,7 @@ async function load(refresh = false) {
     const { data } = await axios.get(`${base}/versions?service=${encodeURIComponent(props.service)}${refresh ? '&refresh=1' : ''}`, auth())
     if (!alive || token !== generation) return
     const svc = data?.services?.[props.service]
+    serverTitle.value = typeof svc?.title === 'string' && TITLE.test(svc.title) ? svc.title : ''
     latest.value = svc?.latest || null
     item.value = (svc?.targets || []).find((x: Target) => x.target === props.target) || null
     const p = svc?.auto_update

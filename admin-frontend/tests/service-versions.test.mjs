@@ -20,9 +20,9 @@ const versions = (over = {}, latest = {}) => ({ auto_update: false, checked_at: 
 // Both shared-search services as GET /versions reports them (each with its own policy).
 const searchVersions = (jackett = {}, flaresolverr = {}) => {
   const data = versions(jackett)
-  data.services.flaresolverr = { title: 'FlareSolverr', targets_error: null, auto_update: { ...POLICY },
-    targets: [target({ name: 'Shared FlareSolverr', current_version: 'v3.3.21', ...flaresolverr })],
-    latest: { latest_version: 'v3.3.25', published_at: NOW, release_url: 'https://github.com/FlareSolverr/FlareSolverr/releases/tag/v3.3.25', checked_at: NOW, error_code: null, image_published: true } }
+  data.services.flaresolverr = { title: 'Byparr', targets_error: null, auto_update: { ...POLICY },
+    targets: [target({ name: 'Byparr · Shared Jackett', current_version: 'v3.3.21', ...flaresolverr })],
+    latest: { latest_version: 'v3.3.25', published_at: NOW, release_url: 'https://github.com/ThePhaseless/Byparr/releases/tag/v3.3.25', checked_at: NOW, error_code: null, image_published: true } }
   return data
 }
 const job = (state, over = {}) => ({ job_id: JOB_ID, service: 'jackett', target: 'shared', state, from_version: 'v0.24.2985', to_version: 'v0.24.3003', error_code: null, phase: null, rolled_back_to: null, late_report: false, created_at: NOW, started_at: null, finished_at: null, updated_at: NOW, ...over })
@@ -74,7 +74,7 @@ test('compiles without HTML injection, raw errors or unsafe links', () => {
   for (const [service, other] of [['jackett', 'flaresolverr'], ['flaresolverr', 'jackett']]) {
     assert.match(search, new RegExp(`<ServiceVersion v-if="selected" service="${service}" :target="selected" :locked="indexerBusy \\|\\| !!updating\\.${other}" :locked-reason="lockReason\\('${other}'\\)" @busy-change="setUpdating\\('${service}', \\$event\\)" @updated="afterUpdate" />`), service)
   }
-  assert.equal(search.match(/<ServiceVersion /g).length, 2, 'exactly the Jackett and FlareSolverr cards')
+  assert.equal(search.match(/<ServiceVersion /g).length, 2, 'exactly the Jackett and Byparr cards')
   const torrent = readFileSync(new URL('../src/components/TorrentServices.vue', import.meta.url), 'utf8')
   assert.match(torrent, /<ServiceVersion v-if="nodeId" service="torrserver" :target="nodeId" \/>/)
   for (const view of ['MediaInfrastructure.vue', 'MediaNodeDetail.vue']) {
@@ -240,20 +240,20 @@ test('several torrserver nodes: only the node waiting for enrollment shows the R
   assert.equal(redeployed.state.updaterPending.value, false); assert.equal(redeployed.state.canUpdate.value, true)
 })
 
-test('FlareSolverr card reads its own service and updates through its own endpoint', async () => {
+test('Byparr card reads its own service and updates through its own endpoint', async () => {
   const { state, requests, hooks } = setup({}, {}, { props: { service: 'flaresolverr' }, versions: searchVersions() }); await hooks.mount()
   assert.equal(requests[0].url, '/api/v1/admin/services/versions?service=flaresolverr')
-  assert.equal(state.title.value, 'FlareSolverr')
+  assert.equal(state.title.value, 'Byparr')
   assert.equal(state.item.value.current_version, 'v3.3.21'); assert.equal(state.latest.value.latest_version, 'v3.3.25')
-  assert.equal(state.releaseUrl.value, 'https://github.com/FlareSolverr/FlareSolverr/releases/tag/v3.3.25')
+  assert.equal(state.releaseUrl.value, 'https://github.com/ThePhaseless/Byparr/releases/tag/v3.3.25')
   assert.equal(state.policy.value.enabled, false, 'auto-update is OFF unless an admin turned it on')
-  assert.match(state.autoText.value, /^Автообновление выключено — обновление только вручную\. Если включить \(для всех экземпляров FlareSolverr\): новая стабильная версия ставится не раньше чем через 24 ч/)
+  assert.match(state.autoText.value, /^Автообновление выключено — обновление только вручную\. Если включить \(для всех экземпляров Byparr\): новая стабильная версия ставится не раньше чем через 24 ч/)
   state.ask(); await state.submit()
   const [sent] = posts(requests)
   assert.equal(sent.url, '/api/v1/admin/services/flaresolverr/shared/update')
   assert.deepEqual(sent.body, { confirm: 'shared', version: 'v3.3.25' })
   const down = setup({}, {}, { props: { service: 'flaresolverr' }, versions: searchVersions({}, { current_version: null, current_error: 'flaresolverr_unavailable', update_available: false }) }); await down.hooks.mount()
-  assert.equal(down.state.indicator.value.text, 'FlareSolverr не отвечает — текущая версия неизвестна'); assert.equal(down.state.canUpdate.value, false)
+  assert.equal(down.state.indicator.value.text, 'Byparr не отвечает — текущая версия неизвестна'); assert.equal(down.state.canUpdate.value, false)
 })
 
 test('auto-update checkbox saves the per-service policy and syncs the other cards of that service', async () => {
@@ -269,7 +269,7 @@ test('auto-update checkbox saves the per-service policy and syncs the other card
   assert.equal(a.state.notice.value, 'Автообновление Jackett включено.')
   assert.match(a.state.autoText.value, /^Включено для всех экземпляров Jackett:/)
   assert.equal(b.state.policy.value.enabled, true, 'another Jackett card shows the saved policy')
-  assert.equal(fs.state.policy.value.enabled, false, 'FlareSolverr keeps its own policy')
+  assert.equal(fs.state.policy.value.enabled, false, 'Byparr keeps its own policy')
   assert.equal(puts(b.requests).length + puts(fs.requests).length, 0, 'only the clicked card talks to the server')
   await a.state.toggle(true); assert.equal(puts(a.requests).length, 1, 'an unchanged value is not sent')
   b.hooks.unmount()
@@ -294,7 +294,7 @@ test('a rejected auto-update change keeps the checkbox on the server value', asy
 })
 
 test('a locked card keeps the update button disabled and explains why', async () => {
-  const reason = 'Идёт обновление FlareSolverr: операции с индексаторами временно недоступны.'
+  const reason = 'Идёт обновление Byparr: операции с индексаторами временно недоступны.'
   const { state, requests, hooks, props } = setup({}, {}, { props: { locked: true, lockedReason: reason } }); await hooks.mount()
   assert.equal(state.canUpdate.value, false); assert.equal(state.blockedText.value, reason)
   state.ask(); assert.equal(state.confirming.value, false)
